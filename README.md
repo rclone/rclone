@@ -162,6 +162,7 @@ These backends adapt or modify other storage providers
 - Combine: combine multiple remotes into a directory tree [:page_facing_up:](https://rclone.org/combine/)
 - Compress: compress files [:page_facing_up:](https://rclone.org/compress/)
 - Crypt: encrypt files [:page_facing_up:](https://rclone.org/crypt/)
+- Cryptomator: Access Cryptomator-format encrypted vaults [:page_facing_up:](https://rclone.org/cryptomator/)
 - Hasher: hash files [:page_facing_up:](https://rclone.org/hasher/)
 - Union: join multiple remotes to work together [:page_facing_up:](https://rclone.org/union/)
 
