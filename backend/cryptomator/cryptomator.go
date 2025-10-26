@@ -50,6 +50,11 @@ func init() {
 			Help:       "Password for Cryptomator vault.",
 			IsPassword: true,
 			Required:   true,
+		}, {
+			Name:     "auto_create",
+			Help:     "Whether to automatically create a vault if none exists at the underlying remote.",
+			Advanced: true,
+			Default:  false,
 		}},
 	})
 }
@@ -104,7 +109,18 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt password: %w", err)
 	}
-	err = f.loadOrCreateVault(ctx, password)
+	err = f.loadVault(ctx, password)
+	autoCreated := false
+	if errors.Is(err, fs.ErrorObjectNotFound) && opt.AutoCreate {
+		// Vault does not exist, so create it
+		vaultConfig := newDefaultVaultConfig()
+		err = f.createVault(ctx, password, vaultConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create new vault: %w", err)
+		}
+		err = f.loadVault(ctx, password)
+		autoCreated = true
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to load vault: %w", err)
 	}
@@ -113,12 +129,14 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		return nil, err
 	}
 
-	// Make sure the root directory exists
-	rootDirID := f.dirIDPath("")
-	// TODO: make directory ID backup
-	err = f.wrapped.Mkdir(ctx, rootDirID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create root dir at %q: %s", rootDirID, err)
+	if autoCreated {
+		// Make sure the root directory exists
+		rootDirID := f.dirIDPath("")
+		// TODO: make directory ID backup
+		err = f.wrapped.Mkdir(ctx, rootDirID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create root dir at %q: %s", rootDirID, err)
+		}
 	}
 
 	f.dirCache = dircache.New(root, "", f)
@@ -157,8 +175,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 
 // Options defines the configuration for this backend
 type Options struct {
-	Remote   string `config:"remote"`
-	Password string `config:"password"`
+	Remote     string `config:"remote"`
+	Password   string `config:"password"`
+	AutoCreate bool   `config:"auto_create"`
 }
 
 // Fs wraps another fs and encrypts the directory
