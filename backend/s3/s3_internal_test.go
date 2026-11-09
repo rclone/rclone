@@ -973,3 +973,9 @@ func TestBufferForObjectLockMD5(t *testing.T) {
 		assert.Equal(t, inUse, pool.Global().InUse(), "pool buffers leaked")
 	})
 }
+
+func TestLoadProviderByListedName(t *testing.T) {
+	for name := range loadProviders() {
+		assert.NotNil(t, loadProvider(name), name)
+	}
+}
