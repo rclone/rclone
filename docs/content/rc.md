@@ -192,6 +192,25 @@ is served from if it is not set explicitly.
 Setting this to `*` allows any origin which is a security risk on an
 authenticated server.
 
+POST requests which a browser marks as coming from a different origin
+(with the `Sec-Fetch-Site` or `Origin` headers) are refused unless the
+origin is the one set here. This stops web pages driving the rc from
+the user's browser. Clients which aren't browsers, such as `rclone rc`
+and `curl`, don't send these headers and aren't affected. Nor are
+requests with `Content-Type: application/json` as browsers won't send
+those from a different origin unless it is the one set here, or
+requests with no `Sec-Fetch-Site` header whose `Origin` isn't `http` or
+`https` (for example `tauri://localhost`) as those come from desktop
+apps rather than web pages. Setting this to `*` disables the check.
+
+GET requests marked in the same way can only use
+[`--rc-serve`](#rc-serve) on remotes in the config file, as if the
+server had no authentication.
+
+A reverse proxy which changes the `Host` header can make requests from
+pages served through it look like they come from a different origin. If
+so set this flag to the origin the browser uses.
+
 Default is off (no CORS).
 
 ### --rc-web-fetch-url

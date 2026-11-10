@@ -1125,6 +1125,180 @@ func TestNoAuth(t *testing.T) {
 	testServer(t, tests, &opt)
 }
 
+func TestCrossOrigin(t *testing.T) {
+	crossSite := map[string]string{
+		"Origin":         "http://evil.example",
+		"Sec-Fetch-Site": "cross-site",
+	}
+	tests := []testRun{{
+		Name:           "cross-site-form",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `a=b`,
+		ContentType:    "application/x-www-form-urlencoded",
+		RequestHeaders: crossSite,
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		Name:           "cross-site-origin-only",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		ContentType:    "multipart/form-data; boundary=x",
+		RequestHeaders: map[string]string{"Origin": "http://evil.example"},
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		// Browsers preflight this so it can't be from a web page
+		Name:           "cross-site-json",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `{}`,
+		ContentType:    "application/json; charset=utf-8",
+		RequestHeaders: crossSite,
+		Status:         http.StatusOK,
+		Expected:       "{}\n",
+	}, {
+		// Browsers treat this as text/plain and don't preflight it
+		Name:           "cross-site-fake-json",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `{}`,
+		ContentType:    "text/plain; application/json",
+		RequestHeaders: crossSite,
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		Name:           "cross-site-no-content-type",
+		URL:            "rc/noopauth?a=b",
+		Method:         "POST",
+		RequestHeaders: crossSite,
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		// Web pages can't have an origin with this scheme
+		Name:           "app-scheme-origin",
+		URL:            "rc/noopauth?a=b",
+		Method:         "POST",
+		RequestHeaders: map[string]string{"Origin": "tauri://localhost"},
+		Status:         http.StatusOK,
+		Expected:       "{\n\t\"a\": \"b\"\n}\n",
+	}, {
+		Name:           "app-scheme-origin-cross-site",
+		URL:            "rc/noopauth?a=b",
+		Method:         "POST",
+		RequestHeaders: map[string]string{"Origin": "chrome-extension://abcdefgh", "Sec-Fetch-Site": "cross-site"},
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		Name:           "null-origin",
+		URL:            "rc/noopauth?a=b",
+		Method:         "POST",
+		RequestHeaders: map[string]string{"Origin": "null"},
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		Name:           "allowed-origin",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `{}`,
+		ContentType:    "application/json",
+		RequestHeaders: map[string]string{"Origin": "http://gui.example:5522", "Sec-Fetch-Site": "cross-site"},
+		Status:         http.StatusOK,
+		Expected:       "{}\n",
+	}, {
+		Name:           "same-origin",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `{}`,
+		ContentType:    "application/json",
+		RequestHeaders: map[string]string{"Origin": "http://1.2.3.4", "Sec-Fetch-Site": "same-origin"},
+		Status:         http.StatusOK,
+		Expected:       "{}\n",
+	}, {
+		Name:        "non-browser",
+		URL:         "rc/noopauth",
+		Method:      "POST",
+		Body:        `{}`,
+		ContentType: "application/json",
+		Status:      http.StatusOK,
+		Expected:    "{}\n",
+	}}
+	opt := newTestOpt()
+	opt.Serve = false
+	opt.Files = ""
+	opt.NoAuth = true
+	opt.HTTP.AllowOrigin = "http://gui.example:5522"
+	testServer(t, tests, &opt)
+}
+
+// TestCrossOriginServe checks that a GET which a browser marks as
+// cross-origin can't instantiate inline remotes or local paths, which
+// could run a command without the page needing to read the response.
+func TestCrossOriginServe(t *testing.T) {
+	crossSite := map[string]string{"Sec-Fetch-Site": "cross-site"}
+	forbidden := regexp.MustCompile(`"status": 403`)
+	tests := []testRun{{
+		Name:           "cross-site-inline-remote",
+		URL:            "[:local:" + testFs + "]/file.txt",
+		RequestHeaders: crossSite,
+		Status:         http.StatusForbidden,
+		Contains:       forbidden,
+	}, {
+		Name:           "cross-site-local-path",
+		URL:            remoteURL + "file.txt",
+		RequestHeaders: crossSite,
+		Status:         http.StatusForbidden,
+		Contains:       forbidden,
+	}, {
+		Name:           "cross-site-named-remote",
+		URL:            "[notfoundremote:]/",
+		RequestHeaders: crossSite,
+		Status:         http.StatusInternalServerError,
+		Contains:       regexp.MustCompile(`didn't find section in config file`),
+	}, {
+		Name:           "allowed-origin",
+		URL:            remoteURL + "file.txt",
+		RequestHeaders: map[string]string{"Origin": "http://gui.example:5522", "Sec-Fetch-Site": "cross-site"},
+		Status:         http.StatusOK,
+		Expected:       "this is file1.txt\n",
+	}, {
+		Name:           "same-origin",
+		URL:            remoteURL + "file.txt",
+		RequestHeaders: map[string]string{"Sec-Fetch-Site": "same-origin"},
+		Status:         http.StatusOK,
+		Expected:       "this is file1.txt\n",
+	}, {
+		Name:     "non-browser",
+		URL:      remoteURL + "file.txt",
+		Status:   http.StatusOK,
+		Expected: "this is file1.txt\n",
+	}}
+	opt := newTestOpt()
+	opt.Serve = true
+	opt.NoAuth = true
+	opt.HTTP.AllowOrigin = "http://gui.example:5522"
+	testServer(t, tests, &opt)
+}
+
+func TestCrossOriginAllowAll(t *testing.T) {
+	tests := []testRun{{
+		Name:           "cross-site",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `{}`,
+		ContentType:    "application/json",
+		RequestHeaders: map[string]string{"Origin": "http://elsewhere.example", "Sec-Fetch-Site": "cross-site"},
+		Status:         http.StatusOK,
+		Expected:       "{}\n",
+	}}
+	opt := newTestOpt()
+	opt.Serve = false
+	opt.Files = ""
+	opt.NoAuth = true
+	opt.HTTP.AllowOrigin = "*"
+	testServer(t, tests, &opt)
+}
+
 func TestWithUserPass(t *testing.T) {
 	tests := []testRun{{
 		Name:        "authMissing",
