@@ -213,6 +213,27 @@ so set this flag to the origin the browser uses.
 
 Default is off (no CORS).
 
+### --rc-allow-host=NAME
+
+When the rc has no authentication (no `--rc-user`, `--rc-htpasswd`
+etc, including when `--rc-no-auth` is in use) plain HTTP requests
+arriving on a loopback address are refused unless the `Host` header is
+an IP address, `localhost` or a subdomain of `localhost`. This stops
+DNS rebinding attacks, where a web page points its own domain at
+127.0.0.1 so it can read the rc's responses.
+
+Use this flag (which may be repeated) to accept another name, for
+example one set in `/etc/hosts` or passed on by a reverse proxy on the
+same machine. Use `--rc-allow-host "*"` to accept any name.
+
+Alternatively a reverse proxy can be configured to send a `Host`
+header of `localhost`, or the address it connects to rclone on, in
+which case this flag isn't needed. If browsers use the rc through the
+proxy then see [`--rc-allow-origin`](#rc-allow-origin).
+
+Requests over TLS, unix sockets or to non-loopback addresses are not
+checked.
+
 ### --rc-web-fetch-url
 
 Set the URL to fetch the rclone-web-gui files from.

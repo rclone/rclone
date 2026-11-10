@@ -6,8 +6,11 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -206,6 +209,77 @@ func MiddlewareCORS(allowOrigin string) Middleware {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+var onlyOnceWarningLoopbackHost sync.Once
+
+// MiddlewareLoopbackHost instantiates middleware that refuses plain
+// HTTP requests arriving on a loopback address whose Host header isn't
+// an IP address, localhost, a subdomain of localhost or one of
+// allowHosts.
+//
+// It protects unauthenticated servers from DNS rebinding. Requests
+// over TLS, unix sockets and non-loopback addresses are passed on
+// unchecked.
+//
+// flagName is the flag which sets allowHosts, e.g. "--rc-allow-host",
+// and is used to tell the user how to allow a refused Host.
+func MiddlewareLoopbackHost(allowHosts []string, flagName string) Middleware {
+	// allowHosts are compared as names so may be written as they
+	// appear in the Host header, with a port.
+	allowNames := make([]string, len(allowHosts))
+	for i, allowHost := range allowHosts {
+		allowNames[i] = hostName(allowHost)
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// TLS is exempt as the browser checks the certificate's
+			// name, which rebinding can't fake. The address the
+			// connection arrived on is checked rather than the
+			// listener's as a wildcard listener accepts loopback
+			// connections too.
+			localAddr, _ := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+			if r.TLS == nil && localAddr != nil && localAddr.IP.IsLoopback() && !isAllowedLoopbackHost(r.Host, allowNames) {
+				onlyOnceWarningLoopbackHost.Do(func() {
+					fs.Logf(nil, "Refusing request with Host %q on a loopback address - use %s to allow it (further refusals are logged at DEBUG)", r.Host, flagName)
+				})
+				fs.Debugf(nil, "Refusing request with Host %q on a loopback address", r.Host)
+				http.Error(w, "Forbidden: Host header not allowed - see "+flagName, http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// hostName returns the name in the Host header value host in lower
+// case without its port, IPv6 brackets or trailing dot
+func hostName(host string) string {
+	if hostname, _, err := net.SplitHostPort(host); err == nil {
+		host = hostname
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	// A trailing dot makes a name fully qualified but it is otherwise the same
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+// isAllowedLoopbackHost returns true if the Host header value host
+// can't be a name an attacker has pointed at loopback
+//
+// allowNames must have been normalised with hostName.
+func isAllowedLoopbackHost(host string, allowNames []string) bool {
+	host = hostName(host)
+	if host == "" {
+		return true
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	// Browsers resolve localhost and its subdomains to loopback themselves (RFC 6761)
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	return slices.Contains(allowNames, host)
 }
 
 // MiddlewareResponseHeaders instantiates middleware that apply custom headers to every response
