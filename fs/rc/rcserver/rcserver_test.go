@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1123,6 +1124,62 @@ func TestNoAuth(t *testing.T) {
 	opt.Files = ""
 	opt.NoAuth = true
 	testServer(t, tests, &opt)
+}
+
+// TestLoopbackHost checks that an rc server without auth refuses
+// requests over loopback with a Host name which could be a DNS
+// rebinding attack.
+func TestLoopbackHost(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		listen    string
+		user      string
+		allowHost []string
+		host      string
+		status    int
+	}{
+		{name: "IP", host: "127.0.0.1:1234", status: http.StatusOK},
+		{name: "localhost", host: "localhost:1234", status: http.StatusOK},
+		{name: "Rebind", host: "rebind.evil.example:1234", status: http.StatusForbidden},
+		{name: "RebindWildcard", listen: ":0", host: "rebind.evil.example:1234", status: http.StatusForbidden},
+		{name: "AllowHost", allowHost: []string{"myhost.example"}, host: "myhost.example:1234", status: http.StatusOK},
+		{name: "AllowHostOther", allowHost: []string{"myhost.example"}, host: "rebind.evil.example:1234", status: http.StatusForbidden},
+		{name: "AllowHostStar", allowHost: []string{"*"}, host: "rebind.evil.example:1234", status: http.StatusOK},
+		{name: "WithAuth", user: "user", host: "rebind.evil.example:1234", status: http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opt := newTestOpt()
+			opt.HTTP.ListenAddr = []string{"127.0.0.1:0"}
+			if test.listen != "" {
+				opt.HTTP.ListenAddr = []string{test.listen}
+			}
+			opt.NoAuth = true
+			opt.AllowHost = test.allowHost
+			opt.Auth.BasicUser = test.user
+			opt.Auth.BasicPass = test.user
+			rcServer, err := newServer(context.Background(), &opt, http.NewServeMux())
+			require.NoError(t, err)
+			require.NoError(t, rcServer.Serve())
+			defer func() {
+				assert.NoError(t, rcServer.Shutdown())
+				rcServer.Wait()
+			}()
+
+			_, port, err := net.SplitHostPort(rcServer.server.Addr().String())
+			require.NoError(t, err)
+			req, err := http.NewRequest("POST", "http://127.0.0.1:"+port+"/rc/noop", strings.NewReader("{}"))
+			require.NoError(t, err)
+			req.Host = test.host
+			req.Header.Set("Content-Type", "application/json")
+			if test.user != "" {
+				req.SetBasicAuth(test.user, test.user)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			assert.Equal(t, test.status, resp.StatusCode)
+		})
+	}
 }
 
 func TestCrossOrigin(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -778,6 +779,63 @@ func TestMiddlewareCORSWithAuth(t *testing.T) {
 				require.Equal(t, http.StatusOK, resp.StatusCode, "OPTIONS with good creds should return ok")
 				testExpectRespBody(t, resp, []byte("secret-page"))
 			})
+		})
+	}
+}
+
+func TestMiddlewareLoopbackHost(t *testing.T) {
+	loopback := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1234}
+	loopback6 := &net.TCPAddr{IP: net.IPv6loopback, Port: 1234}
+	lan := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1234}
+	unix := &net.UnixAddr{Name: "/tmp/rclone.sock", Net: "unix"}
+	for _, test := range []struct {
+		name      string
+		localAddr net.Addr
+		tls       bool
+		allowHost []string
+		host      string
+		status    int
+	}{
+		{name: "IPv4", host: "127.0.0.1:1234", status: http.StatusOK},
+		{name: "IPv4NoPort", host: "127.0.0.1", status: http.StatusOK},
+		{name: "IPv6", host: "[::1]:1234", status: http.StatusOK},
+		{name: "IPv6NoPort", host: "[::1]", status: http.StatusOK},
+		{name: "IPv6Zone", host: "[::1%25lo]:1234", status: http.StatusOK},
+		{name: "OtherIP", host: "192.0.2.1:1234", status: http.StatusOK},
+		{name: "localhost", host: "localhost:1234", status: http.StatusOK},
+		{name: "LOCALHOST.", host: "LOCALHOST.:1234", status: http.StatusOK},
+		{name: "SubLocalhost", host: "app.localhost:1234", status: http.StatusOK},
+		{name: "Rebind", host: "rebind.evil.example:1234", status: http.StatusForbidden},
+		{name: "RebindNoPort", host: "rebind.evil.example", status: http.StatusForbidden},
+		{name: "RebindIPv6", localAddr: loopback6, host: "rebind.evil.example:1234", status: http.StatusForbidden},
+		{name: "FakeLocalhost", host: "localhost.evil.example", status: http.StatusForbidden},
+		{name: "AllowHost", allowHost: []string{"myhost.example"}, host: "MyHost.example:1234", status: http.StatusOK},
+		{name: "AllowHostOther", allowHost: []string{"myhost.example"}, host: "rebind.evil.example:1234", status: http.StatusForbidden},
+		{name: "AllowHostWithPort", allowHost: []string{"myhost.example:1234"}, host: "myhost.example:1234", status: http.StatusOK},
+		{name: "AllowHostWithDot", allowHost: []string{"MyHost.example."}, host: "myhost.example:1234", status: http.StatusOK},
+		{name: "TLS", tls: true, host: "rebind.evil.example:1234", status: http.StatusOK},
+		{name: "LAN", localAddr: lan, host: "myhost.example:1234", status: http.StatusOK},
+		{name: "Unix", localAddr: unix, host: "myhost.example", status: http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			localAddr := test.localAddr
+			if localAddr == nil {
+				localAddr = loopback
+			}
+			req := httptest.NewRequest("GET", "http://"+test.host+"/", nil)
+			req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, localAddr))
+			if test.tls {
+				req.TLS = &tls.ConnectionState{}
+			}
+			w := httptest.NewRecorder()
+			handler := MiddlewareLoopbackHost(test.allowHost, "--allow-host")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			handler.ServeHTTP(w, req)
+			assert.Equal(t, test.status, w.Code)
+			if test.status == http.StatusForbidden {
+				assert.Contains(t, w.Body.String(), "--allow-host")
+			}
 		})
 	}
 }

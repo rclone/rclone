@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -112,6 +113,11 @@ func newServer(ctx context.Context, opt *rc.Options, mux *http.ServeMux) (*Serve
 		middleware.SetHeader("Accept-Ranges", "bytes"),
 		middleware.SetHeader("Server", "rclone/"+fs.Version),
 	)
+
+	// Without auth a DNS rebinding web page could read from the rc
+	if !s.server.UsingAuth() && !slices.Contains(opt.AllowHost, "*") {
+		router.Use(libhttp.MiddlewareLoopbackHost(opt.AllowHost, "--rc-allow-host"))
+	}
 
 	// Add the debug handler which is installed in the default mux.
 	// Only do this if auth is enabled.
