@@ -289,6 +289,277 @@ func checkListing(t *testing.T, dir *Dir, want []string) {
 	assert.Equal(t, want, got)
 }
 
+// blockedListingFs wraps an Fs and blocks one directory listing until released.
+type blockedListingFs struct {
+	fs.Fs
+	slowDir     string
+	started     chan struct{}
+	release     chan struct{}
+	startedOnce sync.Once
+	releaseOnce sync.Once
+	listMu      sync.Mutex
+	listCount   int
+}
+
+func newBlockedListingFs(base fs.Fs, slowDir string) *blockedListingFs {
+	return &blockedListingFs{
+		Fs:      base,
+		slowDir: slowDir,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+// Name distinguishes the wrapper from the underlying Fs for VFS cache tests.
+func (f *blockedListingFs) Name() string { return f.Fs.Name() + "-blocked-listing" }
+
+// List blocks the configured directory until releaseListing is called.
+func (f *blockedListingFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	if dir == f.slowDir {
+		f.listMu.Lock()
+		f.listCount++
+		f.listMu.Unlock()
+	}
+	entries, err := f.Fs.List(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	if dir == f.slowDir {
+		f.startedOnce.Do(func() { close(f.started) })
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return entries, nil
+}
+
+func (f *blockedListingFs) listings() int {
+	f.listMu.Lock()
+	defer f.listMu.Unlock()
+	return f.listCount
+}
+
+func (f *blockedListingFs) releaseListing() {
+	f.releaseOnce.Do(func() { close(f.release) })
+}
+
+func setupBlockedListing(t *testing.T, base fs.Fs) (*VFS, *blockedListingFs, *Dir, *Dir) {
+	t.Helper()
+	f := newBlockedListingFs(base, "parent/slow")
+	opt := vfscommon.Opt
+	opt.DirCacheTime = fs.Duration(time.Hour)
+	opt.PollInterval = 0
+	vfs := New(context.Background(), f, &opt)
+	t.Cleanup(func() {
+		f.releaseListing()
+		vfs.Shutdown()
+	})
+
+	node, err := vfs.Stat("parent")
+	require.NoError(t, err)
+	parent := node.(*Dir)
+	_, err = parent.ReadDirAll()
+	require.NoError(t, err)
+	node, err = vfs.Stat("parent/slow")
+	require.NoError(t, err)
+	slow := node.(*Dir)
+	return vfs, f, parent, slow
+}
+
+func startBlockedListing(t *testing.T, f *blockedListingFs, slow *Dir) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, err := slow.ReadDirAll()
+		done <- err
+	}()
+	select {
+	case <-f.started:
+	case <-time.After(time.Second):
+		t.Fatal("slow listing did not start")
+	}
+	return done
+}
+
+func waitForListing(t *testing.T, f *blockedListingFs, done <-chan error) {
+	t.Helper()
+	f.releaseListing()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("slow listing did not finish after release")
+	}
+}
+
+func TestDirAddObjectDuringListing(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("requires the local test filesystem")
+	}
+	r := fstest.NewRun(t)
+	r.WriteObject(context.Background(), "parent/slow/during", "old", t1)
+	_, f, _, slow := setupBlockedListing(t, r.Fremote)
+	done := startBlockedListing(t, f, slow)
+
+	r.WriteObject(context.Background(), "parent/slow/during", "new content", t1.Add(time.Second))
+	obj, err := r.Fremote.NewObject(context.Background(), "parent/slow/during")
+	require.NoError(t, err)
+	added := newFile(slow, slow.Path(), obj, "during")
+	slow.addObject(added)
+
+	waitForListing(t, f, done)
+	assert.Equal(t, 1, f.listings(), "the raced listing should commit without a retry")
+	nodes, err := slow.ReadDirAll()
+	require.NoError(t, err)
+	assert.Len(t, nodes, 1)
+	slow.mu.RLock()
+	got := slow.items["during"]
+	slow.mu.RUnlock()
+	require.Same(t, added, got, "the stale listing must not replace the newer object")
+	assert.Equal(t, int64(len("new content")), got.Size())
+}
+
+func TestDirCleanupDuringListingWithVirtualEntries(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("requires the local test filesystem")
+	}
+	r := fstest.NewRun(t)
+	r.WriteObject(context.Background(), "parent/slow/during", "old", t1)
+	_, f, _, slow := setupBlockedListing(t, r.Fremote)
+	slow.addObject(newFile(slow, slow.Path(), nil, "uploading"))
+	done := startBlockedListing(t, f, slow)
+
+	r.WriteObject(context.Background(), "parent/slow/during", "new content", t1.Add(time.Second))
+	obj, err := r.Fremote.NewObject(context.Background(), "parent/slow/during")
+	require.NoError(t, err)
+	added := newFile(slow, slow.Path(), obj, "during")
+	slow.addObject(added)
+
+	// Exercise the callback used by the cleanup timer without waiting for it.
+	slow.cacheCleanup()
+	waitForListing(t, f, done)
+	assert.Equal(t, 1, f.listings(), "cleanup with retained virtual entries must not discard the listing")
+	nodes, err := slow.ReadDirAll()
+	require.NoError(t, err)
+	assert.Len(t, nodes, 2)
+	slow.mu.RLock()
+	got := slow.items["during"]
+	_, found := slow.items["uploading"]
+	slow.mu.RUnlock()
+	require.Same(t, added, got, "the stale listing must not replace the completed upload")
+	assert.Equal(t, int64(len("new content")), got.Size())
+	assert.True(t, found, "the in-progress virtual entry must keep the cache retained")
+}
+
+func TestDirOperationsDoNotWaitForSlowChildListing(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("requires the local test filesystem")
+	}
+	r := fstest.NewRun(t)
+	r.WriteObject(context.Background(), "parent/slow/file", "slow", t1)
+	r.WriteObject(context.Background(), "parent/sibling/file", "sibling", t1)
+
+	t.Run("parent listing", func(t *testing.T) {
+		_, f, parent, slow := setupBlockedListing(t, r.Fremote)
+		slowDone := startBlockedListing(t, f, slow)
+		parentDone := make(chan error, 1)
+		go func() {
+			_, err := parent.ReadDirAll()
+			parentDone <- err
+		}()
+		select {
+		case err := <-parentDone:
+			require.NoError(t, err)
+		case <-time.After(200 * time.Millisecond):
+			waitForListing(t, f, slowDone)
+			select {
+			case err := <-parentDone:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				t.Fatal("parent listing did not finish after release")
+			}
+			t.Fatal("parent listing waited for the slow child listing")
+		}
+		waitForListing(t, f, slowDone)
+	})
+
+	t.Run("slow child lookup", func(t *testing.T) {
+		vfs, f, _, slow := setupBlockedListing(t, r.Fremote)
+		slowDone := startBlockedListing(t, f, slow)
+		lookupDone := make(chan error, 1)
+		go func() {
+			_, err := vfs.Stat("parent/slow/file")
+			lookupDone <- err
+		}()
+		select {
+		case err := <-lookupDone:
+			t.Fatalf("slow child lookup completed before listing release: %v", err)
+		case <-time.After(200 * time.Millisecond):
+		}
+		waitForListing(t, f, slowDone)
+		select {
+		case err := <-lookupDone:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("slow child lookup did not finish after release")
+		}
+	})
+
+	t.Run("expired parent cache", func(t *testing.T) {
+		vfs, f, parent, slow := setupBlockedListing(t, r.Fremote)
+		parent.mu.Lock()
+		parent.read = time.Now().Add(-time.Hour)
+		parent.mu.Unlock()
+		slowDone := startBlockedListing(t, f, slow)
+		lookupDone := make(chan error, 1)
+		go func() {
+			_, err := vfs.Stat("parent/sibling/file")
+			lookupDone <- err
+		}()
+		select {
+		case err := <-lookupDone:
+			require.NoError(t, err)
+		case <-time.After(200 * time.Millisecond):
+			waitForListing(t, f, slowDone)
+			select {
+			case err := <-lookupDone:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				t.Fatal("sibling lookup did not finish after release")
+			}
+			t.Fatal("sibling lookup waited for the slow child listing")
+		}
+		waitForListing(t, f, slowDone)
+	})
+
+	t.Run("invalidated listing", func(t *testing.T) {
+		vfs, f, _, slow := setupBlockedListing(t, r.Fremote)
+		slowDone := startBlockedListing(t, f, slow)
+		r.WriteObject(context.Background(), "parent/slow/new", "new", t2)
+		invalidated := make(chan struct{})
+		go func() {
+			slow.invalidateDir("parent/slow")
+			close(invalidated)
+		}()
+		select {
+		case <-invalidated:
+		case <-time.After(200 * time.Millisecond):
+			waitForListing(t, f, slowDone)
+			select {
+			case <-invalidated:
+			case <-time.After(time.Second):
+				t.Fatal("cache invalidation did not finish after release")
+			}
+			t.Fatal("cache invalidation waited for the slow child listing")
+		}
+		waitForListing(t, f, slowDone)
+		_, err := vfs.Stat("parent/slow/new")
+		require.NoError(t, err)
+	})
+}
+
 func TestDirReadDirAll(t *testing.T) {
 	r, vfs := newTestVFS(t)
 

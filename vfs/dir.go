@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -31,13 +32,19 @@ type Dir struct {
 	f            fs.Fs       // read only
 	cleanupTimer *time.Timer // read only: timer to call cacheCleanup
 
-	mu      sync.RWMutex // protects the following
-	parent  *Dir         // parent, nil for root
-	path    string
-	entry   fs.Directory
-	read    time.Time         // time directory entry last read
-	items   map[string]Node   // directory entries - can be empty but not nil
-	virtual map[string]vState // virtual directory entries - may be nil
+	mu                sync.RWMutex // protects the following
+	parent            *Dir         // parent, nil for root
+	path              string
+	entry             fs.Directory
+	read              time.Time         // time directory entry last read
+	items             map[string]Node   // directory entries - can be empty but not nil
+	virtual           map[string]vState // virtual directory entries - may be nil
+	generation        uint64            // incremented whenever cached contents change
+	listGeneration    uint64            // incremented when an in-flight listing must be discarded
+	listing           bool              // whether a remote listing is in progress
+	listingGeneration uint64            // content generation when the listing started
+	virtualGeneration map[string]uint64 // generation of each virtual addition
+	readMu            sync.Mutex        // serializes remote directory listings
 
 	modTimeMu sync.Mutex // protects the following - leaf lock: take no other locks while holding it
 	modTime   time.Time
@@ -232,16 +239,26 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 	defer d.mu.Unlock()
 
 	// Purge any unnecessary virtual entries
-	d._purgeVirtual()
+	var preserve map[string]struct{}
+	if d.listing {
+		preserve = d._virtualAdditionsSince(d.listingGeneration)
+	}
+	purgedVirtual := d._purgeVirtual(preserve)
 
 	// Don't clear directory entries if there are virtual entries in this
 	// directory or any children
 	hasVirtual = d.hasVirtual()
 	if !hasVirtual {
+		d.generation++
+		d.listGeneration++
 		d.read = time.Time{}
 		d.items = make(map[string]Node)
 		d.cleanupTimer.Stop()
 	} else {
+		if purgedVirtual {
+			d.generation++
+			d.listGeneration++
+		}
 		d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
 	}
 
@@ -266,6 +283,8 @@ func (d *Dir) invalidateDir(absPath string) {
 	node := d.vfs.root.cachedNode(absPath)
 	if dir, ok := node.(*Dir); ok {
 		dir.mu.Lock()
+		dir.generation++
+		dir.listGeneration++
 		if !dir.read.IsZero() {
 			fs.Debugf(dir.path, "invalidating directory cache")
 			dir.read = time.Time{}
@@ -363,6 +382,8 @@ func (d *Dir) _age(when time.Time) (age time.Duration, stale bool) {
 func (d *Dir) renameTree(dirPath string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.generation++
+	d.listGeneration++
 
 	// Make sure the path is correct for each node
 	if d.path != dirPath {
@@ -407,6 +428,8 @@ func (d *Dir) rename(newParent *Dir, fsDir fs.Directory) {
 	d.path = fsDir.Remote()
 	newPath := d.path
 	d.read = time.Time{}
+	d.generation++
+	d.listGeneration++
 	d.mu.Unlock()
 
 	// Rename any remaining items in the tree that we couldn't forget
@@ -437,6 +460,10 @@ func name(p string) string {
 // note that we add new objects rather than updating old ones
 func (d *Dir) addObject(node Node) {
 	d.mu.Lock()
+	d.generation++
+	if d.virtualGeneration == nil {
+		d.virtualGeneration = make(map[string]uint64)
+	}
 	leaf := node.Name()
 	d.items[leaf] = node
 	if d.virtual == nil {
@@ -450,6 +477,7 @@ func (d *Dir) addObject(node Node) {
 		d.addVirtual(1)
 	}
 	d.virtual[leaf] = vAdd
+	d.virtualGeneration[leaf] = d.generation
 	fs.Debugf(d.path, "Added virtual directory entry %v: %q", vAdd, leaf)
 	d.mu.Unlock()
 }
@@ -501,7 +529,10 @@ func (d *Dir) AddVirtual(leaf string, size int64, isDir bool) {
 // from a remote directory listing.
 func (d *Dir) delObject(leaf string) {
 	d.mu.Lock()
+	d.generation++
+	d.listGeneration++
 	delete(d.items, leaf)
+	delete(d.virtualGeneration, leaf)
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
 	}
@@ -524,22 +555,64 @@ func (d *Dir) DelVirtual(leaf string) {
 	d.delObject(leaf)
 }
 
-// read the directory and sets d.items - must be called with the lock held
+// read the directory and sets d.items
 func (d *Dir) _readDir() error {
-	when := time.Now()
-	if age, stale := d._age(when); stale {
-		if age != 0 {
-			fs.Debugf(d.path, "Re-reading directory (%v old)", age)
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
+	return d._readDirLocked()
+}
+
+// _readDirLocked reads the directory while holding d.readMu.
+func (d *Dir) _readDirLocked() error {
+	for {
+		d.mu.Lock()
+		when := time.Now()
+		age, stale := d._age(when)
+		f, dirPath, generation, listGeneration := d.f, d.path, d.generation, d.listGeneration
+		if !stale {
+			d.mu.Unlock()
+			return nil
 		}
-	} else {
+		d.listing = true
+		d.listingGeneration = generation
+		d.mu.Unlock()
+		if age != 0 {
+			fs.Debugf(dirPath, "Re-reading directory (%v old)", age)
+		}
+
+		entries, err := d.listDir(d.vfs.ctx, f, dirPath)
+		d.mu.Lock()
+		d.listing = false
+		if err != nil {
+			d.mu.Unlock()
+			return err
+		}
+
+		if d.path != dirPath || d.listGeneration != listGeneration {
+			d.mu.Unlock()
+			continue
+		}
+		preserveVirtual := d._virtualAdditionsSince(generation)
+		err = d._readDirFromEntriesWithVirtuals(entries, nil, time.Time{}, preserveVirtual)
+		if err != nil {
+			d.mu.Unlock()
+			return err
+		}
+		d.read = time.Now()
+		d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
+		d.mu.Unlock()
 		return nil
 	}
-	entries, err := list.DirSorted(d.vfs.ctx, d.f, false, d.path)
+}
+
+// listDir reads and normalizes a single remote directory without taking d.mu.
+func (d *Dir) listDir(ctx context.Context, f fs.Fs, dirPath string) (entries fs.DirEntries, err error) {
+	entries, err = list.DirSorted(ctx, f, false, dirPath)
 	if err == fs.ErrorDirNotFound {
 		// We treat directory not found as empty because we
 		// create directories on the fly
 	} else if err != nil {
-		return err
+		return nil, err
 	}
 
 	if d.vfs.Opt.BlockNormDupes { // do this only if requested, as it will have a performance hit
@@ -571,15 +644,7 @@ func (d *Dir) _readDir() error {
 		entries = filteredEntries
 	}
 
-	err = d._readDirFromEntries(entries, nil, time.Time{})
-	if err != nil {
-		return err
-	}
-
-	d.read = time.Now()
-	d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
-
-	return nil
+	return entries, nil
 }
 
 // update d.items for each dir in the DirTree below this one and
@@ -589,17 +654,33 @@ func (d *Dir) _readDirFromDirTree(dirTree dirtree.DirTree, when time.Time) error
 }
 
 // Remove the virtual directory entry leaf
-func (d *Dir) _deleteVirtual(name string) {
+func (d *Dir) _deleteVirtual(name string) bool {
 	virtualState, ok := d.virtual[name]
 	if !ok {
-		return
+		return false
 	}
 	delete(d.virtual, name)
+	delete(d.virtualGeneration, name)
 	d.addVirtual(-1)
 	if len(d.virtual) == 0 {
 		d.virtual = nil
+		d.virtualGeneration = nil
 	}
 	fs.Debugf(d.path, "Removed virtual directory entry %v: %q", virtualState, name)
+	return true
+}
+
+// _virtualAdditionsSince returns virtual additions made after generation.
+//
+// must be called with the Dir lock held
+func (d *Dir) _virtualAdditionsSince(generation uint64) map[string]struct{} {
+	additions := make(map[string]struct{})
+	for name, state := range d.virtual {
+		if (state == vAddFile || state == vAddDir) && d.virtualGeneration[name] > generation {
+			additions[name] = struct{}{}
+		}
+	}
+	return additions
 }
 
 // Purge virtual entries assuming the directory has just been re-read
@@ -613,15 +694,18 @@ func (d *Dir) _deleteVirtual(name string) {
 // OK.
 //
 // 2) vFileAdd that are being written or uploaded
-func (d *Dir) _purgeVirtual() {
+func (d *Dir) _purgeVirtual(preserve map[string]struct{}) (purged bool) {
 	canHaveEmptyDirectories := d.f.Features().CanHaveEmptyDirectories
 	for name, virtualState := range d.virtual {
+		if _, ok := preserve[name]; ok {
+			continue
+		}
 		switch virtualState {
 		case vAddDir:
 			if canHaveEmptyDirectories {
 				// if remote can have empty directories then a
 				// new dir will be read in the listing
-				d._deleteVirtual(name)
+				purged = d._deleteVirtual(name) || purged
 				//} else {
 				// leave the empty directory marker
 			}
@@ -630,13 +714,13 @@ func (d *Dir) _purgeVirtual() {
 			node, ok := d.items[name]
 			if !ok {
 				// if the object has disappeared somehow then remove the virtual
-				d._deleteVirtual(name)
+				purged = d._deleteVirtual(name) || purged
 				continue
 			}
 			f, ok := node.(*File)
 			if !ok {
 				// if the object isn't a file then remove the virtual as it is wrong
-				d._deleteVirtual(name)
+				purged = d._deleteVirtual(name) || purged
 				continue
 			}
 			if f.writingInProgress() {
@@ -647,11 +731,12 @@ func (d *Dir) _purgeVirtual() {
 				// if object in use or dirty then leave virtual
 				continue
 			}
-			d._deleteVirtual(name)
+			purged = d._deleteVirtual(name) || purged
 		default:
-			d._deleteVirtual(name)
+			purged = d._deleteVirtual(name) || purged
 		}
 	}
+	return purged
 }
 
 // Manage the virtuals in a listing
@@ -663,9 +748,9 @@ type manageVirtuals map[string]struct{}
 // be removed.
 //
 // must be called with the Dir lock held
-func (d *Dir) _newManageVirtuals() manageVirtuals {
+func (d *Dir) _newManageVirtuals(preserve map[string]struct{}) manageVirtuals {
 	tv := make(manageVirtuals)
-	d._purgeVirtual()
+	d._purgeVirtual(preserve)
 	return tv
 }
 
@@ -726,8 +811,14 @@ func (mv manageVirtuals) end(d *Dir) {
 // update d.items and if dirTree is not nil update each dir in the DirTree below this one and
 // set the last read time - must be called with the lock held
 func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree, when time.Time) error {
+	return d._readDirFromEntriesWithVirtuals(entries, dirTree, when, nil)
+}
+
+func (d *Dir) _readDirFromEntriesWithVirtuals(entries fs.DirEntries, dirTree dirtree.DirTree, when time.Time, preserve map[string]struct{}) error {
+	d.generation++
+	d.listGeneration++
 	var err error
-	mv := d._newManageVirtuals()
+	mv := d._newManageVirtuals(preserve)
 	for _, entry := range entries {
 		name := path.Base(entry.Remote())
 		if d.vfs.Opt.Links {
@@ -736,6 +827,9 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 		// Check after removing the suffix so "...rclonelink" can't
 		// become an entry called ".."
 		if name == "" || name == "." || name == ".." {
+			continue
+		}
+		if _, ok := preserve[name]; ok {
 			continue
 		}
 		node := d.items[name]
@@ -813,10 +907,14 @@ func (d *Dir) readDirTree() error {
 
 // readDir forces a refresh of the directory
 func (d *Dir) readDir() error {
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.read = time.Time{}
-	return d._readDir()
+	d.generation++
+	d.listGeneration++
+	d.mu.Unlock()
+	return d._readDirLocked()
 }
 
 // jsonErrorf formats the string according to a format specifier and
@@ -870,14 +968,13 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 // returns a custom error if directory on a case-insensitive file system
 // contains files with names that differ only by case.
 func (d *Dir) stat(leaf string) (Node, error) {
-	d.mu.Lock()
 	err := d._readDir()
 	if err != nil {
-		d.mu.Unlock()
 		return nil, err
 	}
+	d.mu.RLock()
 	item, ok := d.items[leaf]
-	d.mu.Unlock()
+	d.mu.RUnlock()
 
 	// Look for a metadata file
 	if !ok {
@@ -921,12 +1018,12 @@ func (d *Dir) stat(leaf string) (Node, error) {
 
 // Check to see if a directory is empty
 func (d *Dir) isEmpty() (bool, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	err := d._readDir()
 	if err != nil {
 		return false, err
 	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return len(d.items) == 0, nil
 }
 
@@ -1003,17 +1100,16 @@ func (d *Dir) Stat(name string) (node Node, err error) {
 // ReadDirAll reads the contents of the directory sorted
 func (d *Dir) ReadDirAll() (items Nodes, err error) {
 	// fs.Debugf(d.path, "Dir.ReadDirAll")
-	d.mu.Lock()
 	err = d._readDir()
 	if err != nil {
 		fs.Debugf(d.path, "Dir.ReadDirAll error: %v", err)
-		d.mu.Unlock()
 		return nil, err
 	}
+	d.mu.RLock()
 	for _, item := range d.items {
 		items = append(items, item)
 	}
-	d.mu.Unlock()
+	d.mu.RUnlock()
 	sort.Sort(items)
 	// fs.Debugf(d.path, "Dir.ReadDirAll OK with %d entries", len(items))
 	return items, nil
@@ -1185,6 +1281,8 @@ func (d *Dir) RemoveAll() error {
 
 // DirEntry returns the underlying fs.DirEntry
 func (d *Dir) DirEntry() (entry fs.DirEntry) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return d.entry
 }
 
