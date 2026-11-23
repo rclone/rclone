@@ -116,13 +116,20 @@ func (b *Persistent) String() string {
 func (b *Persistent) connect() error {
 	var err error
 
-	err = os.MkdirAll(b.dataPath, os.ModePerm)
+	err = os.MkdirAll(b.dataPath, 0700)
 	if err != nil {
 		return fmt.Errorf("failed to create a data directory %q: %w", b.dataPath, err)
 	}
-	b.db, err = bolt.Open(b.dbPath, 0644, &bolt.Options{Timeout: b.features.DbWaitTime})
+	// Caches created by older versions may be readable by other users
+	if err := os.Chmod(b.dataPath, 0700); err != nil {
+		fs.Logf(b, "Failed to make data directory private: %v", err)
+	}
+	b.db, err = bolt.Open(b.dbPath, 0600, &bolt.Options{Timeout: b.features.DbWaitTime})
 	if err != nil {
 		return fmt.Errorf("failed to open a cache connection to %q: %w", b.dbPath, err)
+	}
+	if err := os.Chmod(b.dbPath, 0600); err != nil {
+		fs.Logf(b, "Failed to make cache database private: %v", err)
 	}
 	if b.features.PurgeDb {
 		b.Purge()
@@ -331,7 +338,7 @@ func (b *Persistent) RemoveDir(fp string) error {
 	// safe to ignore as the files might not have been open
 	if err == nil {
 		_ = os.RemoveAll(path.Join(b.dataPath, fp))
-		_ = os.MkdirAll(b.dataPath, os.ModePerm)
+		_ = os.MkdirAll(b.dataPath, 0700)
 	}
 
 	return err
@@ -482,10 +489,10 @@ func (b *Persistent) GetChunk(cachedObject *Object, offset int64) ([]byte, error
 
 // AddChunk adds a new chunk of a cached object
 func (b *Persistent) AddChunk(fp string, data []byte, offset int64) error {
-	_ = os.MkdirAll(path.Join(b.dataPath, fp), os.ModePerm)
+	_ = os.MkdirAll(path.Join(b.dataPath, fp), 0700)
 
 	filePath := path.Join(b.dataPath, fp, strconv.FormatInt(offset, 10))
-	err := os.WriteFile(filePath, data, os.ModePerm)
+	err := os.WriteFile(filePath, data, 0600)
 	if err != nil {
 		return err
 	}
@@ -704,7 +711,7 @@ func (b *Persistent) Purge() {
 	if err != nil {
 		fs.Errorf(b, "issue removing data folder: %v", err)
 	}
-	err = os.MkdirAll(b.dataPath, os.ModePerm)
+	err = os.MkdirAll(b.dataPath, 0700)
 	if err != nil {
 		fs.Errorf(b, "issue removing data folder: %v", err)
 	}
