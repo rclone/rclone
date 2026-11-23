@@ -1144,7 +1144,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	}
 
 	// Do the move
-	err = os.Rename(srcObj.path, dstObj.path)
+	err = f.rename(srcObj.path, dstObj.path)
 	if os.IsNotExist(err) {
 		// race condition, source was deleted in the meantime
 		return nil, err
@@ -1727,6 +1727,24 @@ func (f *Fs) remove(localPath string) (err error) {
 	}
 	defer fs.CheckClose(root, &err)
 	return remove(rel, root.Remove)
+}
+
+// rename renames srcPath to dstPath, replacing any file at dstPath. When
+// translating symlinks dstPath is resolved through os.Root so a parent
+// directory swapped for a symlink after it was checked can't redirect the
+// rename out of the destination.
+//
+// The root itself is trusted, so renaming onto it isn't confined.
+func (f *Fs) rename(srcPath, dstPath string) (err error) {
+	if !f.opt.TranslateSymlinks || dstPath == f.root {
+		return os.Rename(srcPath, dstPath)
+	}
+	root, dstRel, err := f.osRoot(dstPath)
+	if err != nil {
+		return err
+	}
+	defer fs.CheckClose(root, &err)
+	return f.renameInRoot(root, srcPath, dstRel)
 }
 
 // mkdirAll makes all the directories needed to store the object
