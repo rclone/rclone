@@ -437,11 +437,11 @@ func NewFs(ctx context.Context, name, rootPath string, m configmap.Mapper) (fs.F
 	if filepath.Ext(chunkPath) != "" {
 		chunkPath = filepath.Dir(chunkPath)
 	}
-	err = os.MkdirAll(dbPath, os.ModePerm)
+	err = os.MkdirAll(dbPath, 0700)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create cache directory %v: %w", dbPath, err)
 	}
-	err = os.MkdirAll(chunkPath, os.ModePerm)
+	err = os.MkdirAll(chunkPath, 0700)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create cache directory %v: %w", chunkPath, err)
 	}
@@ -487,7 +487,7 @@ func NewFs(ctx context.Context, name, rootPath string, m configmap.Mapper) (fs.F
 	}
 
 	if f.opt.TempWritePath != "" {
-		err = os.MkdirAll(f.opt.TempWritePath, os.ModePerm)
+		err = os.MkdirAll(f.opt.TempWritePath, 0700)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create cache directory %v: %w", f.opt.TempWritePath, err)
 		}
