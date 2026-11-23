@@ -1215,7 +1215,7 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	}
 
 	// Do the move
-	err = os.Rename(srcPath, dstPath)
+	err = f.rename(srcPath, dstPath)
 	if os.IsNotExist(err) {
 		// race condition, source was deleted in the meantime
 		return err
