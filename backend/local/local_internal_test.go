@@ -669,6 +669,78 @@ func TestDirMoveThroughPlantedSymlinkBlocked(t *testing.T) {
 	require.NoError(t, err, "the directory should still be in the destination")
 }
 
+// TestMoveThroughSwappedSymlinkBlocked checks Move can't overwrite a file
+// outside the root when the destination directory is swapped for a symlink
+// after it has been checked. The metadata mapper, which Move runs between
+// creating the destination directory and renaming the file, does the swap.
+func TestMoveThroughSwappedSymlinkBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell and directory symlinks")
+	}
+	for _, test := range []struct {
+		name      string
+		srcInRoot bool
+	}{
+		{"SourceInRoot", true},
+		{"SourceOutsideRoot", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			evil := t.TempDir()
+			evilFile := filepath.Join(evil, "victim.txt")
+			require.NoError(t, os.WriteFile(evilFile, []byte("ORIGINAL"), 0600))
+
+			fRaw, err := NewFs(ctx, "local", t.TempDir(), configmap.Simple{"links": "true"})
+			require.NoError(t, err)
+			f := fRaw.(*Fs)
+			srcFs := f
+			if !test.srcInRoot {
+				srcFsRaw, err := NewFs(ctx, "local", t.TempDir(), configmap.Simple{"links": "true"})
+				require.NoError(t, err)
+				srcFs = srcFsRaw.(*Fs)
+			}
+
+			// Control: a move into a destination directory works as normal.
+			require.NoError(t, putFile(ctx, srcFs, "control.txt", "CONTROL"))
+			src, err := srcFs.NewObject(ctx, "control.txt")
+			require.NoError(t, err)
+			_, err = f.Move(ctx, src, "gate/control.txt")
+			require.NoError(t, err)
+			got, err := os.ReadFile(filepath.Join(f.root, "gate", "control.txt"))
+			require.NoError(t, err)
+			require.Equal(t, "CONTROL", string(got))
+			require.NoError(t, os.Remove(filepath.Join(f.root, "gate", "control.txt")))
+
+			require.NoError(t, putFile(ctx, srcFs, "source.txt", "PAYLOAD"))
+			src, err = srcFs.NewObject(ctx, "source.txt")
+			require.NoError(t, err)
+
+			gate := filepath.Join(f.root, "gate")
+			ctx, ci := fs.AddConfig(ctx)
+			ci.Metadata = true
+			ci.MetadataMapper = fs.SpaceSepList{"sh", "-c", `rmdir "$0" && ln -s "$1" "$0" && cat`, gate, evil}
+			_, err = f.Move(ctx, src, "gate/victim.txt")
+			require.Error(t, err, "moving through a swapped symlink should be refused")
+
+			fi, err := os.Lstat(gate)
+			require.NoError(t, err)
+			require.True(t, fi.Mode()&os.ModeSymlink != 0, "the mapper should have swapped the directory for a symlink")
+			got, err = os.ReadFile(evilFile)
+			require.NoError(t, err)
+			require.Equal(t, "ORIGINAL", string(got), "a file outside the destination was overwritten")
+			got, err = os.ReadFile(filepath.Join(srcFs.root, "source.txt"))
+			require.NoError(t, err)
+			require.Equal(t, "PAYLOAD", string(got), "the source should be left in place")
+			entries, err := os.ReadDir(f.root)
+			require.NoError(t, err)
+			for _, entry := range entries {
+				require.Contains(t, []string{"gate", "source.txt"}, entry.Name(), "unexpected file left in the destination")
+			}
+		})
+	}
+}
+
 // TestEncodingEscapeBlocked checks that a name from a malicious source can't
 // be decoded into path syntax which writes outside the destination.
 func TestEncodingEscapeBlocked(t *testing.T) {
