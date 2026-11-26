@@ -8,7 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -155,7 +157,8 @@ func (e *e2eTestingContext) installRcloneConfig(t *testing.T) {
 // prevent accidental changes in the real home directory, it sets the HOME
 // variable to a subdirectory of the temp directory. It also ensures that the
 // git-annex-remote-rclone-builtin symlink will be found by extending the PATH.
-func (e *e2eTestingContext) runInRepo(t *testing.T, command string, args ...string) {
+func (e *e2eTestingContext) runInRepo(t *testing.T, command string, args ...string) string {
+	t.Helper()
 	if testing.Verbose() {
 		t.Logf("Running %s %v\n", command, args)
 	}
@@ -167,6 +170,77 @@ func (e *e2eTestingContext) runInRepo(t *testing.T, command string, args ...stri
 	}
 	buf, err := cmd.CombinedOutput()
 	require.NoError(t, err, fmt.Sprintf("+ %s %v failed:\n%s\n", command, args, buf))
+	return string(buf)
+}
+
+func TestAsyncProtocolLogPrefix(t *testing.T) {
+	const prefix = "[2026-11-26 16:58:31.458191008] (Annex.ExternalAddonProcess) /tmp/helper[1] "
+	output := prefix + "<-- EXTENSIONS INFO ASYNC\n" +
+		prefix + "--> EXTENSIONS ASYNC\n" +
+		prefix + "--> J 1 PREPARE-SUCCESS\n" +
+		prefix + "--> J 1 TRANSFER-SUCCESS STORE key1\n" +
+		"copy file2 (from MyTestRemote...) " + prefix + "--> J 2 TRANSFER-SUCCESS STORE key2\n"
+	checkAsyncTransfers(t, output, "STORE", 2)
+}
+
+// Progress output can precede the debug prefix in CombinedOutput.
+const annexDebugPrefix = `(?m)\[[0-9]{4}-[0-9]{2}-[0-9]{2} [^\r\n\]]+\] \([^\r\n)]+\) `
+
+// checkAsyncProtocol checks negotiation and tagged replies when git-annex offers ASYNC.
+func checkAsyncProtocol(t *testing.T, output string) bool {
+	t.Helper()
+	messages := regexp.MustCompile(annexDebugPrefix+`([^\r\n]+?) (<--|-->) ([^\r\n]+)`).FindAllStringSubmatch(output, -1)
+	require.NotEmpty(t, messages, "git-annex --debug must report the helper protocol")
+	offered := map[string]bool{}
+	accepted := map[string]bool{}
+	taggedReplies := map[string]bool{}
+	for _, message := range messages {
+		process, direction, body := message[1], message[2], message[3]
+		fields := strings.Fields(body)
+		if fields[0] == "EXTENSIONS" && slices.Contains(fields[1:], "ASYNC") {
+			if direction == "<--" {
+				offered[process] = true
+			} else {
+				accepted[process] = true
+			}
+			t.Logf("%s %s %s", process, direction, body)
+		}
+		if direction == "-->" && fields[0] == "J" {
+			require.GreaterOrEqual(t, len(fields), 3)
+			if strings.HasSuffix(fields[2], "-SUCCESS") && !taggedReplies[process] {
+				taggedReplies[process] = true
+				t.Logf("%s %s %s", process, direction, body)
+			}
+		}
+	}
+	for process := range offered {
+		require.True(t, accepted[process], "%s must accept the advertised ASYNC extension", process)
+		require.True(t, taggedReplies[process], "%s must reply with job tags after negotiating ASYNC", process)
+	}
+	if len(offered) == 0 {
+		t.Log("git-annex did not advertise ASYNC; exercised the serial protocol")
+	}
+	return len(offered) != 0
+}
+
+// checkAsyncTransfers checks that multiple transfer jobs share one helper process.
+func checkAsyncTransfers(t *testing.T, output, operation string, wantFiles int) {
+	t.Helper()
+	if !checkAsyncProtocol(t, output) {
+		return
+	}
+	pattern := annexDebugPrefix + `([^\r\n]+?) --> J (\S+) TRANSFER-SUCCESS ` + operation + ` (\S+)`
+	transfers := regexp.MustCompile(pattern).FindAllStringSubmatch(output, -1)
+	processes, jobs, keys := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, transfer := range transfers {
+		processes[transfer[1]] = true
+		jobs[transfer[2]] = true
+		keys[transfer[3]] = true
+		t.Logf("%s --> J %s TRANSFER-SUCCESS %s %s", transfer[1], transfer[2], operation, transfer[3])
+	}
+	require.Len(t, processes, 1, "parallel transfers must share one ASYNC helper")
+	require.GreaterOrEqual(t, len(jobs), 2, "parallel transfers must use multiple job IDs")
+	require.Len(t, keys, wantFiles, "all files must complete with tagged transfer responses")
 }
 
 // createGitRepo creates an empty git-annex repository in the ephemeral repo
@@ -265,9 +339,11 @@ func TestEndToEnd(t *testing.T) {
 			// protocol operation but skips the key size and chunking matrix
 			// that mostly tests git-annex itself.
 			if mode == layoutModeNodir {
-				testingContext.runInRepo(t, "git", "annex", "testremote", "MyTestRemote")
+				output := testingContext.runInRepo(t, "git", "annex", "testremote", "--debug", "MyTestRemote")
+				checkAsyncProtocol(t, output)
 			} else {
-				testingContext.runInRepo(t, "git", "annex", "testremote", "--fast", "MyTestRemote")
+				output := testingContext.runInRepo(t, "git", "annex", "testremote", "--debug", "--fast", "MyTestRemote")
+				checkAsyncProtocol(t, output)
 			}
 		})
 	}
@@ -325,7 +401,8 @@ func TestEndToEndMigration(t *testing.T) {
 				"rcloneprefix="+remoteStorage,
 			)
 
-			tc.runInRepo(t, "git", "annex", "fsck", "--from=MigratedRemote", "foo")
+			output := tc.runInRepo(t, "git", "annex", "fsck", "--debug", "--from=MigratedRemote", "foo")
+			checkAsyncProtocol(t, output)
 		})
 	}
 }
@@ -387,7 +464,8 @@ func TestEndToEndRepoLayoutCompat(t *testing.T) {
 			require.Equal(t, 1, countFilesRecursively(t, remoteStorage))
 			require.True(t, findFileWithContents(t, remoteStorage, fooFileContents))
 
-			tc.runInRepo(t, "git", "annex", "fsck", "--from=Experiment", "foo")
+			output := tc.runInRepo(t, "git", "annex", "fsck", "--debug", "--from=Experiment", "foo")
+			checkAsyncProtocol(t, output)
 			require.Equal(t, 1, countFilesRecursively(t, remoteStorage))
 			require.True(t, findFileWithContents(t, remoteStorage, fooFileContents))
 
@@ -422,5 +500,42 @@ func TestEndToEndRepoLayoutCompat(t *testing.T) {
 			require.Equal(t, 0, countFilesRecursively(t, remoteStorage))
 			require.False(t, findFileWithContents(t, remoteStorage, fooFileContents))
 		})
+	}
+}
+
+func TestEndToEndParallelTransfers(t *testing.T) {
+	t.Parallel()
+	skipE2eTestIfNecessary(t)
+
+	tc := makeE2eTestingContext(t)
+	tc.installRcloneGitannexSymlink(t)
+	tc.installRcloneConfig(t)
+	tc.createGitRepo(t)
+	remoteStorage := filepath.Join(tc.tempDir, "remotePrefix")
+	tc.runInRepo(t, "git", "annex", "initremote", "MyTestRemote",
+		"type=external", "externaltype=rclone-builtin", "encryption=none",
+		"rcloneremotename=MyRcloneRemote", "rcloneprefix="+remoteStorage,
+		"rclonelayout=nodir")
+
+	const fileCount = 8
+	contents := make([][]byte, fileCount)
+	for i := range contents {
+		contents[i] = bytes.Repeat([]byte{byte(i)}, 256*1024)
+		require.NoError(t, os.WriteFile(filepath.Join(tc.ephemeralRepoDir, fmt.Sprintf("file%d", i)), contents[i], 0600))
+	}
+	tc.runInRepo(t, "git", "annex", "add", ".")
+	t.Cleanup(func() { tc.runInRepo(t, "git", "annex", "drop", "--force", ".") })
+	tc.runInRepo(t, "git", "commit", "-m", "Add files")
+
+	output := tc.runInRepo(t, "git", "annex", "copy", "--debug", "-J2", "--to=MyTestRemote", ".")
+	checkAsyncTransfers(t, output, "STORE", fileCount)
+	require.Equal(t, fileCount, countFilesRecursively(t, remoteStorage))
+	tc.runInRepo(t, "git", "annex", "drop", "--force", ".")
+	output = tc.runInRepo(t, "git", "annex", "copy", "--debug", "-J2", "--from=MyTestRemote", ".")
+	checkAsyncTransfers(t, output, "RETRIEVE", fileCount)
+	for i, want := range contents {
+		got, err := os.ReadFile(filepath.Join(tc.ephemeralRepoDir, fmt.Sprintf("file%d", i)))
+		require.NoError(t, err)
+		require.Equal(t, want, got)
 	}
 }

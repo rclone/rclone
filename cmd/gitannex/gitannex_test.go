@@ -647,7 +647,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("INITREMOTE")
 			h.requireReadLineExact("INITREMOTE-FAILURE unknown layout mode: nonexistentLayoutMode")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "unknown layout mode: nonexistentLayoutMode",
 	},
@@ -676,7 +675,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("INITREMOTE")
 			h.requireReadLineExact("INITREMOTE-FAILURE remote does not exist or incorrectly contains a path: thisRemoteDoesNotExist")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "remote does not exist or incorrectly contains a path: thisRemoteDoesNotExist",
 	},
@@ -709,7 +707,6 @@ var fstestTestCases = []testCase{
 				h.requireReadLine(),
 			)
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "remote does not exist or incorrectly contains a path:",
 	},
@@ -733,7 +730,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("INITREMOTE")
 			h.requireReadLineExact("INITREMOTE-FAILURE backend does not exist: nonexistentBackend")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "backend does not exist:",
 	},
@@ -780,7 +776,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("INITREMOTE")
 			h.requireReadLineExact("INITREMOTE-FAILURE remote could not be parsed: :local")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "remote could not be parsed:",
 	},
@@ -827,7 +822,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("INITREMOTE")
 			h.requireReadLineExact("INITREMOTE-FAILURE remote does not exist or incorrectly contains a path: :local,description=banana:/bad/path")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "remote does not exist or incorrectly contains a path:",
 	},
@@ -929,7 +923,6 @@ var fstestTestCases = []testCase{
 			h.requireReadLineExact("VERSION 1")
 			h.requireWriteLine("ERROR foo")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "received error message from git-annex: foo",
 	},
@@ -945,12 +938,11 @@ var fstestTestCases = []testCase{
 
 			h.requireWriteLine("PREPARE")
 			h.requireReadLineExact("GETCONFIG rcloneremotename")
-			h.requireWriteLine("ERROR ineffable error")
+			h.requireWriteLine("BOGUS ineffable error")
 			h.requireReadLineExact("PREPARE-FAILURE Error getting configs")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
-		expectedError: "failed to parse config value: ERROR ineffable error",
+		expectedError: "failed to parse config value: BOGUS ineffable error",
 	},
 	{
 		label: "TransferStoreEmptyPath",
@@ -965,7 +957,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("TRANSFER STORE Key ")
 			h.requireReadLineExact("TRANSFER-FAILURE failed to parse file path")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "failed to parse file",
 	},
@@ -996,21 +987,21 @@ var fstestTestCases = []testCase{
 			require.False(t, h.server.extensionUnavailableResponse)
 
 			h.requireWriteLine("EXTENSIONS ASYNC")
-			h.requireReadLineExact("EXTENSIONS")
+			h.requireReadLineExact("EXTENSIONS ASYNC")
 			require.True(t, h.server.extensionInfo)
 			require.True(t, h.server.extensionAsync)
 			require.False(t, h.server.extensionGetGitRemoteName)
 			require.False(t, h.server.extensionUnavailableResponse)
 
 			h.requireWriteLine("EXTENSIONS GETGITREMOTENAME")
-			h.requireReadLineExact("EXTENSIONS")
+			h.requireReadLineExact("EXTENSIONS ASYNC")
 			require.True(t, h.server.extensionInfo)
 			require.True(t, h.server.extensionAsync)
 			require.True(t, h.server.extensionGetGitRemoteName)
 			require.False(t, h.server.extensionUnavailableResponse)
 
 			h.requireWriteLine("EXTENSIONS UNAVAILABLERESPONSE")
-			h.requireReadLineExact("EXTENSIONS")
+			h.requireReadLineExact("EXTENSIONS ASYNC")
 			require.True(t, h.server.extensionInfo)
 			require.True(t, h.server.extensionAsync)
 			require.True(t, h.server.extensionGetGitRemoteName)
@@ -1057,7 +1048,7 @@ var fstestTestCases = []testCase{
 			require.False(t, h.server.extensionUnavailableResponse)
 
 			h.requireWriteLine("EXTENSIONS ASYNC ASYNC")
-			h.requireReadLineExact("EXTENSIONS")
+			h.requireReadLineExact("EXTENSIONS ASYNC")
 			require.True(t, h.server.extensionInfo)
 			require.True(t, h.server.extensionAsync)
 			require.False(t, h.server.extensionGetGitRemoteName)
@@ -1083,7 +1074,7 @@ var fstestTestCases = []testCase{
 			require.False(t, h.server.extensionUnavailableResponse)
 
 			h.requireWriteLine("EXTENSIONS INFO ASYNC")
-			h.requireReadLineExact("EXTENSIONS")
+			h.requireReadLineExact("EXTENSIONS ASYNC")
 			require.True(t, h.server.extensionInfo)
 			require.True(t, h.server.extensionAsync)
 			require.False(t, h.server.extensionGetGitRemoteName)

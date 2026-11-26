@@ -2,40 +2,68 @@ package gitannex
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"sync"
 )
 
-// session exchanges line-delimited protocol messages with git-annex.
-// Calls are sequential: a query consumes the next message as its reply.
+// session owns the protocol streams and cancellation shared by all jobs.
 type session struct {
-	reader *bufio.Reader
-	writer io.Writer
-
-	// When true, print a transcript of messages sent and received to stderr.
-	verbose bool
+	reader   *bufio.Reader
+	input    io.Closer
+	writer   io.Writer
+	outputMu sync.Mutex
+	ctx      context.Context
+	cancel   context.CancelCauseFunc
+	stopOnce sync.Once
+	async    bool // Only the input dispatcher reads or changes negotiation state.
+	verbose  bool
 }
 
 func newSession(reader io.Reader, writer io.Writer) *session {
-	return &session{reader: bufio.NewReader(reader), writer: writer}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	input, _ := reader.(io.Closer)
+	return &session{reader: bufio.NewReader(reader), input: input, writer: writer, ctx: ctx, cancel: cancel}
 }
 
 func newStdioSession() *session {
 	return newSession(os.Stdin, os.Stdout)
 }
 
+// stop wakes query waiters and interrupts reads when the input supports Close.
+// Cancellation alone cannot interrupt an arbitrary Reader or Writer.
+func (s *session) stop(err error) {
+	s.stopOnce.Do(func() {
+		s.cancel(err)
+		if s.input != nil {
+			_ = s.input.Close()
+		}
+	})
+}
+
 func (s *session) sendMsg(msg string) {
+	s.outputMu.Lock()
+	defer s.outputMu.Unlock()
+	// A final global diagnostic may still be sent by the command after run.
+	if s.ctx.Err() != nil && !strings.HasPrefix(msg, "ERROR ") {
+		return
+	}
 	msg += "\n"
-	if _, err := io.WriteString(s.writer, msg); err != nil {
-		panic(err)
+	n, err := io.WriteString(s.writer, msg)
+	if err == nil && n != len(msg) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		s.stop(fmt.Errorf("error sending message: %w", err))
+		return
 	}
 	if s.verbose {
-		_, err := os.Stderr.WriteString(fmt.Sprintf("server sent %q\n", msg))
-		if err != nil {
-			panic(fmt.Errorf("failed to write verbose message to stderr: %w", err))
+		if _, err := fmt.Fprintf(os.Stderr, "server sent %q\n", msg); err != nil {
+			s.stop(fmt.Errorf("failed to write verbose message to stderr: %w", err))
 		}
 	}
 }
@@ -44,56 +72,16 @@ func (s *session) getMsg() (*messageParser, error) {
 	msg, err := s.reader.ReadString('\n')
 	if err != nil {
 		if len(msg) == 0 {
-			// Git-annex closes stdin when it is done with us, so failing to
-			// read a new line is not an error.
-			return nil, nil
+			return nil, err
 		}
 		return nil, fmt.Errorf("expected message to end with newline: %q", msg)
 	}
 	if s.verbose {
-		_, err := os.Stderr.WriteString(fmt.Sprintf("server received %q\n", msg))
-		if err != nil {
+		if _, err := fmt.Fprintf(os.Stderr, "server received %q\n", msg); err != nil {
 			return nil, fmt.Errorf("failed to write verbose message to stderr: %w", err)
 		}
 	}
 	return &messageParser{msg}, nil
-}
-
-// query sends a query and reads its reply before another request is handled.
-func (s *session) query(msg string) (*messageParser, error) {
-	s.sendMsg(msg)
-	return s.getMsg()
-}
-
-func (s *session) queryConfig(name string) (string, error) {
-	message, err := s.query(fmt.Sprintf("GETCONFIG %s", name))
-	if err != nil {
-		return "", err
-	}
-	valueKeyword, err := message.nextSpaceDelimitedParameter()
-	if err != nil || valueKeyword != "VALUE" {
-		return "", fmt.Errorf("failed to parse config value: %s %s", valueKeyword, message.line)
-	}
-	return message.finalParameter(), nil
-}
-
-func (s *session) queryDirhash(msg string) (string, error) {
-	parser, err := s.query(msg)
-	if err != nil {
-		return "", err
-	}
-	keyword, err := parser.nextSpaceDelimitedParameter()
-	if err != nil {
-		return "", err
-	}
-	if keyword != "VALUE" {
-		return "", fmt.Errorf("expected VALUE keyword, but got %q", keyword)
-	}
-	dirhash, err := parser.nextSpaceDelimitedParameter()
-	if err != nil {
-		return "", fmt.Errorf("failed to parse dirhash: %w", err)
-	}
-	return dirhash, nil
 }
 
 // messageParser helps parse messages we receive from git-annex into a sequence

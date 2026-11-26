@@ -2,6 +2,7 @@ package gitannex
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"strings"
@@ -11,35 +12,79 @@ import (
 )
 
 func TestSerialProtocol(t *testing.T) {
-	for _, test := range []struct {
-		name, input, output, err string
-	}{
-		{"ExtensionsBeforePrepare", "EXTENSIONS INFO ASYNC\nGETCOST\nGETAVAILABILITY\n", "VERSION 1\nEXTENSIONS\nCOST 200\nAVAILABILITY GLOBAL\n", ""},
-		{"GlobalError", "ERROR cannot continue with file name\nGETCOST\n", "VERSION 1\n", "received error message from git-annex: cannot continue with file name"},
-		{"IncompleteRequest", "GETCOST", "VERSION 1\n", `error receiving message: expected message to end with newline: "GETCOST"`},
-		{"EmptyRequest", "\n", "VERSION 1\n", "failed to parse command"},
-		{"UnexpectedRequest", "FUTURECOMMAND some arguments\n", "VERSION 1\n", "received unexpected message from git-annex: some arguments"},
-		{"BadConfig", "PREPARE\nERROR config failed\n", "VERSION 1\nGETCONFIG rcloneremotename\nPREPARE-FAILURE Error getting configs\n", "error getting configs: failed to parse config value: ERROR config failed"},
+	t.Run("ExtensionsBeforePrepare", func(t *testing.T) {
+		h := makeTestState(t)
+		h.startServer()
+		h.requireReadLineExact("VERSION 1")
+		h.requireWriteLine("EXTENSIONS INFO")
+		h.requireReadLineExact("EXTENSIONS")
+		h.requireWriteLine("GETCOST")
+		h.requireReadLineExact("COST 200")
+		h.requireWriteLine("GETAVAILABILITY")
+		h.requireReadLineExact("AVAILABILITY GLOBAL")
+		require.NoError(t, h.mockStdinW.Close())
+		require.NoError(t, h.waitServer())
+	})
+	for _, test := range []struct{ name, request, err string }{
+		{"GlobalError", "ERROR cannot continue with file name", "received error message from git-annex: cannot continue with file name"},
+		{"EmptyRequest", "", "failed to parse command"},
+		{"UnexpectedRequest", "FUTURECOMMAND some arguments", "received unexpected message from git-annex: some arguments"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var output bytes.Buffer
-			s := server{session: newSession(strings.NewReader(test.input), &output)}
-			err := s.run()
-			if test.err == "" {
-				require.NoError(t, err)
-			} else {
-				require.EqualError(t, err, test.err)
-			}
-			require.Equal(t, test.output, output.String())
+			h := makeTestState(t)
+			h.startServer()
+			h.requireReadLineExact("VERSION 1")
+			h.requireWriteLine(test.request)
+			require.EqualError(t, h.waitServer(), test.err)
 		})
 	}
+	t.Run("IncompleteRequest", func(t *testing.T) {
+		var output bytes.Buffer
+		s := server{session: newSession(strings.NewReader("GETCOST"), &output)}
+		require.EqualError(t, s.run(), `error receiving message: expected message to end with newline: "GETCOST"`)
+		require.Equal(t, "VERSION 1\n", output.String())
+	})
+	t.Run("BadConfig", func(t *testing.T) {
+		h := makeTestState(t)
+		h.startServer()
+		h.requireReadLineExact("VERSION 1")
+		h.requireWriteLine("PREPARE")
+		h.requireReadLineExact("GETCONFIG rcloneremotename")
+		h.requireWriteLine("BOGUS config failed")
+		h.requireReadLineExact("PREPARE-FAILURE Error getting configs")
+		require.EqualError(t, h.waitServer(), "error getting configs: failed to parse config value: BOGUS config failed")
+	})
+}
+
+// queryPeer replies during Write, before the sender can start waiting.
+type queryPeer func([]byte) (int, error)
+
+func (p queryPeer) Write(data []byte) (int, error) { return p(data) }
+
+func newQueryTestJob(t *testing.T, replies string, output io.Writer) *job {
+	s := newSession(strings.NewReader(replies), output)
+	j := newJob(s, "", false)
+	s.writer = queryPeer(func(data []byte) (int, error) {
+		n, err := output.Write(data)
+		if err != nil {
+			return n, err
+		}
+		message, err := s.getMsg()
+		if err != nil {
+			s.stop(err)
+		} else {
+			require.True(t, j.deliver(message))
+		}
+		return n, nil
+	})
+	return j
 }
 
 // Consecutive queries must consume exactly one reply each, preserving spaces
 // and empty config values while parsing only the first word of a dirhash.
 func TestSessionQueries(t *testing.T) {
 	var output bytes.Buffer
-	s := newSession(strings.NewReader("VALUE  path with spaces \r\nVALUE\nVALUE ab/cd/ ignored\nVALUE ef/gh/\n"), &output)
+	s := newQueryTestJob(t, "VALUE  path with spaces \r\nVALUE\nVALUE ab/cd/ ignored\nVALUE ef/gh/\n", &output)
 	value, err := s.queryConfig("rcloneprefix")
 	require.NoError(t, err)
 	require.Equal(t, " path with spaces ", value)
@@ -56,17 +101,28 @@ func TestSessionQueries(t *testing.T) {
 }
 
 func TestSerialConfigQueries(t *testing.T) {
-	var output bytes.Buffer
-	s := server{session: newSession(strings.NewReader(
-		"PREPARE\nVALUE\nVALUE :local:\nVALUE  prefix with spaces \nVALUE\nVALUE\nPREPARE\nGETCOST\n"), &output)}
-	require.NoError(t, s.run())
-	require.Equal(t, "VERSION 1\nGETCONFIG rcloneremotename\nGETCONFIG target\n"+
-		"GETCONFIG rcloneprefix\nGETCONFIG rclonelayout\nGETCONFIG rclone_layout\n"+
-		"PREPARE-SUCCESS\nPREPARE-SUCCESS\nCOST 200\n", output.String())
-	require.Equal(t, ":local:", s.configRcloneRemoteName)
-	require.Equal(t, " prefix with spaces ", s.configPrefix)
-	require.Equal(t, "nodir", s.configRcloneLayout)
-	require.True(t, s.configsDone)
+	h := makeTestState(t)
+	h.startServer()
+	h.requireReadLineExact("VERSION 1")
+	h.requireWriteLine("PREPARE")
+	for _, exchange := range [][2]string{
+		{"rcloneremotename", ""}, {"target", ":local:"},
+		{"rcloneprefix", " prefix with spaces "}, {"rclonelayout", ""}, {"rclone_layout", ""},
+	} {
+		h.requireReadLineExact("GETCONFIG " + exchange[0])
+		h.requireWriteLine("VALUE " + exchange[1])
+	}
+	h.requireReadLineExact("PREPARE-SUCCESS")
+	h.requireWriteLine("PREPARE")
+	h.requireReadLineExact("PREPARE-SUCCESS")
+	h.requireWriteLine("GETCOST")
+	h.requireReadLineExact("COST 200")
+	require.NoError(t, h.mockStdinW.Close())
+	require.NoError(t, h.waitServer())
+	require.Equal(t, ":local:", h.server.configRcloneRemoteName)
+	require.Equal(t, " prefix with spaces ", h.server.configPrefix)
+	require.Equal(t, "nodir", h.server.configRcloneLayout)
+	require.True(t, h.server.configsDone)
 }
 
 func TestSessionQueryErrors(t *testing.T) {
@@ -81,7 +137,7 @@ func TestSessionQueryErrors(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			for _, config := range []bool{true, false} {
-				s := newSession(strings.NewReader(test.reply), io.Discard)
+				s := newQueryTestJob(t, test.reply, io.Discard)
 				var err error
 				wantError := test.hashError
 				if config {
@@ -109,7 +165,14 @@ func TestSessionIOErrors(t *testing.T) {
 	failure := errors.New("protocol stream failed")
 	s := newSession(failingProtocolIO{failure}, failingProtocolIO{failure})
 	message, err := s.getMsg()
-	require.NoError(t, err)
+	require.ErrorIs(t, err, failure)
 	require.Nil(t, message)
-	require.PanicsWithValue(t, failure, func() { s.sendMsg("VERSION 1") })
+	s.sendMsg("VERSION 1")
+	require.ErrorIs(t, context.Cause(s.ctx), failure)
+}
+
+func TestQueryEOF(t *testing.T) {
+	j := newQueryTestJob(t, "", io.Discard)
+	_, err := j.queryConfig("name")
+	require.ErrorIs(t, err, io.EOF)
 }
