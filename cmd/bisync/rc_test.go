@@ -165,9 +165,17 @@ func TestRcBackupDir(t *testing.T) {
 			path1, path2, run := newRcBisync(t, 2)
 			backupDir := filepath.Join(filepath.Dir(path1), "backup")
 			changedPath := map[int]string{1: path1, 2: path2}[test.changed]
-			require.NoError(t, os.WriteFile(filepath.Join(changedPath, "file0.txt"), []byte("changed"), 0o644))
+			// A different size makes the change detectable even if the modtime stays the same.
+			require.NoError(t, os.WriteFile(filepath.Join(changedPath, "file0.txt"), []byte("changed content"), 0o644))
 			require.NoError(t, run(rc.Params{test.key: backupDir}))
-			assert.FileExists(t, filepath.Join(backupDir, "file0.txt"))
+			backup, err := os.ReadFile(filepath.Join(backupDir, "file0.txt"))
+			require.NoError(t, err)
+			assert.Equal(t, "content", string(backup))
+			for _, path := range []string{path1, path2} {
+				content, err := os.ReadFile(filepath.Join(path, "file0.txt"))
+				require.NoError(t, err)
+				assert.Equal(t, "changed content", string(content))
+			}
 		})
 	}
 }
