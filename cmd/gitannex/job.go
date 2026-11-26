@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"sync"
 )
@@ -12,14 +11,16 @@ import (
 // job serializes requests for one reusable protocol job number.
 // Its queue is separate from the single outstanding query reply.
 type job struct {
-	session *session
-	ctx     context.Context
-	id      string
-	async   bool
-	mu      sync.Mutex
-	queue   []*messageParser
-	wake    chan struct{}
-	pending chan *messageParser
+	session   *session
+	ctx       context.Context
+	id        string
+	async     bool
+	mu        sync.Mutex
+	queue     []*messageParser
+	wake      chan struct{}
+	pending   chan *messageParser
+	active    bool
+	finishing bool
 }
 
 func newJob(s *session, id string, async bool) *job {
@@ -33,8 +34,25 @@ func (j *job) sendMsg(msg string) {
 	j.session.sendMsg(msg)
 }
 
+// reply commits the terminal response; no further operation may follow it.
+// The peer may react to the response before the underlying Write returns.
+func (j *job) reply(msg string) {
+	if j.async {
+		msg = "J " + j.id + " " + msg
+	}
+	j.session.send(msg, func() {
+		j.mu.Lock()
+		j.finishing = true
+		j.mu.Unlock()
+	})
+}
+
 func (j *job) enqueue(message *messageParser) {
 	j.mu.Lock()
+	if j.ctx.Err() != nil {
+		j.mu.Unlock()
+		return
+	}
 	j.queue = append(j.queue, message)
 	j.mu.Unlock()
 	select {
@@ -44,8 +62,12 @@ func (j *job) enqueue(message *messageParser) {
 }
 
 func (j *job) work(handle func(*job, *messageParser) error) {
+	defer j.discard()
 	for {
-		if j.ctx.Err() != nil {
+		// Admission and stop share a lock; backend work never holds it.
+		j.session.mu.Lock()
+		if j.session.state != sessionRunning {
+			j.session.mu.Unlock()
 			return
 		}
 		j.mu.Lock()
@@ -54,8 +76,11 @@ func (j *job) work(handle func(*job, *messageParser) error) {
 			message = j.queue[0]
 			j.queue[0] = nil
 			j.queue = j.queue[1:]
+			j.active = true
+			j.finishing = false
 		}
 		j.mu.Unlock()
+		j.session.mu.Unlock()
 		if message == nil {
 			select {
 			case <-j.wake:
@@ -67,7 +92,11 @@ func (j *job) work(handle func(*job, *messageParser) error) {
 		if j.ctx.Err() != nil {
 			return
 		}
-		if err := handle(j, message); err != nil {
+		err := handle(j, message)
+		j.mu.Lock()
+		j.active = false
+		j.mu.Unlock()
+		if err != nil {
 			var operation *operationError
 			if !j.async || !errors.As(err, &operation) {
 				j.session.stop(err)
@@ -75,6 +104,19 @@ func (j *job) work(handle func(*job, *messageParser) error) {
 			}
 		}
 	}
+}
+
+func (j *job) discard() {
+	j.mu.Lock()
+	j.queue = nil
+	j.pending = nil
+	j.mu.Unlock()
+}
+
+func (j *job) busy() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return (j.active && !j.finishing) || len(j.queue) != 0
 }
 
 // deliver atomically removes the waiter before making its reply available.
@@ -164,60 +206,22 @@ func parseJobID(text string) (string, error) {
 }
 
 func (s *session) run(handle func(*job, *messageParser) error, extensions func(*messageParser) bool) error {
-	type incoming struct {
-		message *messageParser
-		err     error
-	}
-	input := make(chan incoming)
-	readerDone := make(chan struct{})
-	var workers sync.WaitGroup
-	defer func() {
-		s.stop(context.Canceled)
-		<-readerDone
-		workers.Wait()
-	}()
-	go func() {
-		defer close(readerDone)
-		for {
-			message, err := s.getMsg()
-			select {
-			case input <- incoming{message, err}:
-			case <-s.ctx.Done():
-				return
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
+	s.startWriter()
+	s.startReader()
 	s.sendMsg("VERSION 1")
-	jobs := make(map[string]*job)
-	for s.ctx.Err() == nil {
-		select {
-		case <-s.ctx.Done():
-		case next := <-input:
-			if next.err != nil {
-				if errors.Is(next.err, io.EOF) {
-					s.stop(io.EOF)
-				} else {
-					s.stop(fmt.Errorf("error receiving message: %w", next.err))
-				}
-				continue
-			}
-			if err := s.dispatch(next.message, jobs, &workers, handle, extensions); err != nil {
-				s.stop(err)
-			}
+	for {
+		message := s.nextMessage()
+		if message == nil {
+			break
+		}
+		if err := s.dispatch(message, handle, extensions); err != nil {
+			s.stop(err)
 		}
 	}
-	err := context.Cause(s.ctx)
-	// Only clean input EOF is successful; wrapped write errors remain errors.
-	if err == io.EOF {
-		return nil
-	}
-	return err
+	return s.wait()
 }
 
-func (s *session) dispatch(message *messageParser, jobs map[string]*job, workers *sync.WaitGroup, handle func(*job, *messageParser) error, extensions func(*messageParser) bool) error {
+func (s *session) dispatch(message *messageParser, handle func(*job, *messageParser) error, extensions func(*messageParser) bool) error {
 	header := *message
 	command, err := header.nextSpaceDelimitedParameter()
 	if err != nil {
@@ -228,6 +232,14 @@ func (s *session) dispatch(message *messageParser, jobs map[string]*job, workers
 		return fmt.Errorf("received error message from git-annex: %s", header.finalParameter())
 	case "EXTENSIONS":
 		enable := extensions(&header) || s.async
+		if enable && !s.async {
+			s.mu.Lock()
+			legacy := s.jobs[""]
+			s.mu.Unlock()
+			if legacy != nil && legacy.busy() {
+				return errors.New("cannot enable ASYNC while a serial request is active")
+			}
+		}
 		if enable {
 			s.sendMsg("EXTENSIONS ASYNC")
 		} else {
@@ -261,7 +273,9 @@ func (s *session) dispatch(message *messageParser, jobs map[string]*job, workers
 			return fmt.Errorf("%s must not have a job tag", command)
 		}
 	}
-	j := jobs[id]
+	s.mu.Lock()
+	j := s.jobs[id]
+	s.mu.Unlock()
 	if command == "VALUE" {
 		if j == nil || !j.deliver(message) {
 			return fmt.Errorf("unexpected VALUE for job %q", id)
@@ -272,12 +286,17 @@ func (s *session) dispatch(message *messageParser, jobs map[string]*job, workers
 	if !s.async && j != nil && j.deliver(message) {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != sessionRunning {
+		return nil
+	}
 	if j == nil {
 		j = newJob(s, id, s.async)
-		jobs[id] = j
-		workers.Add(1)
+		s.jobs[id] = j
+		s.tasks.Add(1)
 		go func() {
-			defer workers.Done()
+			defer s.tasks.Done()
 			j.work(handle)
 		}()
 	}

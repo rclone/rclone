@@ -24,14 +24,18 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/rclone/rclone/cmd"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/lib/exitcode"
 	"github.com/spf13/cobra"
 )
 
@@ -102,7 +106,7 @@ func (s *server) handleRequest(j *job, message *messageParser) error {
 		err = s.handlePrepare(j)
 	case "EXPORTSUPPORTED":
 		// Indicate that we do not support exports.
-		j.sendMsg("EXPORTSUPPORTED-FAILURE")
+		j.reply("EXPORTSUPPORTED-FAILURE")
 	case "TRANSFER":
 		err = s.handleTransfer(j, message)
 	case "CHECKPRESENT":
@@ -120,15 +124,15 @@ func (s *server) handleRequest(j *job, message *messageParser) error {
 		// probably depends on the backend we will be using, but let's just
 		// consider this an "expensive remote" per git-annex's
 		// Config/Cost.hs.
-		j.sendMsg("COST 200")
+		j.reply("COST 200")
 	case "GETAVAILABILITY":
 		// Indicate that this is a cloud service.
-		j.sendMsg("AVAILABILITY GLOBAL")
+		j.reply("AVAILABILITY GLOBAL")
 	case "CLAIMURL", "CHECKURL", "WHEREIS", "GETINFO":
-		j.sendMsg("UNSUPPORTED-REQUEST")
+		j.reply("UNSUPPORTED-REQUEST")
 	default:
 		if j.async {
-			j.sendMsg("UNSUPPORTED-REQUEST")
+			j.reply("UNSUPPORTED-REQUEST")
 		} else {
 			err = fmt.Errorf("received unexpected message from git-annex: %s", message.line)
 		}
@@ -149,17 +153,17 @@ func (s *server) handleInitRemote(j *job) error {
 	}
 
 	if err := validateRemoteName(s.configRcloneRemoteName, s.allowConnectionStrings); err != nil {
-		j.sendMsg(fmt.Sprintf("INITREMOTE-FAILURE %s", err))
+		j.reply(fmt.Sprintf("INITREMOTE-FAILURE %s", err))
 		return fmt.Errorf("failed to init remote: %w", err)
 	}
 
 	if mode := parseLayoutMode(s.configRcloneLayout); mode == layoutModeUnknown {
 		err := fmt.Errorf("unknown layout mode: %s", s.configRcloneLayout)
-		j.sendMsg(fmt.Sprintf("INITREMOTE-FAILURE %s", err))
+		j.reply(fmt.Sprintf("INITREMOTE-FAILURE %s", err))
 		return fmt.Errorf("failed to init remote: %w", err)
 	}
 
-	j.sendMsg("INITREMOTE-SUCCESS")
+	j.reply("INITREMOTE-SUCCESS")
 	return nil
 }
 
@@ -219,10 +223,10 @@ func (s *server) queryConfigs(j *job) error {
 
 func (s *server) handlePrepare(j *job) error {
 	if err := s.queryConfigs(j); err != nil {
-		j.sendMsg("PREPARE-FAILURE Error getting configs")
+		j.reply("PREPARE-FAILURE Error getting configs")
 		return fmt.Errorf("error getting configs: %w", err)
 	}
-	j.sendMsg("PREPARE-SUCCESS")
+	j.reply("PREPARE-SUCCESS")
 	return nil
 }
 
@@ -232,7 +236,7 @@ func (s *server) handleListConfigs(j *job) {
 	for _, config := range requiredConfigs {
 		j.sendMsg(fmt.Sprintf("CONFIG %s %s", config.getCanonicalName(), config.fullDescription()))
 	}
-	j.sendMsg("CONFIGEND")
+	j.reply("CONFIGEND")
 }
 
 // operationError reports a file operation failure already sent to git-annex.
@@ -255,52 +259,52 @@ func operationFailed(err error) error {
 func (s *server) handleTransfer(j *job, message *messageParser) error {
 	argMode, err := message.nextSpaceDelimitedParameter()
 	if err != nil {
-		j.sendMsg("TRANSFER-FAILURE failed to parse direction")
+		j.reply("TRANSFER-FAILURE failed to parse direction")
 		return fmt.Errorf("malformed arguments for TRANSFER: %w", err)
 	}
 	argKey, err := message.nextSpaceDelimitedParameter()
 	if err != nil {
-		j.sendMsg("TRANSFER-FAILURE failed to parse key")
+		j.reply("TRANSFER-FAILURE failed to parse key")
 		return fmt.Errorf("malformed arguments for TRANSFER: %w", err)
 	}
 	argFile := message.finalParameter()
 	if argFile == "" {
-		j.sendMsg("TRANSFER-FAILURE failed to parse file path")
+		j.reply("TRANSFER-FAILURE failed to parse file path")
 		return errors.New("failed to parse file path")
 	}
 
 	if err := s.queryConfigs(j); err != nil {
-		j.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s %s failed to get configs", argMode, argKey))
+		j.reply(fmt.Sprintf("TRANSFER-FAILURE %s %s failed to get configs", argMode, argKey))
 		return fmt.Errorf("error getting configs: %w", err)
 	}
 
 	layout := parseLayoutMode(s.configRcloneLayout)
 	if layout == layoutModeUnknown {
-		j.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s", argKey))
+		j.reply(fmt.Sprintf("TRANSFER-FAILURE %s", argKey))
 		return operationFailed(fmt.Errorf("error parsing layout mode: %q", s.configRcloneLayout))
 	}
 
 	if err := validateRemoteName(s.configRcloneRemoteName, s.allowConnectionStrings); err != nil {
-		j.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s %s %s", argMode, argKey, err))
+		j.reply(fmt.Sprintf("TRANSFER-FAILURE %s %s %s", argMode, argKey, err))
 		return fmt.Errorf("remote name is not valid: %w", err)
 	}
 
 	remoteFsString, err := buildFsString(j.queryDirhash, layout, argKey, s.configRcloneRemoteName, s.configPrefix)
 	if err != nil {
-		j.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s", argKey))
+		j.reply(fmt.Sprintf("TRANSFER-FAILURE %s", argKey))
 		return fmt.Errorf("error building fs string: %w", err)
 	}
 
 	remoteFs, err := cache.Get(j.ctx, remoteFsString)
 	if err != nil {
-		j.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s %s failed to get remote fs", argMode, argKey))
+		j.reply(fmt.Sprintf("TRANSFER-FAILURE %s %s failed to get remote fs", argMode, argKey))
 		return operationFailed(err)
 	}
 
 	localDir := filepath.Dir(argFile)
 	localFs, err := cache.Get(j.ctx, localDir)
 	if err != nil {
-		j.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s %s failed to get local fs", argMode, argKey))
+		j.reply(fmt.Sprintf("TRANSFER-FAILURE %s %s failed to get local fs", argMode, argKey))
 		return operationFailed(fmt.Errorf("failed to get local fs: %w", err))
 	}
 
@@ -311,7 +315,7 @@ func (s *server) handleTransfer(j *job, message *messageParser) error {
 	case "STORE":
 		err = operations.CopyFile(j.ctx, remoteFs, localFs, remoteFileName, localFileName)
 		if err != nil {
-			j.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s %s failed to copy file: %s", argMode, argKey, err))
+			j.reply(fmt.Sprintf("TRANSFER-FAILURE %s %s failed to copy file: %s", argMode, argKey, err))
 			return operationFailed(err)
 		}
 
@@ -320,20 +324,20 @@ func (s *server) handleTransfer(j *job, message *messageParser) error {
 		// It is non-fatal when retrieval fails because the file is missing on
 		// the remote.
 		if err == fs.ErrorObjectNotFound {
-			j.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s %s not found", argMode, argKey))
+			j.reply(fmt.Sprintf("TRANSFER-FAILURE %s %s not found", argMode, argKey))
 			return nil
 		}
 		if err != nil {
-			j.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s %s failed to copy file: %s", argMode, argKey, err))
+			j.reply(fmt.Sprintf("TRANSFER-FAILURE %s %s failed to copy file: %s", argMode, argKey, err))
 			return operationFailed(err)
 		}
 
 	default:
-		j.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s %s unrecognized mode", argMode, argKey))
+		j.reply(fmt.Sprintf("TRANSFER-FAILURE %s %s unrecognized mode", argMode, argKey))
 		return fmt.Errorf("received malformed TRANSFER mode: %v", argMode)
 	}
 
-	j.sendMsg(fmt.Sprintf("TRANSFER-SUCCESS %s %s", argMode, argKey))
+	j.reply(fmt.Sprintf("TRANSFER-SUCCESS %s %s", argMode, argKey))
 	return nil
 }
 
@@ -344,44 +348,44 @@ func (s *server) handleCheckPresent(j *job, message *messageParser) error {
 	}
 
 	if err := s.queryConfigs(j); err != nil {
-		j.sendMsg(fmt.Sprintf("CHECKPRESENT-FAILURE %s failed to get configs", argKey))
+		j.reply(fmt.Sprintf("CHECKPRESENT-FAILURE %s failed to get configs", argKey))
 		return fmt.Errorf("error getting configs: %s", err)
 	}
 
 	layout := parseLayoutMode(s.configRcloneLayout)
 	if layout == layoutModeUnknown {
-		j.sendMsg(fmt.Sprintf("CHECKPRESENT-FAILURE %s", argKey))
+		j.reply(fmt.Sprintf("CHECKPRESENT-FAILURE %s", argKey))
 		return operationFailed(fmt.Errorf("error parsing layout mode: %q", s.configRcloneLayout))
 	}
 
 	if err := validateRemoteName(s.configRcloneRemoteName, s.allowConnectionStrings); err != nil {
-		j.sendMsg(fmt.Sprintf("CHECKPRESENT-UNKNOWN %s %s", argKey, err))
+		j.reply(fmt.Sprintf("CHECKPRESENT-UNKNOWN %s %s", argKey, err))
 		return fmt.Errorf("remote name is not valid: %w", err)
 	}
 
 	remoteFsString, err := buildFsString(j.queryDirhash, layout, argKey, s.configRcloneRemoteName, s.configPrefix)
 	if err != nil {
-		j.sendMsg(fmt.Sprintf("CHECKPRESENT-FAILURE %s", argKey))
+		j.reply(fmt.Sprintf("CHECKPRESENT-FAILURE %s", argKey))
 		return fmt.Errorf("error building fs string: %w", err)
 	}
 
 	remoteFs, err := cache.Get(j.ctx, remoteFsString)
 	if err != nil {
-		j.sendMsg(fmt.Sprintf("CHECKPRESENT-UNKNOWN %s failed to get remote fs", argKey))
+		j.reply(fmt.Sprintf("CHECKPRESENT-UNKNOWN %s failed to get remote fs", argKey))
 		return operationFailed(err)
 	}
 
 	_, err = remoteFs.NewObject(j.ctx, argKey)
 	if err == fs.ErrorObjectNotFound {
-		j.sendMsg(fmt.Sprintf("CHECKPRESENT-FAILURE %s", argKey))
+		j.reply(fmt.Sprintf("CHECKPRESENT-FAILURE %s", argKey))
 		return nil
 	}
 	if err != nil {
-		j.sendMsg(fmt.Sprintf("CHECKPRESENT-UNKNOWN %s error finding file", argKey))
+		j.reply(fmt.Sprintf("CHECKPRESENT-UNKNOWN %s error finding file", argKey))
 		return operationFailed(err)
 	}
 
-	j.sendMsg(fmt.Sprintf("CHECKPRESENT-SUCCESS %s", argKey))
+	j.reply(fmt.Sprintf("CHECKPRESENT-SUCCESS %s", argKey))
 	return nil
 }
 
@@ -392,30 +396,30 @@ func (s *server) handleRemove(j *job, message *messageParser) error {
 	}
 
 	if err := s.queryConfigs(j); err != nil {
-		j.sendMsg(fmt.Sprintf("REMOVE-FAILURE %s failed to get configs", argKey))
+		j.reply(fmt.Sprintf("REMOVE-FAILURE %s failed to get configs", argKey))
 		return fmt.Errorf("error getting configs: %w", err)
 	}
 
 	layout := parseLayoutMode(s.configRcloneLayout)
 	if layout == layoutModeUnknown {
-		j.sendMsg(fmt.Sprintf("REMOVE-FAILURE %s", argKey))
+		j.reply(fmt.Sprintf("REMOVE-FAILURE %s", argKey))
 		return operationFailed(fmt.Errorf("error parsing layout mode: %q", s.configRcloneLayout))
 	}
 
 	if err := validateRemoteName(s.configRcloneRemoteName, s.allowConnectionStrings); err != nil {
-		j.sendMsg(fmt.Sprintf("REMOVE-FAILURE %s %s", argKey, err))
+		j.reply(fmt.Sprintf("REMOVE-FAILURE %s %s", argKey, err))
 		return fmt.Errorf("remote name is not valid: %w", err)
 	}
 
 	remoteFsString, err := buildFsString(j.queryDirhash, layout, argKey, s.configRcloneRemoteName, s.configPrefix)
 	if err != nil {
-		j.sendMsg(fmt.Sprintf("REMOVE-FAILURE %s", argKey))
+		j.reply(fmt.Sprintf("REMOVE-FAILURE %s", argKey))
 		return fmt.Errorf("error building fs string: %w", err)
 	}
 
 	remoteFs, err := cache.Get(j.ctx, remoteFsString)
 	if err != nil {
-		j.sendMsg(fmt.Sprintf("REMOVE-FAILURE %s", argKey))
+		j.reply(fmt.Sprintf("REMOVE-FAILURE %s", argKey))
 		return operationFailed(fmt.Errorf("error getting remote fs: %w", err))
 	}
 
@@ -423,18 +427,18 @@ func (s *server) handleRemove(j *job, message *messageParser) error {
 	// It is non-fatal when removal fails because the file is missing on the
 	// remote.
 	if errors.Is(err, fs.ErrorObjectNotFound) {
-		j.sendMsg(fmt.Sprintf("REMOVE-SUCCESS %s", argKey))
+		j.reply(fmt.Sprintf("REMOVE-SUCCESS %s", argKey))
 		return nil
 	}
 	if err != nil {
-		j.sendMsg(fmt.Sprintf("REMOVE-FAILURE %s error getting new fs object: %s", argKey, err))
+		j.reply(fmt.Sprintf("REMOVE-FAILURE %s error getting new fs object: %s", argKey, err))
 		return operationFailed(fmt.Errorf("error getting new fs object: %w", err))
 	}
 	if err := operations.DeleteFile(j.ctx, fileObj); err != nil {
-		j.sendMsg(fmt.Sprintf("REMOVE-FAILURE %s error deleting file", argKey))
+		j.reply(fmt.Sprintf("REMOVE-FAILURE %s error deleting file", argKey))
 		return operationFailed(fmt.Errorf("error deleting file: %q", argKey))
 	}
-	j.sendMsg(fmt.Sprintf("REMOVE-SUCCESS %s", argKey))
+	j.reply(fmt.Sprintf("REMOVE-SUCCESS %s", argKey))
 	return nil
 }
 
@@ -472,10 +476,66 @@ var command = &cobra.Command{
 		s := server{
 			session: newStdioSession(),
 		}
-		err := s.run()
-		if err != nil {
-			s.session.sendMsg(fmt.Sprintf("ERROR %s", err.Error()))
-			panic(err)
-		}
+		runCommand(s.session, func() error {
+			if err := s.run(); err != nil {
+				return err
+			}
+			// Keep inherited logging and exit hooks inside the same grace period.
+			cmd.Root.PersistentPostRun(command, args)
+			return nil
+		})
 	},
+	// The inherited hook is executed under supervision in Run.
+	PersistentPostRun: func(*cobra.Command, []string) {},
+}
+
+// runCommand is the only boundary allowed to terminate an unreclaimed session.
+func runCommand(s *session, run func() error) {
+	sigpipe := make(chan os.Signal, 1)
+	signal.Notify(sigpipe, syscall.SIGPIPE)
+	defer signal.Stop(sigpipe)
+	s.reportErrors = true
+	supervised := make(chan struct{})
+	runReturned := make(chan struct{})
+	go func() {
+		defer close(supervised)
+		<-s.stopping
+		s.mu.Lock()
+		deadline := s.deadline
+		s.mu.Unlock()
+		timer := time.NewTimer(max(time.Until(deadline), 0))
+		defer timer.Stop()
+		cleaned, returned := s.done, runReturned
+		for cleaned != nil || returned != nil {
+			select {
+			case <-cleaned:
+				cleaned = nil
+			case <-returned:
+				returned = nil
+			case <-timer.C:
+				// Both completions may already be ready when the timer is selected.
+				select {
+				case <-runReturned:
+					s.mu.Lock()
+					complete := s.state == sessionEnded && !s.timedOut && s.cleanupErr == nil
+					s.mu.Unlock()
+					if complete {
+						return
+					}
+				default:
+				}
+				// Logging and exit hooks may be blocked by the same failed dependency.
+				os.Exit(exitcode.UncategorizedError)
+			}
+		}
+	}()
+	err := run()
+	s.mu.Lock()
+	deadline := s.deadline
+	s.mu.Unlock()
+	if err != nil || !time.Now().Before(deadline) {
+		os.Exit(exitcode.UncategorizedError)
+	}
+	close(runReturned)
+	<-supervised
 }

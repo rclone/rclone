@@ -39,10 +39,13 @@ func TestSerialProtocol(t *testing.T) {
 		})
 	}
 	t.Run("IncompleteRequest", func(t *testing.T) {
-		var output bytes.Buffer
-		s := server{session: newSession(strings.NewReader("GETCOST"), &output)}
-		require.EqualError(t, s.run(), `error receiving message: expected message to end with newline: "GETCOST"`)
-		require.Equal(t, "VERSION 1\n", output.String())
+		h := makeTestState(t)
+		h.startServer()
+		h.requireReadLineExact("VERSION 1")
+		_, err := io.WriteString(h.mockStdinW, "GETCOST")
+		require.NoError(t, err)
+		require.NoError(t, h.mockStdinW.Close())
+		require.EqualError(t, h.waitServer(), `error receiving message: expected message to end with newline: "GETCOST"`)
 	})
 	t.Run("BadConfig", func(t *testing.T) {
 		h := makeTestState(t)
@@ -63,6 +66,10 @@ func (p queryPeer) Write(data []byte) (int, error) { return p(data) }
 
 func newQueryTestJob(t *testing.T, replies string, output io.Writer) *job {
 	s := newSession(strings.NewReader(replies), output)
+	t.Cleanup(func() {
+		s.stop(context.Canceled)
+		require.NotErrorIs(t, s.wait(), errCleanupTimeout)
+	})
 	j := newJob(s, "", false)
 	s.writer = queryPeer(func(data []byte) (int, error) {
 		n, err := output.Write(data)
@@ -169,6 +176,7 @@ func TestSessionIOErrors(t *testing.T) {
 	require.Nil(t, message)
 	s.sendMsg("VERSION 1")
 	require.ErrorIs(t, context.Cause(s.ctx), failure)
+	require.ErrorIs(t, s.wait(), failure)
 }
 
 func TestQueryEOF(t *testing.T) {
