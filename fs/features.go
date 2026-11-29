@@ -142,6 +142,7 @@ type Features struct {
 	CleanUp func(ctx context.Context) error
 
 	// CleanUpVersions keeps the newest keep data versions of each object.
+	// Wrappers must opt in: physical keys may not represent logical versions.
 	CleanUpVersions func(ctx context.Context, keep int) error
 
 	// ListR lists the objects and directories of the Fs starting
@@ -492,6 +493,10 @@ func (ft *Features) Mask(ctx context.Context, f Fs) *Features {
 func (ft *Features) Wrap(f Fs) *Features {
 	ftCopy := new(Features)
 	*ftCopy = *ft
+	ftCopy.CleanUpVersions = nil
+	if do, ok := f.(VersionCleaner); ok && ft.CleanUpVersions != nil {
+		ftCopy.CleanUpVersions = do.CleanUpVersions
+	}
 	if do, ok := f.(UnWrapper); ok {
 		ftCopy.UnWrap = do.UnWrap
 	}
