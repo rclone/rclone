@@ -300,11 +300,13 @@ func (o *MemoryObject) Open(ctx context.Context, options ...fs.OpenOption) (io.R
 		}
 	}
 	content := o.content
-	offset = max(offset, 0)
+	contentSize := int64(len(content))
+	offset = min(max(offset, 0), contentSize)
 	if limit < 0 {
 		content = content[offset:]
 	} else {
-		content = content[offset:min(offset+limit, int64(len(content)))]
+		limit = min(limit, contentSize-offset)
+		content = content[offset : offset+limit]
 	}
 	return io.NopCloser(bytes.NewBuffer(content)), nil
 }

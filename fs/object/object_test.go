@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math"
 	"testing"
 	"time"
 
@@ -193,4 +194,29 @@ func TestMemoryObject(t *testing.T) {
 
 	err = o.Remove(context.Background())
 	assert.Error(t, err)
+}
+
+func TestMemoryObjectOpenOutOfBounds(t *testing.T) {
+	tests := []struct {
+		name     string
+		option   fs.OpenOption
+		expected string
+	}{
+		{"oversized range", &fs.RangeOption{Start: 1, End: math.MaxInt64}, "otato"},
+		{"seek beyond EOF", &fs.SeekOption{Offset: 7}, ""},
+		{"range beyond EOF", &fs.RangeOption{Start: 7, End: -1}, ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			o := object.NewMemoryObject("file", time.Time{}, []byte("potato"))
+			rc, err := o.Open(context.Background(), test.option)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(rc)
+			assert.NoError(t, err)
+			assert.NoError(t, rc.Close())
+			assert.Equal(t, test.expected, string(got))
+		})
+	}
 }
