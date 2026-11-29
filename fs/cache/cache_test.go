@@ -276,6 +276,36 @@ func TestClearConfig(t *testing.T) {
 	assert.Equal(t, 0, Entries())
 }
 
+func TestClearConfigDoesNotClearPrefixRemoteMappings(t *testing.T) {
+	Clear()
+	ClearMappings()
+	defer Clear()
+	defer ClearMappings()
+
+	f, err := mockfs.NewFs(context.Background(), "foobar", "/", nil)
+	require.NoError(t, err)
+	PutErr("foobar:/file", f, fs.ErrorIsFile)
+
+	createCalled := false
+	fNew, err := GetFn(context.Background(), "foobar:/file", func(context.Context, string) (fs.Fs, error) {
+		createCalled = true
+		return nil, errSentinel
+	})
+	require.Equal(t, fs.ErrorIsFile, err)
+	require.Same(t, f, fNew)
+	require.False(t, createCalled)
+
+	assert.Equal(t, 0, ClearConfig("foo"))
+
+	fNew, err = GetFn(context.Background(), "foobar:/file", func(context.Context, string) (fs.Fs, error) {
+		createCalled = true
+		return nil, errSentinel
+	})
+	require.Equal(t, fs.ErrorIsFile, err)
+	require.Same(t, f, fNew)
+	require.False(t, createCalled)
+}
+
 func TestClear(t *testing.T) {
 	create := mockNewFs(t)
 
