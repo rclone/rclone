@@ -531,6 +531,9 @@ func (f *Fs) newObjectWithInfo(ctx context.Context, remote string, info *objects
 				o.md5 = md5
 			}
 		}
+		if info.Etag != nil {
+			o.eTag = *info.Etag
+		}
 		if info.Size != nil {
 			o.bytes = *info.Size
 		} else {
