@@ -378,6 +378,29 @@ func shutdownOSPipe(t *testing.T) (*os.File, *os.File) {
 	return r, w
 }
 
+// shutdownRead leaves the pipe open after a successful read.
+func shutdownRead(t *testing.T, file *os.File, read func() error) {
+	t.Helper()
+	done := make(chan struct{})
+	var err error
+	go func() {
+		defer close(done)
+		err = read()
+	}()
+	defer func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		// Pipes may not support deadlines, so a timed-out read needs Close.
+		_ = file.Close()
+		shutdownWait(t, done, "pipe reader did not exit after cleanup")
+	}()
+	shutdownWait(t, done, "pipe read did not complete")
+	require.NoError(t, err)
+}
+
 func TestShutdownInterruptsOwnedPipeReader(t *testing.T) {
 	reader, _ := shutdownOSPipe(t)
 	input := newShutdownPipe(reader)
@@ -411,27 +434,33 @@ func TestShutdownInterruptsOwnedPipeWriterAndSenders(t *testing.T) {
 	failure := errors.New("cancel blocked pipe writer")
 	const senders = 4
 	var workers sync.WaitGroup
-	workers.Add(senders)
 	allDone := make(chan struct{})
-	go func() {
-		workers.Wait()
-		close(allDone)
-	}()
+	waitForSenders := sync.OnceFunc(func() {
+		go func() {
+			workers.Wait()
+			close(allDone)
+		}()
+	})
 	t.Cleanup(func() {
 		// The peer is kept open until all cancellation assertions have run.
+		s.stop(context.Canceled)
 		_ = reader.Close()
 		_ = writer.Close()
+		waitForSenders()
 		shutdownWait(t, allDone, "senders remained blocked after pipe cleanup")
+		shutdownWait(t, s.done, "writer session did not finish after cleanup")
 	})
+	workers.Add(1)
 	go func() {
 		defer workers.Done()
 		s.sendMsg("DEBUG " + strings.Repeat("x", 8<<20))
 	}()
 	shutdownWait(t, output.writeEntered, "writer did not enter the OS pipe Write")
-	require.NoError(t, reader.SetReadDeadline(time.Now().Add(shutdownTestTimeout)))
 	var firstByte [1]byte
-	_, err := io.ReadFull(reader, firstByte[:])
-	require.NoError(t, err)
+	shutdownRead(t, reader, func() error {
+		_, err := io.ReadFull(reader, firstByte[:])
+		return err
+	})
 	select {
 	case <-output.writeReturned:
 		t.Fatal("large OS pipe Write returned before cancellation")
@@ -439,12 +468,15 @@ func TestShutdownInterruptsOwnedPipeWriterAndSenders(t *testing.T) {
 	}
 	started := make(chan struct{}, senders-1)
 	for range senders - 1 {
+		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			started <- struct{}{}
 			s.sendMsg("DEBUG waiting for output")
 		}()
 	}
+	// Wait starts only after the final Add, or during failure cleanup.
+	waitForSenders()
 	for range senders - 1 {
 		<-started
 	}
@@ -577,9 +609,12 @@ func TestShutdownDiscardsQueuedRequests(t *testing.T) {
 
 func shutdownReadLine(t *testing.T, reader *bufio.Reader, file *os.File) string {
 	t.Helper()
-	require.NoError(t, file.SetReadDeadline(time.Now().Add(shutdownTestTimeout)))
-	line, err := reader.ReadString('\n')
-	require.NoError(t, err)
+	var line string
+	shutdownRead(t, file, func() error {
+		var err error
+		line, err = reader.ReadString('\n')
+		return err
+	})
 	return strings.TrimSuffix(line, "\n")
 }
 
@@ -632,10 +667,8 @@ func TestShutdownRepeatedSessionsReclaimOwnedResources(t *testing.T) {
 			state := s.state
 			s.mu.Unlock()
 			require.Equal(t, sessionEnded, state)
-			_, err = inputReader.Stat()
-			require.ErrorIs(t, err, os.ErrClosed)
-			_, err = outputWriter.Stat()
-			require.ErrorIs(t, err, os.ErrClosed)
+			require.ErrorIs(t, inputReader.Close(), os.ErrClosed)
+			require.ErrorIs(t, outputWriter.Close(), os.ErrClosed)
 		})
 	}
 }
@@ -682,9 +715,12 @@ func TestShutdownRejectsAsyncDuringLegacyOperation(t *testing.T) {
 			_, err = io.WriteString(inputPeer, "EXTENSIONS ASYNC\n")
 			require.NoError(t, err)
 			require.ErrorContains(t, shutdownResult(t, done), "ASYNC")
-			require.NoError(t, outputPeer.SetReadDeadline(time.Now().Add(shutdownTestTimeout)))
-			remaining, err := io.ReadAll(peerReader)
-			require.NoError(t, err)
+			var remaining []byte
+			shutdownRead(t, outputPeer, func() error {
+				var err error
+				remaining, err = io.ReadAll(peerReader)
+				return err
+			})
 			require.NotContains(t, string(remaining), "EXTENSIONS ASYNC")
 		})
 	}

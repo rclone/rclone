@@ -130,15 +130,16 @@ func TestShutdownOutputReclaimsBlockedFinalErrorPipe(t *testing.T) {
 	failure := errors.New(strings.Repeat("long diagnostic ", 1<<19))
 	s.stop(failure)
 	shutdownWait(t, output.writeEntered, "final diagnostic did not enter Write")
-	require.NoError(t, peer.SetReadDeadline(time.Now().Add(shutdownTestTimeout)))
 	var firstByte [1]byte
-	_, err := io.ReadFull(peer, firstByte[:])
-	require.NoError(t, err)
+	shutdownRead(t, peer, func() error {
+		_, err := io.ReadFull(peer, firstByte[:])
+		return err
+	})
 	require.Equal(t, byte('E'), firstByte[0])
 	// Leave the peer open and unread while the diagnostic window expires.
 	waited := make(chan error, 1)
 	go func() { waited <- s.wait() }()
-	err = shutdownResult(t, waited)
+	err := shutdownResult(t, waited)
 	require.False(t, errors.Is(err, errCleanupTimeout), "final diagnostic exhausted the shutdown grace period")
 	require.True(t, errors.Is(err, failure), "shutdown did not preserve the first cause")
 	shutdownWait(t, s.done, "final diagnostic owners did not finish")
@@ -167,10 +168,11 @@ func TestShutdownOutputReclaimsBlockedVerbosePipe(t *testing.T) {
 	})
 	s.debugMsg("%s", strings.Repeat("verbose diagnostic ", 1<<19))
 	shutdownWait(t, debug.writeEntered, "verbose diagnostic did not enter Write")
-	require.NoError(t, peer.SetReadDeadline(time.Now().Add(shutdownTestTimeout)))
 	var firstByte [1]byte
-	_, err := io.ReadFull(peer, firstByte[:])
-	require.NoError(t, err)
+	shutdownRead(t, peer, func() error {
+		_, err := io.ReadFull(peer, firstByte[:])
+		return err
+	})
 	require.Equal(t, byte('v'), firstByte[0])
 	select {
 	case <-debug.writeReturned:
@@ -181,7 +183,7 @@ func TestShutdownOutputReclaimsBlockedVerbosePipe(t *testing.T) {
 	s.stop(failure)
 	waited := make(chan error, 1)
 	go func() { waited <- s.wait() }()
-	err = shutdownResult(t, waited)
+	err := shutdownResult(t, waited)
 	require.NotErrorIs(t, err, errCleanupTimeout)
 	require.ErrorIs(t, err, failure)
 	shutdownWait(t, s.done, "verbose owners did not finish")
