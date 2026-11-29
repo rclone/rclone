@@ -7,6 +7,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
@@ -105,14 +106,20 @@ func DirSortedFn(ctx context.Context, f fs.Fs, includeAll bool, dir string, call
 	}
 	defer sorter.CleanUp()
 
+	var excludeFileFound atomic.Bool
+
 	// Get unfiltered entries from the fs
 	err = listP(ctx, f, dir, func(entries fs.DirEntries) error {
 		stats.Listed(int64(len(entries)))
+		if excludeFileFound.Load() {
+			return nil
+		}
 
 		// This should happen only if exclude files lives in the
 		// starting directory, otherwise ListDirSorted should not be
 		// called.
 		if !includeAll && fi.ListContainsExcludeFile(entries) {
+			excludeFileFound.Store(true)
 			fs.DebugfCtx(ctx, dir, "Excluded")
 			return nil
 		}
@@ -125,6 +132,9 @@ func DirSortedFn(ctx context.Context, f fs.Fs, includeAll bool, dir string, call
 	})
 	if err != nil {
 		return err
+	}
+	if excludeFileFound.Load() {
+		return nil
 	}
 	return sorter.Send()
 }
