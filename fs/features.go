@@ -141,6 +141,9 @@ type Features struct {
 	// otherwise cleaning up old versions of files.
 	CleanUp func(ctx context.Context) error
 
+	// CleanUpVersions keeps the newest keep data versions of each object.
+	CleanUpVersions func(ctx context.Context, keep int) error
+
 	// ListR lists the objects and directories of the Fs starting
 	// from dir recursively into out.
 	//
@@ -339,6 +342,9 @@ func (ft *Features) Fill(ctx context.Context, f Fs) *Features {
 	if do, ok := f.(CleanUpper); ok {
 		ft.CleanUp = do.CleanUp
 	}
+	if do, ok := f.(VersionCleaner); ok {
+		ft.CleanUpVersions = do.CleanUpVersions
+	}
 	if do, ok := f.(ListRer); ok {
 		ft.ListR = do.ListR
 	}
@@ -449,6 +455,9 @@ func (ft *Features) Mask(ctx context.Context, f Fs) *Features {
 	}
 	if mask.CleanUp == nil {
 		ft.CleanUp = nil
+	}
+	if mask.CleanUpVersions == nil {
+		ft.CleanUpVersions = nil
 	}
 	if mask.ListR == nil {
 		ft.ListR = nil
@@ -661,6 +670,13 @@ type CleanUpper interface {
 	// Implement this if you have a way of emptying the trash or
 	// otherwise cleaning up old versions of files.
 	CleanUp(ctx context.Context) error
+}
+
+// VersionCleaner is the optional interface for pruning old object versions.
+type VersionCleaner interface {
+	// CleanUpVersions retains the newest keep data versions per object.
+	// Implementations must respect dry-run and interactive operation.
+	CleanUpVersions(ctx context.Context, keep int) error
 }
 
 // ListRer is an optional interfaces for Fs
