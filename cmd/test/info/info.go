@@ -186,10 +186,10 @@ func (r *results) WriteJSON() {
 	if f, err := os.Create(writeJSON); err != nil {
 		fs.Errorf(r.f, "Creating JSON file failed: %s", err)
 	} else {
-		defer fs.CheckClose(f, &err)
 		enc := json.NewEncoder(f)
 		enc.SetIndent("", "  ")
 		err := enc.Encode(report)
+		fs.CheckClose(f, &err)
 		if err != nil {
 			fs.Errorf(r.f, "Writing JSON file failed: %s", err)
 		}
