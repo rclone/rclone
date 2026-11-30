@@ -305,7 +305,8 @@ running in a container with a published port (e.g.
 container's own address, so always use authentication there.
 
 Without authorisation or this flag, POST request bodies are limited to
-64 KiB.
+64 KiB and [config](#setting-config-flags-with-_config) and
+[filter](#setting-filter-flags-with-_filter) options are ignored.
 
 Default Off.
 

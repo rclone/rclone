@@ -343,7 +343,11 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, path string)
 	}
 
 	fs.Debugf(nil, "rc: %q: with parameters %+v", path, in)
-	job, out, err := jobs.NewJob(ctx, call.Fn, in)
+	newJob := jobs.NewJob
+	if !s.noAuth && !s.server.UsingAuth() {
+		newJob = jobs.NewJobWithoutOptions
+	}
+	job, out, err := newJob(ctx, call.Fn, in)
 	if job != nil {
 		w.Header().Add("x-rclone-jobid", fmt.Sprintf("%d", job.ID))
 	}

@@ -252,6 +252,12 @@ var jobKey = jobKeyType{}
 
 // NewJob creates a Job and executes it, possibly in the background if _async is set
 func (jobs *Jobs) NewJob(ctx context.Context, fn rc.Func, in rc.Params) (job *Job, out rc.Params, err error) {
+	return jobs.newJob(ctx, fn, in, true)
+}
+
+// newJob creates and executes a Job, parsing the config and filter
+// options in in only if parseOptions is set.
+func (jobs *Jobs) newJob(ctx context.Context, fn rc.Func, in rc.Params, parseOptions bool) (job *Job, out rc.Params, err error) {
 	id := jobID.Add(1)
 	in = in.Copy() // copy input so we can change it
 
@@ -260,14 +266,16 @@ func (jobs *Jobs) NewJob(ctx context.Context, fn rc.Func, in rc.Params) (job *Jo
 		return nil, nil, err
 	}
 
-	ctx, err = rc.AddConfig(ctx, in)
-	if err != nil {
-		return nil, nil, err
-	}
+	if parseOptions {
+		ctx, err = rc.AddConfig(ctx, in)
+		if err != nil {
+			return nil, nil, err
+		}
 
-	ctx, err = rc.AddFilter(ctx, in)
-	if err != nil {
-		return nil, nil, err
+		ctx, err = rc.AddFilter(ctx, in)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	ctx, group, err := getGroup(ctx, in, id)
@@ -317,6 +325,15 @@ func (jobs *Jobs) NewJob(ctx context.Context, fn rc.Func, in rc.Params) (job *Jo
 // possibly in the background if _async is set
 func NewJob(ctx context.Context, fn rc.Func, in rc.Params) (job *Job, out rc.Params, err error) {
 	return running.NewJob(ctx, fn, in)
+}
+
+// NewJobWithoutOptions is like NewJob but leaves any config and filter
+// options in in unparsed.
+//
+// Use this for unauthenticated requests as parsing options from an
+// untrusted source isn't safe, e.g. filter options can read local files.
+func NewJobWithoutOptions(ctx context.Context, fn rc.Func, in rc.Params) (job *Job, out rc.Params, err error) {
+	return running.newJob(ctx, fn, in, false)
 }
 
 // OnFinish adds listener to jobid that will be triggered when job is finished.
