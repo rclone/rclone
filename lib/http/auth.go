@@ -27,7 +27,9 @@ may lead to unauthorized access.
 
 If either of the above authentication methods is not configured and client
 certificates are required by the ` + "`--client-ca`" + ` flag passed to the server, the
-client certificate common name will be considered as the username.
+client certificate common name will be considered as the username. Only the
+client's own certificate is used for this and it is refused if it has no common
+name.
 
 Use ` + "`--{{ .Prefix }}htpasswd /path/to/htpasswd`" + ` to provide an htpasswd file.  This is
 in standard apache format and supports MD5, SHA1 and BCrypt for basic
