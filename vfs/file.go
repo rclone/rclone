@@ -220,10 +220,12 @@ func (f *File) applyPendingRename() {
 
 // rename attempts to immediately rename a file if there are no open writers.
 // Otherwise it will queue the rename operation on the remote until no writers
-// remain.
-func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
+// remain. If overwritten is non-nil, its muRW must be held until the
+// destination directory entry is updated.
+func (f *File) rename(ctx context.Context, destDir *Dir, newName string, overwritten *File) error {
 	f.mu.RLock()
 	d := f.d
+	oldDPath, oldLeaf := f.dPath, f.leaf
 	oldPendingRenameFun := f.pendingRenameFun
 	oldPath := f._cachePath()
 	newCacheName := f._fixCachePath(newName)
@@ -237,6 +239,30 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 
 	// File.mu is unlocked here to call Dir.Path()
 	newPath := path.Join(destDir.Path(), newCacheName)
+
+	// Dir.Rename holds the old destination's muRW until it publishes this
+	// File. Keep the destination cache intact if the remote move fails.
+	replace := func(move func() error) error {
+		if overwritten == nil {
+			return move()
+		}
+		var err error
+		if d.vfs.cache != nil {
+			err = d.vfs.cache.Remove(overwritten.CachePath(), move)
+		} else {
+			err = move()
+		}
+		if err != nil {
+			return err
+		}
+		overwritten.mu.Lock()
+		overwritten.removed = true
+		overwritten.mu.Unlock()
+		// A delayed rename must retain the removed node's state rather
+		// than removing whatever later occupies this pathname.
+		overwritten = nil
+		return nil
+	}
 
 	renameCall := func(ctx context.Context) (err error) {
 		// chain rename calls if any
@@ -252,26 +278,31 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		d := f.d
 		f.mu.RUnlock()
 		var newObject fs.Object
-		// if o is nil then are writing the file so no need to rename the object
-		if o != nil {
-			if o.Remote() == newPath {
-				return nil // no need to rename
-			}
+		if err := replace(func() error {
+			// if o is nil then are writing the file so no need to rename the object
+			if o != nil {
+				if o.Remote() == newPath {
+					return nil // no need to rename
+				}
 
-			// do the move of the remote object
-			dstOverwritten, _ := d.Fs().NewObject(ctx, newPath)
-			newObject, err = operations.Move(ctx, d.Fs(), dstOverwritten, newPath, o)
-			if err != nil {
-				fs.Errorf(f.Path(), "File.Rename error: %v", err)
-				return err
-			}
+				// do the move of the remote object
+				dstOverwritten, _ := d.Fs().NewObject(ctx, newPath)
+				newObject, err = operations.Move(ctx, d.Fs(), dstOverwritten, newPath, o)
+				if err != nil {
+					fs.Errorf(f.Path(), "File.Rename error: %v", err)
+					return err
+				}
 
-			// newObject can be nil here for example if --dry-run
-			if newObject == nil {
-				err = errors.New("rename failed: nil object returned")
-				fs.Errorf(f.Path(), "File.Rename %v", err)
-				return err
+				// newObject can be nil here for example if --dry-run
+				if newObject == nil {
+					err = errors.New("rename failed: nil object returned")
+					fs.Errorf(f.Path(), "File.Rename %v", err)
+					return err
+				}
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		// Rename in the cache
 		if d.vfs.cache != nil && d.vfs.cache.Exists(oldPath) {
@@ -307,6 +338,14 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 	if writing &&
 		(CacheMode < vfscommon.CacheModeMinimal ||
 			(CacheMode == vfscommon.CacheModeMinimal && !destDir.vfs.cache.Exists(oldPath))) {
+		// The directory entry changes immediately even though the remote
+		// move waits for the source writer, so detach the destination now.
+		if err := replace(func() error { return nil }); err != nil {
+			f.mu.Lock()
+			f.d, f.dPath, f.leaf = d, oldDPath, oldLeaf
+			f.mu.Unlock()
+			return err
+		}
 		fs.Debugf(oldPath, "File is currently open, delaying rename %p", f)
 		f.mu.Lock()
 		f.pendingRenameFun = renameCall
@@ -314,7 +353,14 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		return nil
 	}
 
-	return renameCall(ctx)
+	err := renameCall(ctx)
+	if err != nil {
+		// A rejected move leaves the source at its original pathname.
+		f.mu.Lock()
+		f.d, f.dPath, f.leaf = d, oldDPath, oldLeaf
+		f.mu.Unlock()
+	}
+	return err
 }
 
 // addWriter adds a write handle to the file
