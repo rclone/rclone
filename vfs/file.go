@@ -285,7 +285,6 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string, overwri
 					return nil // no need to rename
 				}
 
-				// do the move of the remote object
 				dstOverwritten, _ := d.Fs().NewObject(ctx, newPath)
 				newObject, err = operations.Move(ctx, d.Fs(), dstOverwritten, newPath, o)
 				if err != nil {
@@ -355,7 +354,6 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string, overwri
 
 	err := renameCall(ctx)
 	if err != nil {
-		// A rejected move leaves the source at its original pathname.
 		f.mu.Lock()
 		f.d, f.dPath, f.leaf = d, oldDPath, oldLeaf
 		f.mu.Unlock()
@@ -765,7 +763,6 @@ func (f *File) Remove() (err error) {
 	return err
 }
 
-// isRemoved returns true if the file has been removed
 func (f *File) isRemoved() bool {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -915,7 +912,6 @@ func (f *File) Open(flags int) (fd Handle, err error) {
 	}
 	flags &^= o_SYMLINK
 
-	// The file may have been removed since it was looked up
 	if f.isRemoved() {
 		if flags&os.O_CREATE != 0 {
 			// Wait for Remove to delete the directory entry before resolving
