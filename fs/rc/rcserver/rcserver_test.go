@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,6 +22,7 @@ import (
 	_ "github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configfile"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/rc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1107,6 +1109,107 @@ func TestJobAuthRequired(t *testing.T) {
 	opt.Files = ""
 	opt.NoAuth = false
 	testServer(t, tests, &opt)
+}
+
+// Parsing options can read local files and change how calls run, so
+// they must not be parsed for unauthenticated requests.
+func TestOptionsIgnoredWithoutAuth(t *testing.T) {
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	require.NoError(t, os.WriteFile(secret, []byte("[canary{{\n"), 0600))
+
+	// A call which reports whether the global options were in use
+	globalConfig := fs.GetConfig(context.Background())
+	globalFilter := filter.GetConfig(context.Background())
+	usedGlobals := make(chan bool, 1)
+	rc.Add(rc.Call{
+		Path:   "test/options",
+		NoAuth: true,
+		Fn: func(ctx context.Context, in rc.Params) (rc.Params, error) {
+			usedGlobals <- fs.GetConfig(ctx) == globalConfig && filter.GetConfig(ctx) == globalFilter
+			return rc.Params{}, nil
+		},
+	})
+
+	newServerForTest := func(noAuth bool, user, pass string) http.Handler {
+		opt := newTestOpt()
+		opt.Serve = false
+		opt.Files = ""
+		opt.Template.Path = defaultTestTemplate
+		opt.NoAuth = noAuth
+		opt.Auth.BasicUser = user
+		opt.Auth.BasicPass = pass
+		s, err := newServer(context.Background(), &opt, http.NewServeMux())
+		require.NoError(t, err)
+		return s.server.Router()
+	}
+	post := func(handler http.Handler, query url.Values, body, contentType, user, pass string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://1.2.3.4/test/options?"+query.Encode(), strings.NewReader(body))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if user != "" {
+			req.SetBasicAuth(user, pass)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+
+	const (
+		jsonType = "application/json"
+		formType = "application/x-www-form-urlencoded"
+	)
+	type request struct {
+		name        string
+		query       url.Values
+		body        string
+		contentType string
+	}
+	nested, err := json.Marshal(map[string]any{"filterfrom": []string{secret}})
+	require.NoError(t, err)
+	requests := []request{
+		{"filterQuery", url.Values{"_filter": {string(nested)}}, "", ""},
+		{"filterJSON", nil, `{"_filter":` + string(nested) + `}`, jsonType},
+		{"filterForm", nil, url.Values{"filter_from": {secret}}.Encode(), formType},
+		{"filterAsync", url.Values{"_async": {"true"}, "filter_from": {secret}}, "", ""},
+		{"configQuery", url.Values{"_config": {`{"Transfers":17}`}}, "", ""},
+		{"configJSON", nil, `{"_config":{"Transfers":17}}`, jsonType},
+		{"configForm", nil, "transfers=17", formType},
+		{"configAsync", url.Values{"_async": {"true"}, "transfers": {"17"}}, "", ""},
+	}
+	for _, options := range []fs.Options{fs.ConfigOptionsInfo, filter.OptionsInfo} {
+		for _, o := range options {
+			requests = append(requests, request{"flat/" + o.Name, url.Values{o.Name: {secret}}, "", ""})
+		}
+	}
+	unauthenticated := newServerForTest(false, "", "")
+	for _, test := range requests {
+		t.Run(test.name, func(t *testing.T) {
+			w := post(unauthenticated, test.query, test.body, test.contentType, "", "")
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.NotContains(t, w.Body.String(), "canary")
+			assert.True(t, <-usedGlobals, "options were parsed")
+		})
+	}
+
+	// Options work as normal with auth or with --rc-no-auth
+	for _, test := range []struct {
+		name       string
+		noAuth     bool
+		user, pass string
+	}{
+		{"noAuthFlag", true, "", ""},
+		{"withAuth", false, "user", "pass"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			handler := newServerForTest(test.noAuth, test.user, test.pass)
+			for _, query := range []url.Values{{"transfers": {"17"}}, {"max_size": {"1M"}}} {
+				w := post(handler, query, "", "", test.user, test.pass)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.False(t, <-usedGlobals, "options were not parsed")
+			}
+		})
+	}
 }
 
 func TestNoAuth(t *testing.T) {
