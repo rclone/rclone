@@ -3,14 +3,18 @@
 package cache
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fstest/mockfs"
+	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	bolt "go.etcd.io/bbolt"
@@ -31,6 +35,8 @@ func newConfinedFs(t *testing.T, root string) (f *Fs, sentinel string) {
 		root:            root,
 		cache:           b,
 		notifiedRemotes: make(map[string]bool),
+		// a negative age makes listings from the database always cold
+		opt: Options{InfoAge: fs.Duration(-time.Hour)},
 	}
 	sentinel = filepath.Join(dir, "outside", "0")
 	require.NoError(t, os.MkdirAll(filepath.Dir(sentinel), 0700))
@@ -140,8 +146,141 @@ func TestPersistentChunks(t *testing.T) {
 	assert.DirExists(t, f.cache.dataPath)
 }
 
-func TestReceiveChangeNotifyConfined(t *testing.T) {
+func TestReceiveChangeNotifyEscaping(t *testing.T) {
+	for _, root := range []string{"", "root/dir"} {
+		f, _ := newConfinedFs(t, root)
+		var notified []string
+		f.ChangeNotify(t.Context(), func(remote string, entryType fs.EntryType) {
+			notified = append(notified, remote)
+		}, nil)
+		// the first escapes to a path which is shorter than the root
+		for _, remote := range []string{"../x", "../../../x", ".."} {
+			f.receiveChangeNotify(remote, fs.EntryObject)
+			f.receiveChangeNotify(remote, fs.EntryDirectory)
+			assert.False(t, f.isNotifiedRemote(remote))
+		}
+		f.receiveChangeNotify("ok", fs.EntryObject)
+		assert.Equal(t, []string{"ok"}, notified)
+		assert.True(t, f.isNotifiedRemote("ok"))
+	}
+}
+
+func TestCleanRootFromPath(t *testing.T) {
+	f, _ := newConfinedFs(t, "root/dir")
+	for _, test := range []struct{ in, want string }{
+		{"root/dir", ""},
+		{"root/dir/file", "file"},
+		{"root/dir/sub/file", "sub/file"},
+		{"root/dirx/file", "../root/dirx/file"},
+		{"root/x", "../root/x"},
+		{"../x", "../../x"},
+	} {
+		assert.Equal(t, test.want, f.cleanRootFromPath(test.in), test.in)
+	}
+}
+
+// escapingFs lists entries in its root
+type escapingFs struct {
+	fs.Fs
+	entries  fs.DirEntries
+	features fs.Features
+}
+
+func (f *escapingFs) Features() *fs.Features { return &f.features }
+
+func (f *escapingFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	return append(fs.DirEntries(nil), f.entries...), nil
+}
+
+func (f *escapingFs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) error {
+	entries, _ := f.List(ctx, dir)
+	return callback(entries)
+}
+
+func TestListEscaping(t *testing.T) {
+	ctx := t.Context()
+	for _, root := range []string{"", "root/dir"} {
+		f, sentinel := newConfinedFs(t, root)
+		wrapped := &escapingFs{Fs: f.Fs}
+		wrapped.features.ListR = wrapped.ListR
+		f.Fs = wrapped
+
+		newEntries := func() fs.DirEntries {
+			return fs.DirEntries{
+				mockobject.New("../x"),
+				mockobject.New("../../../x"),
+				fs.NewDir("../y", time.Now()),
+				fs.NewDir("../../../y", time.Now()),
+				mockobject.New("ok"),
+			}
+		}
+		remotes := func(entries fs.DirEntries) (remotes []string) {
+			for _, entry := range entries {
+				remotes = append(remotes, entry.Remote())
+			}
+			return remotes
+		}
+
+		// The second listing is a cold one which removes the cached
+		// entries no longer in the source
+		wrapped.entries = newEntries()
+		entries, err := f.List(ctx, "")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"ok"}, remotes(entries))
+		wrapped.entries = nil
+		entries, err = f.List(ctx, "")
+		require.NoError(t, err)
+		assert.Empty(t, entries)
+		assert.FileExists(t, sentinel)
+
+		wrapped.entries = newEntries()
+		var got []string
+		require.NoError(t, f.ListR(ctx, "", func(entries fs.DirEntries) error {
+			got = append(got, remotes(entries)...)
+			return nil
+		}))
+		assert.Equal(t, []string{"ok"}, got)
+		assert.False(t, f.cache.HasEntry("../x"))
+		assert.FileExists(t, sentinel)
+	}
+}
+
+// TestListWarmEscaping checks that escaping entries in the database aren't
+// returned from a warm listing.
+func TestListWarmEscaping(t *testing.T) {
+	for _, root := range []string{"", "root/dir"} {
+		f, _ := newConfinedFs(t, root)
+		f.opt.InfoAge = fs.Duration(time.Hour)
+		require.NoError(t, f.cache.AddDir(NewDirectory(f, "")))
+		require.NoError(t, f.cache.AddObject(NewObject(f, "ok")))
+		// store objects outside the root in the bucket for the root
+		for _, dir := range []string{"..", "root", "root/dirx"} {
+			if root == "" && dir != ".." {
+				continue
+			}
+			key := fmt.Sprintf("entry-%s", path.Base(dir))
+			require.NoError(t, f.cache.db.Update(func(tx *bolt.Tx) error {
+				enc, err := json.Marshal(&Object{Dir: dir, Name: "x"})
+				if err != nil {
+					return err
+				}
+				return f.cache.getBucket(root, false, tx).Put([]byte(key), enc)
+			}))
+		}
+		entries, err := f.List(t.Context(), "")
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		assert.Equal(t, "ok", entries[0].Remote())
+	}
+}
+
+// TestListDeletes checks that entries in the database which are no longer in
+// the source can't remove anything outside the data directory.
+func TestListDeletes(t *testing.T) {
 	f, sentinel := newConfinedFs(t, "")
-	f.receiveChangeNotify("../outside", fs.EntryObject)
+	require.NoError(t, f.cache.AddObject(&Object{CacheFs: f, Dir: "..", Name: "outside"}))
+	require.NoError(t, f.cache.AddDir(NewDirectory(f, "")))
+	_, err := f.List(t.Context(), "")
+	require.NoError(t, err)
 	assert.FileExists(t, sentinel)
 }
