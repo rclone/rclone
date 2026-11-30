@@ -178,6 +178,52 @@ type = number3
 	})
 }
 
+func TestConfigFileSetValueLineBreak(t *testing.T) {
+	for _, test := range []struct {
+		name                string
+		section, key, value string
+	}{
+		{"ValueKey", "one", "fruit", "pear\nextra = 1"},
+		{"ValueSection", "one", "fruit", "pear\n[four]\nextra = 1"},
+		{"ValueCRLF", "one", "fruit", "pear\r\nextra = 1"},
+		{"ValueLeading", "one", "fruit", "\nextra = 1"},
+		{"ValueTrailing", "one", "fruit", "potato\r\n"}, // line endings are trimmed
+		{"Key", "one", "extra = 1\nfruit", "pear"},
+		{"Section", "one]\n[four", "fruit", "pear"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			defer setConfigFile(t, configData)()
+			data := &Storage{}
+			require.NoError(t, data.Load())
+
+			data.SetValue(test.section, test.key, test.value)
+			require.NoError(t, data.Save())
+
+			// Read the file back as the next run of rclone would
+			data = &Storage{}
+			require.NoError(t, data.Load())
+			buf, err := data.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, configData, toUnix(buf))
+		})
+	}
+}
+
+func TestConfigFileSetValueCarriageReturn(t *testing.T) {
+	defer setConfigFile(t, configData)()
+	data := &Storage{}
+	require.NoError(t, data.Load())
+
+	data.SetValue("one", "fruit", "pear\rapple")
+	require.NoError(t, data.Save())
+
+	data = &Storage{}
+	require.NoError(t, data.Load())
+	value, ok := data.GetValue("one", "fruit")
+	assert.True(t, ok)
+	assert.Equal(t, "pear\rapple", value)
+}
+
 func TestConfigFileReload(t *testing.T) {
 	defer setConfigFile(t, configData)()
 	data := &Storage{}
