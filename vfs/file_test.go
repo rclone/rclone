@@ -840,3 +840,128 @@ func TestFileRenameOpenSourceOverOpenFile(t *testing.T) {
 		})
 	}
 }
+
+func TestFileRenameOverStreamingWriter(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeMinimal} {
+		t.Run(mode.String(), func(t *testing.T) {
+			opt := vfscommon.Opt
+			opt.CacheMode = mode
+			r, vfs := newTestVFSOpt(t, &opt)
+			if !operations.CanServerSideMove(r.Fremote) {
+				t.Skip("skip as can't rename files")
+			}
+			r.WriteObject(context.Background(), "a", "source contents", t1)
+			r.WriteObject(context.Background(), "b", "destination contents", t1)
+			old, err := vfs.OpenFile("b", os.O_WRONLY|os.O_TRUNC, 0)
+			require.NoError(t, err)
+			_, err = old.Write([]byte("accepted destination writes"))
+			require.NoError(t, err)
+			require.NoError(t, vfs.Rename("a", "b"))
+			_, err = old.Write([]byte("later write"))
+			assert.Equal(t, ECLOSED, err)
+			require.NoError(t, old.Flush())
+			require.NoError(t, old.Release())
+			got, err := vfs.ReadFile("b")
+			require.NoError(t, err)
+			assert.Equal(t, "source contents", string(got))
+			obj, err := r.Fremote.NewObject(context.Background(), "b")
+			require.NoError(t, err)
+			in, err := obj.Open(context.Background())
+			require.NoError(t, err)
+			got, err = io.ReadAll(in)
+			require.NoError(t, err)
+			require.NoError(t, in.Close())
+			assert.Equal(t, "source contents", string(got))
+		})
+	}
+}
+
+func TestFileRenameOverStreamingWriterFailure(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeMinimal} {
+		t.Run(mode.String(), func(t *testing.T) {
+			r := fstest.NewRun(t)
+			opt := vfscommon.Opt
+			opt.CacheMode = mode
+			vfs := New(context.Background(), r.Flocal, &opt)
+			t.Cleanup(func() { cleanupVFS(t, vfs) })
+			r.WriteFile("a", "source contents", t1)
+			r.WriteFile("b", "destination contents", t1)
+			_, err := vfs.Stat("a")
+			require.NoError(t, err)
+			old, err := vfs.OpenFile("b", os.O_WRONLY|os.O_TRUNC, 0)
+			require.NoError(t, err)
+			_, err = old.Write([]byte("accepted destination writes"))
+			require.NoError(t, err)
+
+			// Removing the source after lookup rejects the move while the
+			// destination remains writable for its pending upload.
+			sourcePath := filepath.Join(r.LocalName, "a")
+			require.NoError(t, os.Rename(sourcePath, sourcePath+".saved"))
+			err = vfs.Rename("a", "b")
+			require.NoError(t, os.Rename(sourcePath+".saved", sourcePath))
+			require.Error(t, err)
+			got, err := os.ReadFile(filepath.Join(r.LocalName, "b"))
+			require.NoError(t, err)
+			assert.Equal(t, "accepted destination writes", string(got))
+			_, err = old.Write([]byte("later write"))
+			assert.Equal(t, ECLOSED, err)
+			require.NoError(t, old.Flush())
+			require.NoError(t, old.Release())
+		})
+	}
+}
+
+func TestFileRenameOverStreamingWriterUploadFailure(t *testing.T) {
+	r := fstest.NewRun(t)
+	opt := vfscommon.Opt
+	vfs := New(context.Background(), r.Flocal, &opt)
+	t.Cleanup(func() { cleanupVFS(t, vfs) })
+	r.WriteFile("a", "source contents", t1)
+	r.WriteFile("b", "destination contents", t1)
+	old, err := vfs.OpenFile("b", os.O_WRONLY|os.O_TRUNC, 0)
+	require.NoError(t, err)
+	_, err = old.Write([]byte("accepted destination writes"))
+	require.NoError(t, err)
+	// A nonempty directory rejects the buffered upload on close. Rename
+	// must return that error, and the writer must see it on its own close.
+	target := filepath.Join(r.LocalName, "b")
+	require.NoError(t, os.Rename(target, target+".saved"))
+	require.NoError(t, os.Mkdir(target, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(target, "child"), []byte("keep"), 0600))
+	err = vfs.Rename("a", "b")
+	require.Error(t, err)
+	assert.Error(t, old.Flush())
+	require.NoError(t, old.Release())
+	require.NoError(t, os.RemoveAll(target))
+	require.NoError(t, os.Rename(target+".saved", target))
+	got, err := vfs.ReadFile("a")
+	require.NoError(t, err)
+	assert.Equal(t, "source contents", string(got))
+}
+
+func TestFileRenameOverStreamingWriterDryRun(t *testing.T) {
+	r := fstest.NewRun(t)
+	ctx, ci := fs.AddConfig(context.Background())
+	opt := vfscommon.Opt
+	vfs := New(ctx, r.Flocal, &opt)
+	t.Cleanup(func() { cleanupVFS(t, vfs) })
+	r.WriteFile("a", "source contents", t1)
+	r.WriteFile("b", "destination contents", t1)
+	old, err := vfs.OpenFile("b", os.O_WRONLY|os.O_TRUNC, 0)
+	require.NoError(t, err)
+	// An unopened writer still takes the streaming rename path, without
+	// an asynchronous upload obscuring whether backup operations ran.
+	ci.DryRun = true
+	assert.Error(t, vfs.Rename("a", "b"))
+	require.NoError(t, old.Release())
+	ci.DryRun = false
+	entries, err := os.ReadDir(r.LocalName)
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	got, err := os.ReadFile(filepath.Join(r.LocalName, "a"))
+	require.NoError(t, err)
+	assert.Equal(t, "source contents", string(got))
+	got, err = os.ReadFile(filepath.Join(r.LocalName, "b"))
+	require.NoError(t, err)
+	assert.Equal(t, "destination contents", string(got))
+}

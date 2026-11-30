@@ -28,8 +28,9 @@ type WriteFileHandle struct {
 	cancel      context.CancelFunc // fails the streaming upload, unblocking a stalled write
 	offset      int64
 	flags       int
-	closed      bool // set if handle has been closed
-	writeCalled bool // set the first time Write() is called
+	closed      bool  // set if handle has been closed
+	finishErr   error // report an internal rename close failure to the writer
+	writeCalled bool  // set the first time Write() is called
 	opened      bool
 	truncated   bool
 }
@@ -242,6 +243,17 @@ func (fh *WriteFileHandle) closeWithError(reason error) (err error) {
 	return err
 }
 
+// finishUpload commits accepted writes before rename reuses the pathname.
+// Call with file.muRW held; public Close can recursively remove the File.
+func (fh *WriteFileHandle) finishUpload() error {
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	if !fh.closed {
+		fh.finishErr = fh.close()
+	}
+	return fh.finishErr
+}
+
 // cancelUpload stops the upload before its name can be reused. Call with
 // file.muRW held; cancellation must precede mu because Write can hold it
 // while blocked on the upload.
@@ -332,7 +344,7 @@ func (fh *WriteFileHandle) Flush() (err error) {
 	defer fh.mu.Unlock()
 	if fh.closed {
 		fs.Debugf(fh.remote, "WriteFileHandle.Flush nothing to do")
-		return nil
+		return fh.finishErr
 	}
 	// fs.Debugf(fh.remote, "WriteFileHandle.Flush")
 	// If Write hasn't been called then ignore the Flush - Release
