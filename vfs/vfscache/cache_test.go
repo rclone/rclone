@@ -630,6 +630,49 @@ func TestCacheRename(t *testing.T) {
 	assert.NoError(t, c.Rename("nonexist", "nonexist2", nil))
 }
 
+// Test that an item displaced by a rename over its name can no longer
+// be read from or written to through an open file handle, and that the
+// renamed item keeps its contents
+func TestCacheRenameOverOpenItem(t *testing.T) {
+	r, c := newTestCache(t)
+	ctx := context.Background()
+	t1 := time.Date(2010, 1, 2, 3, 4, 5, 9, time.UTC)
+
+	// make the old file on the remote
+	r.WriteObject(ctx, "file", "old contents", t1)
+
+	// hold the old item open as an open file handle would
+	oldItem := c.Item("file")
+	obj, err := r.Fremote.NewObject(ctx, "file")
+	require.NoError(t, err)
+	require.NoError(t, oldItem.Open(obj))
+
+	// write a bigger replacement to a temporary file in the cache
+	newContents := "replacement contents which are bigger than the old contents"
+	newItem := c.Item("tmp")
+	require.NoError(t, newItem.Open(nil))
+	_, err = newItem.WriteAt([]byte(newContents), 0)
+	require.NoError(t, err)
+
+	// rename the temporary file over the old file, displacing the old item
+	require.NoError(t, c.Rename("tmp", "file", nil))
+
+	// reads and writes through the old handle's item now fail instead of
+	// truncating the replacement file to the old remote size
+	_, err = oldItem.ReadAt(make([]byte, 1), 0)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "displaced")
+	_, err = oldItem.WriteAt([]byte("x"), 0)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "displaced")
+
+	// the new contents are intact in the renamed item
+	got := make([]byte, len(newContents))
+	_, err = c.Item("file").ReadAt(got, 0)
+	require.NoError(t, err)
+	assert.Equal(t, newContents, string(got))
+}
+
 func TestCacheCleaner(t *testing.T) {
 	opt := vfscommon.Opt
 	opt.CachePollInterval = fs.Duration(10 * time.Millisecond)
