@@ -719,7 +719,6 @@ func (f *File) Remove() (err error) {
 	return err
 }
 
-// isRemoved returns true if the file has been removed
 func (f *File) isRemoved() bool {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -869,7 +868,6 @@ func (f *File) Open(flags int) (fd Handle, err error) {
 	}
 	flags &^= o_SYMLINK
 
-	// The file may have been removed since it was looked up
 	if f.isRemoved() {
 		if flags&os.O_CREATE != 0 {
 			// Wait for Remove to delete the directory entry before resolving
