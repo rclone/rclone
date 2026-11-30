@@ -272,6 +272,10 @@ func (s *Storage) GetValue(section string, key string) (value string, found bool
 }
 
 // SetValue sets the value under key in section
+//
+// Trailing line endings are removed from value. If section, key or
+// value contain any other newlines then an error is logged and the
+// value is not set.
 func (s *Storage) SetValue(section string, key string, value string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -280,6 +284,16 @@ func (s *Storage) SetValue(section string, key string, value string) {
 	if strings.HasPrefix(section, ":") {
 		fs.Logf(nil, "Can't save config %q for on the fly backend %q", key, section)
 		return
+	}
+	// goconfig doesn't escape newlines, so the rest of the item would
+	// be read back as extra keys and sections. Values may come from the
+	// server so must not be able to do this.
+	value = strings.TrimRight(value, "\r\n")
+	for _, item := range []string{section, key, value} {
+		if strings.Contains(item, "\n") {
+			fs.Errorf(nil, "Not saving config %q in section %q as it contains a newline", key, section)
+			return
+		}
 	}
 	s.gc.SetValue(section, key, value)
 }
