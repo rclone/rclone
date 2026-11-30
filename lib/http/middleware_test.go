@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -344,6 +346,17 @@ func TestMiddlewareAuthCertificateUser(t *testing.T) {
 	invalidCert, err := tls.X509KeyPair(serverCertBytes, serverKeyBytes)
 	require.NoError(t, err)
 
+	// withExtra returns cert with the leaf of extra sent after its own chain
+	withExtra := func(cert, extra tls.Certificate) tls.Certificate {
+		cert.Certificate = append(slices.Clone(cert.Certificate), extra.Certificate[0])
+		return cert
+	}
+	// Check the extra certificate does carry a name to be ignored
+	extraLeaf, err := x509.ParseCertificate(invalidCert.Certificate[0])
+	require.NoError(t, err)
+	require.NotEmpty(t, extraLeaf.Subject.CommonName)
+	require.NotEqual(t, "rclone-dev-client", extraLeaf.Subject.CommonName)
+
 	servers := []struct {
 		name        string
 		wantErr     bool
@@ -381,6 +394,34 @@ func TestMiddlewareAuthCertificateUser(t *testing.T) {
 			status:      http.StatusUnauthorized,
 			result:      fmt.Sprintf("%s\n", http.StatusText(http.StatusUnauthorized)),
 			clientCerts: []tls.Certificate{emptyCert},
+			http: Config{
+				ListenAddr:    []string{"127.0.0.1:0"},
+				TLSCertBody:   serverCertBytes,
+				TLSKeyBody:    serverKeyBytes,
+				MinTLSVersion: "tls1.0",
+				ClientCA:      "./testdata/client-ca.crt",
+			},
+		},
+		{
+			// The name must not come from a certificate sent after
+			// the leaf as it doesn't have to be verified
+			name:        "EmptyCommonName/ExtraCert",
+			status:      http.StatusUnauthorized,
+			result:      fmt.Sprintf("%s\n", http.StatusText(http.StatusUnauthorized)),
+			clientCerts: []tls.Certificate{withExtra(emptyCert, invalidCert)},
+			http: Config{
+				ListenAddr:    []string{"127.0.0.1:0"},
+				TLSCertBody:   serverCertBytes,
+				TLSKeyBody:    serverKeyBytes,
+				MinTLSVersion: "tls1.0",
+				ClientCA:      "./testdata/client-ca.crt",
+			},
+		},
+		{
+			name:        "Valid/ExtraCert",
+			status:      http.StatusOK,
+			result:      "rclone-dev-client",
+			clientCerts: []tls.Certificate{withExtra(clientCert, invalidCert)},
 			http: Config{
 				ListenAddr:    []string{"127.0.0.1:0"},
 				TLSCertBody:   serverCertBytes,

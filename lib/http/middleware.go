@@ -70,13 +70,15 @@ func MiddlewareAuthCertificateUser() Middleware {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// r.TLS is nil on a plain HTTP listener (http:// prefix) where
 			// there can be no client certificate
-			if r.TLS != nil {
-				for _, cert := range r.TLS.PeerCertificates {
-					if cert.Subject.CommonName != "" {
-						r = r.WithContext(context.WithValue(r.Context(), ctxKeyUser, cert.Subject.CommonName))
-						next.ServeHTTP(w, r)
-						return
-					}
+			//
+			// Only the verified leaf identifies the client. PeerCertificates
+			// can have any certificates the client likes after the leaf.
+			if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 {
+				leaf := r.TLS.VerifiedChains[0][0]
+				if leaf.Subject.CommonName != "" {
+					r = r.WithContext(context.WithValue(r.Context(), ctxKeyUser, leaf.Subject.CommonName))
+					next.ServeHTTP(w, r)
+					return
 				}
 			}
 			code := http.StatusUnauthorized
