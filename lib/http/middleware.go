@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
@@ -92,9 +93,20 @@ func MiddlewareAuthHtpasswd(path, realm string) Middleware {
 // MiddlewareAuthBasic instantiates middleware that authenticates for a single user
 func MiddlewareAuthBasic(user, pass, realm, salt string) Middleware {
 	fs.Infof(nil, "Using --user %s --pass XXXX as authenticated user", user)
+	if pass == "" {
+		fs.Logf(nil, "WARNING: --user %s is set but --pass is empty so anyone who knows the user name can log in with an empty password", user)
+	}
 	pass = md5Crypt(pass, salt, "$1$")
+	// Compare hashes of the users as ConstantTimeCompare returns
+	// early if the lengths differ which would reveal the user's length
+	userSum := sha256.Sum256([]byte(user))
 	return basicAuth(realm, func(u, p string) bool {
-		return u == user && subtle.ConstantTimeCompare([]byte(md5Crypt(p, salt, "$1$")), []byte(pass)) == 1
+		// Always hash the password so a wrong user takes as long to
+		// reject as a wrong password
+		uSum := sha256.Sum256([]byte(u))
+		userOK := subtle.ConstantTimeCompare(uSum[:], userSum[:]) == 1
+		passOK := subtle.ConstantTimeCompare([]byte(md5Crypt(p, salt, "$1$")), []byte(pass)) == 1
+		return userOK && passOK
 	})
 }
 

@@ -45,6 +45,11 @@ func Start(ctx context.Context, opt *rc.Options) (*Server, error) {
 	return nil, nil
 }
 
+// maxUnauthenticatedBodySize is the largest POST body accepted when
+// the rc server has no authentication. It is kept small as decoding
+// JSON can use many times the size of its input in memory.
+const maxUnauthenticatedBodySize = 64 << 10
+
 // Server contains everything to run the rc server
 type Server struct {
 	ctx            context.Context // for global config
@@ -132,7 +137,7 @@ func (s *Server) Serve() error {
 				loginToken := user + ":" + pass
 				parameters := url.Values{}
 				encodedToken := base64.URLEncoding.EncodeToString([]byte(loginToken))
-				fs.Debugf(nil, "login_token %q", encodedToken)
+				fs.Debugf(nil, "login_token %s", fs.RedactValue(fs.GetConfig(s.ctx), encodedToken))
 				parameters.Add("login_token", encodedToken)
 				openURL.RawQuery = parameters.Encode()
 				openURL.RawPath = "/#/login"
@@ -180,9 +185,35 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// bodyErrorStatus returns the HTTP status for an error reading the request body
+func bodyErrorStatus(err error) int {
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
+}
+
 func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, path string) {
 	ctx := r.Context()
 	contentType := r.Header.Get("Content-Type")
+
+	// Find the call and check authorisation before reading the
+	// body so rejected requests can't make the server use memory
+	call := rc.Calls.Get(path)
+	if call == nil {
+		writeError(path, rc.Params{}, w, fmt.Errorf("couldn't find method %q", path), http.StatusNotFound)
+		return
+	}
+	if !s.noAuth && !call.NoAuth && !s.server.UsingAuth() {
+		writeError(path, rc.Params{}, w, fmt.Errorf("authentication must be set up on the rc server to use %q or the --rc-no-auth flag must be in use", path), http.StatusForbidden)
+		return
+	}
+
+	// Without auth anyone who can connect may POST, so bound the
+	// memory a request can make the server use
+	if !s.noAuth && !s.server.UsingAuth() {
+		r.Body = http.MaxBytesReader(w, r.Body, maxUnauthenticatedBodySize)
+	}
 
 	var (
 		contentTypeMediaType string
@@ -202,7 +233,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, path string)
 		// Parse the POST and URL parameters into r.Form, for others r.Form will be empty value
 		err := r.ParseForm()
 		if err != nil {
-			writeError(path, nil, w, fmt.Errorf("failed to parse form/URL parameters: %w", err), http.StatusBadRequest)
+			writeError(path, nil, w, fmt.Errorf("failed to parse form/URL parameters: %w", err), bodyErrorStatus(err))
 			return
 		}
 		values = r.Form
@@ -226,7 +257,11 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, path string)
 
 		err := json.NewDecoder(r.Body).Decode(&in)
 		if err != nil {
-			writeError(path, in, w, fmt.Errorf("failed to read input JSON: %w", err), http.StatusBadRequest)
+			status := bodyErrorStatus(err)
+			if status == http.StatusRequestEntityTooLarge {
+				in = nil // don't echo back the partial input
+			}
+			writeError(path, in, w, fmt.Errorf("failed to read input JSON: %w", err), status)
 			return
 		}
 	}
@@ -239,19 +274,6 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, path string)
 			in["_async"] = true
 			break
 		}
-	}
-
-	// Find the call
-	call := rc.Calls.Get(path)
-	if call == nil {
-		writeError(path, in, w, fmt.Errorf("couldn't find method %q", path), http.StatusNotFound)
-		return
-	}
-
-	// Check to see if it requires authorisation
-	if !s.noAuth && !call.NoAuth && !s.server.UsingAuth() {
-		writeError(path, in, w, fmt.Errorf("authentication must be set up on the rc server to use %q or the --rc-no-auth flag must be in use", path), http.StatusForbidden)
-		return
 	}
 
 	inOrig := in.Copy()
@@ -320,43 +342,43 @@ func (s *Server) serveRoot(w http.ResponseWriter, r *http.Request) {
 }
 
 // checkServeRemote returns an error if fsName must not be instantiated on the
-// file-serving (--rc-serve) path given the current authentication state.
+// file-serving (--rc-serve) path.
 //
 // Instantiating a backend from request-supplied configuration can execute
-// commands during initialisation (e.g. webdav bearer_token_command, sftp ssh),
-// read arbitrary local files, or mutate process-wide config via global.*
-// options so shouldn't be done without authentication.
+// commands during initialisation (e.g. webdav bearer_token_command, sftp ssh)
+// or mutate process-wide config via global.* options. A web page can make a
+// browser send a GET, with any credentials the browser holds, without the
+// server being able to tell, so inline remotes and connection string
+// parameters are never allowed here.
+//
+// The exception is :local: without parameters which is the same as a bare
+// local path.
 //
 // authenticated must be true if the request has been authenticated (HTTP auth
 // is configured on the server) or --rc-no-auth was passed to explicitly opt in
-// to running without authentication.
+// to running without authentication. Local paths are only allowed if it is
+// set.
 func checkServeRemote(fsName string, authenticated bool) error {
 	parsed, err := fspath.Parse(fsName)
 	if err != nil {
 		return fmt.Errorf("invalid remote %q: %w", fsName, err)
 	}
 
-	// global.* connection string options mutate process-wide rclone config. Never honour these
-	// from a request-derived remote, even when the request is authenticated
+	// global.* connection string options mutate process-wide rclone config
 	for k := range parsed.Config {
 		if strings.HasPrefix(k, "global.") {
 			return fmt.Errorf("setting %q on a served remote is not allowed", k)
 		}
 	}
 
-	if authenticated {
-		return nil
-	}
-
-	// On an unauthenticated server only allow access to pre-configured named remotes. Reject
-	// inline backend definitions, connection string option overrides and bare local paths
+	isLocal := parsed.Name == "" || parsed.Name == ":local"
 	switch {
-	case parsed.Name == "":
-		return errors.New("serving local paths requires authentication to be set up on the rc server or the --rc-no-auth flag")
-	case strings.HasPrefix(parsed.Name, ":"):
-		return errors.New("serving inline remotes requires authentication to be set up on the rc server or the --rc-no-auth flag")
+	case strings.HasPrefix(parsed.Name, ":") && !isLocal:
+		return errors.New("serving inline remotes is not allowed - use a remote from the config file")
 	case len(parsed.Config) > 0:
-		return errors.New("serving remotes with connection string parameters requires authentication to be set up on the rc server or the --rc-no-auth flag")
+		return errors.New("serving remotes with connection string parameters is not allowed - use a remote from the config file")
+	case isLocal && !authenticated:
+		return errors.New("serving local paths requires authentication to be set up on the rc server or the --rc-no-auth flag")
 	}
 	return nil
 }

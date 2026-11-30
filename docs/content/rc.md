@@ -115,12 +115,17 @@ so you can browse to `http://127.0.0.1:5572/` or `http://127.0.0.1:5572/*`
 to see a listing of the remotes.  Objects may be requested from
 remotes using this syntax `http://127.0.0.1:5572/[remote:path]/path/to/object`
 
-Unless the rc server has authentication configured (`--rc-user`/`--rc-pass`
-or `--rc-htpasswd`) or the `--rc-no-auth` flag is set, only remotes already
-present in the config file may be served this way. Inline remotes (e.g.
-`[:webdav,url=...:]`), connection string parameters and bare local paths are
-rejected, since instantiating them from an unauthenticated request could run
-commands or read arbitrary local files.
+Only remotes already present in the config file, and local paths (e.g.
+`[/path/to/dir]`), may be served this way. Inline remotes (e.g.
+`[:webdav,url=...:]`) and connection string parameters are always
+rejected, since instantiating them could run commands, and a web page
+can make a browser send requests like these to any rc server the
+browser can reach. The exception is `[:local:/path/to/dir]` without
+parameters, which is treated as a local path.
+
+Local paths are only served if the rc server has authentication
+configured (`--rc-user`/`--rc-pass` or `--rc-htpasswd`) or the
+`--rc-no-auth` flag is set.
 
 Default Off.
 
@@ -231,6 +236,9 @@ remote as is `sync/copy`.
 If this is set then no authorisation will be required on the server to
 use these methods.  The alternative is to use `--rc-user` and
 `--rc-pass` and use these credentials in the request.
+
+Without authorisation or this flag, POST request bodies are limited to
+64 KiB.
 
 Default Off.
 
@@ -642,23 +650,26 @@ These consist of arrays of `Option` blocks. These have the following
 format. Each block describes a single option.
 
 | Field | Type | Optional | Description |
-|-------|------|----------|-------------|
-| Name       | string     | N | name of the option in snake_case |
-| FieldName  | string     | N | name of the field used in the rc - if blank use Name. May contain "." for nested fields. |
-| Help       | string     | N | help, started with a single sentence on a single line |
-| Groups     | string     | Y | groups this option belongs to - comma separated string for options classification |
-| Provider   | string     | Y | set to filter on provider |
-| Default    | any        | N | default value, if set (and not to nil or "") then Required does nothing |
-| Value      | any        | N | value to be set by flags |
-| Examples   | Examples   | Y | predefined values that can be selected from list (multiple-choice option) |
-| ShortOpt   | string     | Y | the short command line option for this |
-| Hide       | Visibility | N | if non zero, this option is hidden from the configurator or the command line |
-| Required   | bool       | N | this option is required, meaning value cannot be empty unless there is a default |
-| IsPassword | bool       | N | set if the option is a password |
-| NoPrefix   | bool       | N | set if the option for this should not use the backend prefix |
-| Advanced   | bool       | N | set if this is an advanced config option |
-| Exclusive  | bool       | N | set if the answer can only be one of the examples (empty string allowed unless Required or Default is set) |
-| Sensitive  | bool       | N | set if this option should be redacted when using `rclone config redacted` |
+| --- | --- | --- | --- |
+| Name | string | N | name of the option in snake_case |
+| FieldName | string | N | name of the field used in the rc - if blank use Name. May contain "." for nested fields. |
+| Help | string | N | help, started with a single sentence on a single line |
+| Groups | string | Y | groups this option belongs to - comma separated string for options classification |
+| Provider | string | Y | set to filter on provider |
+| Default | any | N | default value, if set (and not to nil or "") then Required does nothing |
+| Value | any | N | value to be set by flags |
+| Examples | [Examples](#option-examples) | Y | predefined values that can be selected from list (multiple-choice option) |
+| ShortOpt | string | Y | the short command line option for this |
+| Hide | [Visibility](#option-visibility) | N | if non zero, this option is hidden from the configurator or the command line |
+| Required | bool | N | this option is required, meaning value cannot be empty unless there is a default |
+| IsPassword | bool | N | set if the option is a password |
+| NoPrefix | bool | N | set if the option for this should not use the backend prefix |
+| Advanced | bool | N | set if this is an advanced config option |
+| Exclusive | bool | N | set if the answer can only be one of the examples (empty string allowed unless Required or Default is set) |
+| Sensitive | bool | N | set if this option should be redacted when using `rclone config redacted` |
+| DefaultStr | string | N | Default rendered as a string for display, eg "NOTICE" when Default is 5 for `log_level` - sizes may be rounded so don't use this to set the option |
+| ValueStr | string | N | Value, or Default if Value isn't set, rendered as a string which can be used to set the option |
+| Type | string | N | name of the type of the option, eg "string", "bool", "Duration", "SizeSuffix" or "stringArray" |
 
 An example of this might be the `--log-level` flag. Note that the
 `Name` of the option becomes the command line flag with `_` replaced
@@ -700,6 +711,31 @@ Note that the `Help` may be multiple lines separated by `\n`. The
 first line will always be a short sentence and this is the sentence
 shown when running `rclone help flags`.
 
+#### Examples {#option-examples}
+
+`Examples` is an array of objects with these fields:
+
+| Field | Type | Optional | Description |
+| ----- | ---- | --- | --- |
+| Value | string | N | the value to set the option to |
+| Help | string | N | help for this value, may be blank |
+| Provider | string | Y | set to filter on provider in the same way as the `Provider` field of the option |
+
+A `Provider` filter is a comma separated list of providers the item
+applies to, or if it starts with `!` a list of providers it doesn't
+apply to. If it is blank it applies to all providers.
+
+#### Visibility {#option-visibility}
+
+`Hide` is a `Visibility` which is an integer bit mask:
+
+| Value | Meaning |
+| --- | --- |
+| 0 | shown everywhere |
+| 1 | hidden from the command line |
+| 2 | hidden from the configurator |
+| 3 | hidden from both |
+
 ## Specifying remotes to work on
 
 Remotes are specified with the `fs=`, `srcFs=`, `dstFs=`
@@ -709,7 +745,7 @@ The parameters can be a string as per the rest of rclone, eg
 `s3:bucket/path` or `:sftp:/my/dir`. They can also be specified as
 JSON blobs.
 
-If specifying a JSON blob it should be a object mapping strings to
+If specifying a JSON blob it should be an object mapping strings to
 strings. These values will be used to configure the remote. There are
 3 special values which may be set:
 
@@ -1222,6 +1258,7 @@ Returns the following values:
 	"totalTransfers": total number of transfers in the group,
 	"transferTime" : total time spent on running jobs,
 	"transfers": number of transferred files,
+	"updatedDirs": number of directories updated (modtime or metadata set),
 	"transferring": an array of currently active file transfers:
 		[
 			{
@@ -1487,8 +1524,6 @@ Results:
 - runningIds - array of integer job ids that are running
 - finishedIds - array of integer job ids that are finished
 
-**Authentication is not required for this call.**
-
 ### job/status: Reads the status of the job ID {#job-status}
 
 Parameters:
@@ -1508,8 +1543,6 @@ Results:
 - success - boolean - true for success false otherwise
 - output - output of the job as would have been returned if called synchronously
 - progress - output of the progress related to the underlying job
-
-**Authentication is not required for this call.**
 
 ### job/stop: Stop the running job {#job-stop}
 
@@ -1840,6 +1873,25 @@ This command does not have a command line equivalent so use this instead:
 
     rclone rc --loopback operations/fsinfo fs=remote:
 
+### operations/getfile: Get a single file into a JSON response. {#operations-getfile}
+
+This takes the following parameters:
+
+- fs - a remote name string e.g. "drive:path/to/file" or "drive:path/to/dir"
+- remote - (optional) a path within that remote e.g. "file.txt"
+- offset - (optional) start reading at offset N (or from end if negative) (default 0)
+- count - (optional) only read N bytes (default -1)
+- head - (optional) only read the first N bytes (default 0)
+- tail - (optional) only read the last N bytes (default 0)
+- maxSize - (optional) maximum size limit in bytes (can only lower the built-in maximum) (default 2097152 / 2MiB)
+- base64 - (optional) if true, returns the file contents base64-encoded (default false)
+
+Returns:
+
+- result - contents of the file as string or base64-encoded string
+
+For streaming file content over HTTP with Range support, use the --rc-serve flag instead.
+
 ### operations/hashsum: Produces a hashsum file for all the objects in the path. {#operations-hashsum}
 
 Produces a hash file for all the objects in the path using the hash
@@ -1913,6 +1965,26 @@ Example:
     }
 
 See the [hashsum](/commands/rclone_hashsum/) command for more information on the above.
+
+### operations/index: Write static directory listings into a remote {#operations-index}
+
+This takes the following parameters:
+
+- fs - a remote name string e.g. "drive:"
+- opt - a dictionary of options to control the indexing (optional)
+    - output - list of listings to write in each directory as "NAME=FORMAT" (default ["index.html=html"])
+    - rules - which directories get listings, e.g. {"ExcludeRule": ["/private/**"]}
+    - maxDepth - only make listings this many directories deep (default -1 for no limit)
+    - linkIndex - link to "dir/NAME" rather than "dir/"
+    - dirTime - how to work out directory times: "newest", "dir" or "none"
+    - noModTime - don't show modification times
+    - rewrite - write every listing even if it is unchanged
+    - changed - list of changed paths for a partial run, directories ending in "/"
+    - changedFrom - list of files of changed paths, one per line
+    - changedCombined - list of files in the sync --combined report format
+    - changedMaxDirs - do a full run if a partial one would list more directories than this
+
+See the [index](/commands/rclone_index/) command for more information on the above.
 
 ### operations/list: List the given remote and path in JSON format {#operations-list}
 
@@ -2133,85 +2205,6 @@ And this sets NOTICE level logs (normal without -v)
 
     rclone rc options/set --json '{"main": {"LogLevel": "NOTICE"}}'
 
-### pluginsctl/addPlugin: Add a plugin using url {#pluginsctl-addPlugin}
-
-Used for adding a plugin to the webgui.
-
-This takes the following parameters:
-
-- url - http url of the github repo where the plugin is hosted (http://github.com/rclone/rclone-webui-react).
-
-Example:
-
-   rclone rc pluginsctl/addPlugin
-
-### pluginsctl/getPluginsForType: Get plugins with type criteria {#pluginsctl-getPluginsForType}
-
-This shows all possible plugins by a mime type.
-
-This takes the following parameters:
-
-- type - supported mime type by a loaded plugin e.g. (video/mp4, audio/mp3).
-- pluginType - filter plugins based on their type e.g. (DASHBOARD, FILE_HANDLER, TERMINAL).
-
-Returns:
-
-- loadedPlugins - list of current production plugins.
-- testPlugins - list of temporarily loaded development plugins, usually running on a different server.
-
-Example:
-
-   rclone rc pluginsctl/getPluginsForType type=video/mp4
-
-### pluginsctl/listPlugins: Get the list of currently loaded plugins {#pluginsctl-listPlugins}
-
-This allows you to get the currently enabled plugins and their details.
-
-This takes no parameters and returns:
-
-- loadedPlugins - list of current production plugins.
-- testPlugins - list of temporarily loaded development plugins, usually running on a different server.
-
-E.g.
-
-   rclone rc pluginsctl/listPlugins
-
-### pluginsctl/listTestPlugins: Show currently loaded test plugins {#pluginsctl-listTestPlugins}
-
-Allows listing of test plugins with the rclone.test set to true in package.json of the plugin.
-
-This takes no parameters and returns:
-
-- loadedTestPlugins - list of currently available test plugins.
-
-E.g.
-
-    rclone rc pluginsctl/listTestPlugins
-
-### pluginsctl/removePlugin: Remove a loaded plugin {#pluginsctl-removePlugin}
-
-This allows you to remove a plugin using it's name.
-
-This takes parameters:
-
-- name - name of the plugin in the format `author`/`plugin_name`.
-
-E.g.
-
-   rclone rc pluginsctl/removePlugin name=rclone/video-plugin
-
-### pluginsctl/removeTestPlugin: Remove  a test plugin {#pluginsctl-removeTestPlugin}
-
-This allows you to remove a plugin using it's name.
-
-This takes the following parameters:
-
-- name - name of the plugin in the format `author`/`plugin_name`.
-
-Example:
-
-    rclone rc pluginsctl/removeTestPlugin name=rclone/rclone-webui-react
-
 ### rc/error: This returns an error {#rc-error}
 
 This returns an error with the input as part of its error string.
@@ -2386,6 +2379,8 @@ This takes the following parameters:
 - path1 (required) - (string) a remote directory string e.g. `drive:path1`
 - path2 (required) - (string) a remote directory string e.g. `drive:path2`
 - dryRun - (bool) dry-run mode
+- maxDelete - (int) Safety check on maximum percentage of deleted files
+allowed. If exceeded, the bisync run will abort. (default: 50%)
 - backupDir1 - (string) --backup-dir for Path1. Must be a non-overlapping path on
 the same remote.  
 - backupDir2 - (string) --backup-dir for Path2. Must be a non-overlapping path on
@@ -2415,6 +2410,8 @@ unavailable. (warning: may be slow and use lots of data!)
 using with --verbose  
 - ignoreListingChecksum - (bool) Do not use checksums for listings (add --ignore-
 checksum to additionally skip post-copy checksum checks)  
+- maxDeleteRenamesAware - (bool) Exclude tracked renames from the --max-delete
+safety check (requires --track-renames)  
 - maxLock - (Duration) Consider lock files older than this to be expired
 (default: 0 (never expire)) (minimum: 2m)  
 - noCleanup - (bool) Retain working files (useful for troubleshooting and
@@ -2448,7 +2445,27 @@ This takes the following parameters:
 - srcFs - a remote name string e.g. "drive:src" for the source
 - dstFs - a remote name string e.g. "drive:dst" for the destination
 - createEmptySrcDirs - create empty src directories on destination if set
+- combined - make a combined report of changes (default false)
+- missingOnSrc - report all files missing from the source (default false)
+- missingOnDst - report all files missing from the destination (default false)
+- match - report all matching files (default false)
+- differ - report all non-matching files (default false)
+- error - report all files with errors (hashing or reading) (default false)
+- destAfter - report all files that exist on the destination post-copy (default false)
 
+Returns:
+
+- combined - array of strings of combined report of changes
+- missingOnSrc - array of strings of all files missing from the source
+- missingOnDst - array of strings of all files missing from the destination
+- match - array of strings of all matching files
+- differ - array of strings of all non-matching files
+- error - array of strings of all files with errors (hashing or reading)
+- destAfter - array of strings of all files that exist on the destination post-copy
+
+Each report is only returned if its parameter is set to true. If the
+operation fails the reports are only available if it was run with
+`_async`, as part of the job output.
 
 See the [copy](/commands/rclone_copy/) command for more information on the above.
 
@@ -2460,7 +2477,27 @@ This takes the following parameters:
 - dstFs - a remote name string e.g. "drive:dst" for the destination
 - createEmptySrcDirs - create empty src directories on destination if set
 - deleteEmptySrcDirs - delete empty src directories if set
+- combined - make a combined report of changes (default false)
+- missingOnSrc - report all files missing from the source (default false)
+- missingOnDst - report all files missing from the destination (default false)
+- match - report all matching files (default false)
+- differ - report all non-matching files (default false)
+- error - report all files with errors (hashing or reading) (default false)
+- destAfter - report all files that exist on the destination post-move (default false)
 
+Returns:
+
+- combined - array of strings of combined report of changes
+- missingOnSrc - array of strings of all files missing from the source
+- missingOnDst - array of strings of all files missing from the destination
+- match - array of strings of all matching files
+- differ - array of strings of all non-matching files
+- error - array of strings of all files with errors (hashing or reading)
+- destAfter - array of strings of all files that exist on the destination post-move
+
+Each report is only returned if its parameter is set to true. If the
+operation fails the reports are only available if it was run with
+`_async`, as part of the job output.
 
 See the [move](/commands/rclone_move/) command for more information on the above.
 
@@ -2471,7 +2508,27 @@ This takes the following parameters:
 - srcFs - a remote name string e.g. "drive:src" for the source
 - dstFs - a remote name string e.g. "drive:dst" for the destination
 - createEmptySrcDirs - create empty src directories on destination if set
+- combined - make a combined report of changes (default false)
+- missingOnSrc - report all files missing from the source (default false)
+- missingOnDst - report all files missing from the destination (default false)
+- match - report all matching files (default false)
+- differ - report all non-matching files (default false)
+- error - report all files with errors (hashing or reading) (default false)
+- destAfter - report all files that exist on the destination post-sync (default false)
 
+Returns:
+
+- combined - array of strings of combined report of changes
+- missingOnSrc - array of strings of all files missing from the source
+- missingOnDst - array of strings of all files missing from the destination
+- match - array of strings of all matching files
+- differ - array of strings of all non-matching files
+- error - array of strings of all files with errors (hashing or reading)
+- destAfter - array of strings of all files that exist on the destination post-sync
+
+Each report is only returned if its parameter is set to true. If the
+operation fails the reports are only available if it was run with
+`_async`, as part of the job output.
 
 See the [sync](/commands/rclone_sync/) command for more information on the above.
 
