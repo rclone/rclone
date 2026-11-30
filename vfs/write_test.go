@@ -662,7 +662,6 @@ func TestFileCreateDuringRemove(t *testing.T) {
 	}
 }
 
-// countingRemoveObject counts calls while using the real backend for removal.
 type countingRemoveObject struct {
 	fs.Object
 	removes int
