@@ -98,7 +98,6 @@ func (fh *RWFileHandle) openPending() (err error) {
 	fh.file.muRW.Lock()
 	defer fh.file.muRW.Unlock()
 
-	// The file may have been removed since the handle was made
 	if fh.file.isRemoved() {
 		return ENOENT
 	}
