@@ -243,15 +243,54 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string, overwri
 
 	// Dir.Rename holds the old destination's muRW until it publishes this
 	// File. Keep the destination cache intact if the remote move fails.
-	replace := func(move func() error) error {
+	replace := func(move func(context.Context) error) error {
 		if overwritten == nil {
-			return move()
+			return move(ctx)
 		}
-		var err error
+		finished, err := overwritten.finishWriteFileHandles()
+		if err != nil {
+			return err
+		}
+		if finished {
+			moveOriginal := move
+			move = func(ctx context.Context) error {
+				// Move may delete its destination before the backend rejects
+				// the source. Keep the accepted stream recoverable until it succeeds.
+				if operations.SkipDestructive(ctx, newPath, "rename") {
+					return errors.New("rename skipped")
+				}
+				// The complete rename was approved before saving its destination;
+				// a second prompt must not leave the saved file detached.
+				ctx, ci := fs.AddConfig(ctx)
+				ci.Interactive = false
+				cleanup, err := operations.RemoveExisting(ctx, d.Fs(), newPath, "rename")
+				if err != nil {
+					return err
+				}
+				moveErr := moveOriginal(ctx)
+				err = moveErr
+				cleanup(&err)
+				if moveErr != nil {
+					// Restoring can create a new object ID; discard the old
+					// pointer before subsequent operations use this File.
+					obj, refreshErr := d.Fs().NewObject(ctx, newPath)
+					if refreshErr == nil {
+						overwritten.setObject(obj)
+					}
+					return errors.Join(err, refreshErr)
+				}
+				if err != nil {
+					// The move succeeded, so publish it even if deleting its
+					// saved destination failed. The error identifies the saved file.
+					fs.Errorf(newPath, "Rename cleanup: %v", err)
+				}
+				return nil
+			}
+		}
 		if d.vfs.cache != nil {
-			err = d.vfs.cache.Remove(overwritten.CachePath(), move)
+			err = d.vfs.cache.Remove(overwritten.CachePath(), func() error { return move(ctx) })
 		} else {
-			err = move()
+			err = move(ctx)
 		}
 		if err != nil {
 			return err
@@ -279,7 +318,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string, overwri
 		d := f.d
 		f.mu.RUnlock()
 		var newObject fs.Object
-		if err := replace(func() error {
+		if err := replace(func(ctx context.Context) error {
 			// if o is nil then are writing the file so no need to rename the object
 			if o != nil {
 				if o.Remote() == newPath {
@@ -341,7 +380,7 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string, overwri
 			(CacheMode == vfscommon.CacheModeMinimal && !destDir.vfs.cache.Exists(oldPath))) {
 		// The directory entry changes immediately even though the remote
 		// move waits for the source writer, so detach the destination now.
-		if err := replace(func() error { return nil }); err != nil {
+		if err := replace(func(context.Context) error { return nil }); err != nil {
 			f.mu.Lock()
 			f.d, f.dPath, f.leaf = d, oldDPath, oldLeaf
 			f.mu.Unlock()
@@ -718,6 +757,25 @@ func (f *File) openRW(flags int) (fh *RWFileHandle, err error) {
 // Note that we don't do anything except return OK
 func (f *File) Sync() error {
 	return nil
+}
+
+// finishWriteFileHandles commits streaming writes before replacing this
+// pathname. muRW excludes new writers while the caller renames the file.
+func (f *File) finishWriteFileHandles() (bool, error) {
+	f.mu.RLock()
+	var writers []*WriteFileHandle
+	for _, h := range f.writers {
+		if fh, ok := h.(*WriteFileHandle); ok {
+			writers = append(writers, fh)
+		}
+	}
+	f.mu.RUnlock()
+	for _, fh := range writers {
+		if err := fh.finishUpload(); err != nil {
+			return true, err
+		}
+	}
+	return len(writers) != 0, nil
 }
 
 // cancelWriteFileHandles waits for streaming uploads before the remote name
