@@ -399,6 +399,11 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 		if token == "" {
 			return fs.ConfigConfirm("2fa_error", true, "config_retry", "Authentication failed - no token returned.\n\nTry Again?")
 		}
+		// The config file can't store newlines and the server controls the token
+		token = strings.TrimRight(token, "\r\n")
+		if token == "" || strings.Contains(token, "\n") {
+			return fs.ConfigConfirm("2fa_error", true, "config_retry", "Authentication failed - invalid token returned.\n\nTry Again?")
+		}
 		// Let's save the token into the configuration
 		m.Set(configAuthToken, token)
 		// And delete any previous entry for password
