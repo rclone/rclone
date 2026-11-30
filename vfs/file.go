@@ -449,7 +449,9 @@ func (f *File) Size() int64 {
 func (f *File) SetModTime(modTime time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.d.vfs.Opt.NoModTime {
+	// Cache metadata is addressed by pathname, which may already refer to
+	// a replacement file after this File has been removed.
+	if f.d.vfs.Opt.NoModTime || f.removed {
 		return nil
 	}
 	if f.d.vfs.Opt.ReadOnly {
@@ -686,25 +688,24 @@ func (f *File) Remove() (err error) {
 	f.muRW.Lock()
 	defer f.muRW.Unlock()
 
-	// Remove the object from the cache
-	wasWriting := false
-	if d.vfs.cache != nil && d.vfs.cache.Exists(f.CachePath()) {
-		wasWriting = d.vfs.cache.Remove(f.CachePath())
-	}
-
-	f.mu.Lock()
-	if f.o != nil {
-		err = f.o.Remove(f.ctx)
-	}
-	f.mu.Unlock()
-	if err != nil {
-		if wasWriting {
-			// Ignore error deleting file if was writing it as it may not be uploaded yet
-			err = nil
-			fs.Debugf(f._path(), "Ignoring File.Remove file error as uploading: %v", err)
-		} else {
-			fs.Debugf(f._path(), "File.Remove file error: %v", err)
+	remove := func() error {
+		// Cancelling an upload can finish it successfully. Read the current
+		// object after cancellation so unlink removes that uploaded object.
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.o == nil {
+			return nil
 		}
+		err := f.o.Remove(f.ctx)
+		if errors.Is(err, fs.ErrorObjectNotFound) || os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if d.vfs.cache != nil {
+		err = d.vfs.cache.Remove(f.CachePath(), remove)
+	} else {
+		err = remove()
 	}
 
 	// Remove the item from the directory listing
