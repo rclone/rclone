@@ -2081,7 +2081,7 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 }
 
 // run runds cmd on the remote end returning standard output
-func (f *Fs) run(ctx context.Context, cmd string) ([]byte, error) {
+func (f *Fs) run(ctx context.Context, cmd string) (out []byte, err error) {
 	f.addSession() // Show session in use
 	defer f.removeSession()
 
@@ -2089,7 +2089,9 @@ func (f *Fs) run(ctx context.Context, cmd string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("run: get SFTP connection: %w", err)
 	}
-	defer f.putSftpConnection(&c, err)
+	defer func() {
+		f.putSftpConnection(&c, err)
+	}()
 
 	// Send keepalives while the connection is open
 	defer close(c.sendKeepAlives(keepAliveInterval))
