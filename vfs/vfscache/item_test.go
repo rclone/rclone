@@ -889,7 +889,6 @@ func TestItemCloseAfterRemove(t *testing.T) {
 
 	require.NoError(t, c.Remove("potato", func() error { return nil }))
 
-	// The old handle carries on writing to the deleted file
 	_, err = oldItem.WriteAt([]byte("old again"), 0)
 	require.NoError(t, err)
 
@@ -902,7 +901,7 @@ func TestItemCloseAfterRemove(t *testing.T) {
 
 	require.NoError(t, oldItem.Close(nil))
 
-	// Read the metadata back as a restart would
+	// The old close can overwrite on-disk metadata even when the new item looks right in memory.
 	reloaded := newItem(c, "potato")
 	assert.True(t, reloaded.info.Dirty, "new file no longer marked for upload")
 	assert.Equal(t, int64(len(newContents)), reloaded.info.Size)
@@ -926,7 +925,7 @@ func TestItemReadAfterRemove(t *testing.T) {
 
 	require.NoError(t, c.Remove("potato", func() error { return nil }))
 
-	// A file handle reads the size before reading
+	// A handle needs the cached size to distinguish a pending range from EOF.
 	size, err := item.GetSize()
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(contents)), size)
