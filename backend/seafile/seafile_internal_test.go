@@ -318,10 +318,10 @@ func Test2FAGetToken(t *testing.T) {
 	assert.Equal(t, "", m["pass"])
 }
 
-// Test2FARejectsTokenWithLineBreak checks a token which can't be saved
+// Test2FARejectsInvalidToken checks a token which can't be saved
 // in the config file is an error and doesn't discard the password.
-func Test2FARejectsTokenWithLineBreak(t *testing.T) {
-	for _, token := range []string{`abc\nextra = 1`, `\r\n`} {
+func Test2FARejectsInvalidToken(t *testing.T) {
+	for _, token := range []string{`abc\nextra = 1`, `\r\n`, `\"\"\"abc`, `%(user)s`} {
 		t.Run(token, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
