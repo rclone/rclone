@@ -3390,7 +3390,8 @@ at rest or transfer. Detailed instructions for popular OSes:
 
 - Prerequisite: Linux doesn't come with a default password manager. Let's install
     the "pass" utility using a package manager, e.g. `apt install pass`,
-    `yum install pass`, [etc.](https://www.passwordstore.org/#download);
+    `yum install pass`, `zypper install password-store`,
+    [etc.](https://www.passwordstore.org/#download);
     then initialize a password store: `pass init rclone`.
 
 - Generate and store a password
