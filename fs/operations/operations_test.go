@@ -2224,6 +2224,23 @@ func TestCopyDirMetadata(t *testing.T) {
 	// Check the returned directory and one read from the listing
 	fstest.CheckEntryMetadata(ctx, t, r.Fremote, newDst, testMetadata)
 	fstest.CheckEntryMetadata(ctx, t, r.Fremote, fstest.NewDirectory(ctx, t, r.Fremote, nameExistent), testMetadata)
+
+	// Check that --no-update-dir-modtime keeps the existing directory's modtime
+	const nameKeepModTime = "existing directory keep modtime"
+	keepDir, err := operations.MkdirMetadata(ctx, r.Fremote, nameKeepModTime, fs.Metadata{"mtime": t2.Format(time.RFC3339Nano)})
+	require.NoError(t, err)
+	require.NotNil(t, keepDir)
+	keepDir = fstest.NewDirectory(ctx, t, r.Fremote, nameKeepModTime)
+	wantModTime := keepDir.ModTime(ctx)
+
+	ci.NoUpdateDirModTime = true
+	newDst, err = operations.CopyDirMetadata(ctx, r.Fremote, keepDir, "SHOULD BE IGNORED", newSrc)
+	ci.NoUpdateDirModTime = false
+	require.NoError(t, err)
+	require.NotNil(t, newDst)
+
+	wantMetadata := fs.Metadata{"mtime": wantModTime.Format(time.RFC3339Nano), "potato": testMetadata["potato"]}
+	fstest.CheckEntryMetadata(ctx, t, r.Fremote, fstest.NewDirectory(ctx, t, r.Fremote, nameKeepModTime), wantMetadata)
 }
 
 func TestSetDirModTime(t *testing.T) {
