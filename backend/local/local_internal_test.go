@@ -697,6 +697,48 @@ func TestReadThroughPlantedSymlinkBlocked(t *testing.T) {
 	require.Error(t, err)
 }
 
+// TestMoveFromPlantedSymlinkBlocked checks Move and DirMove can't take a
+// file or directory from outside the root when the directory of the source
+// has become a symlink since it was found.
+func TestMoveFromPlantedSymlinkBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("planted directory symlinks can't be traversed on Windows")
+	}
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+
+	evil := t.TempDir()
+	evilFile := filepath.Join(evil, "file")
+	evilDir := filepath.Join(evil, "sub")
+	require.NoError(t, os.WriteFile(evilFile, []byte("SECRET"), 0600))
+	require.NoError(t, os.Mkdir(evilDir, 0700))
+
+	r := fstest.NewRun(t)
+	f := r.Flocal.(*Fs)
+	linksMode(f)
+
+	// Control: in-tree moves work as normal.
+	require.NoError(t, putFile(ctx, f, "dir/a", "data"))
+	a, err := f.NewObject(ctx, "dir/a")
+	require.NoError(t, err)
+	_, err = f.Move(ctx, a, "dir/file")
+	require.NoError(t, err)
+	o, err := f.NewObject(ctx, "dir/file")
+	require.NoError(t, err)
+
+	require.NoError(t, os.Rename(filepath.Join(f.root, "dir"), filepath.Join(f.root, "old")))
+	require.NoError(t, putLink(ctx, f, "dir", evil))
+
+	_, err = f.Move(ctx, o, "stolen")
+	require.Error(t, err)
+	require.FileExists(t, evilFile)
+	require.NoFileExists(t, filepath.Join(f.root, "stolen"))
+
+	require.Error(t, f.DirMove(ctx, f, "dir/sub", "stolendir"))
+	require.DirExists(t, evilDir)
+	require.NoDirExists(t, filepath.Join(f.root, "stolendir"))
+}
+
 // TestDirMoveThroughPlantedSymlinkBlocked checks DirMove can't move a
 // directory out of the root through a planted symlink.
 func TestDirMoveThroughPlantedSymlinkBlocked(t *testing.T) {

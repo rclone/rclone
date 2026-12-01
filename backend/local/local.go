@@ -1166,6 +1166,12 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		return nil, fmt.Errorf("move: failed to read metadata: %w", err)
 	}
 
+	// Check the source is still inside its root
+	err = srcObj.fs.checkSource(srcObj.path)
+	if err != nil {
+		return nil, err
+	}
+
 	// Do the move
 	err = f.rename(srcObj.path, dstObj.path)
 	if os.IsNotExist(err) {
@@ -1233,6 +1239,12 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	} else {
 		err = f.mkdirAll(dstParentPath)
 	}
+	if err != nil {
+		return err
+	}
+
+	// Check the source is still inside its root
+	err = srcFs.checkSource(srcPath)
 	if err != nil {
 		return err
 	}
@@ -1725,6 +1737,19 @@ func (f *Fs) lstatRoot(localPath string) (fi os.FileInfo, err error) {
 	}
 	defer fs.CheckClose(root, &err)
 	return root.Lstat(rel)
+}
+
+// checkSource returns an error if reads are confined and localPath, which is
+// about to be moved, doesn't exist or is outside f.root.
+//
+// FIXME this doesn't stop a parent being swapped for a symlink between the
+// check and the move.
+func (f *Fs) checkSource(localPath string) error {
+	if !f.confineReads() {
+		return nil
+	}
+	_, err := f.lstatRoot(localPath)
+	return err
 }
 
 // openFile opens localPath with the given flags and perm. When translating
