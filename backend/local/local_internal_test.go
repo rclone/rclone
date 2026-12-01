@@ -629,8 +629,11 @@ func TestRemoveThroughPlantedSymlinkBlocked(t *testing.T) {
 	require.NoError(t, putLink(ctx, f, "pwn", evil))
 
 	// Removing the outside file and directory named through the planted
-	// symlink must be refused.
-	o, err = f.NewObject(ctx, "pwn/secret.txt")
+	// symlink must be refused. The outside file can't be found, so make
+	// its object directly to check Remove too.
+	_, err = f.NewObject(ctx, "pwn/secret.txt")
+	require.Error(t, err, "finding a file through a planted symlink should be refused")
+	o, err = f.newObject("pwn/secret.txt")
 	require.NoError(t, err)
 	err = o.Remove(ctx)
 	require.Error(t, err, "removing through a planted symlink should be refused")
@@ -641,6 +644,57 @@ func TestRemoveThroughPlantedSymlinkBlocked(t *testing.T) {
 	require.Error(t, err, "removing a directory through a planted symlink should be refused")
 	_, err = os.Lstat(evilDir)
 	require.NoError(t, err, "a directory was removed outside the destination at %q", evilDir)
+}
+
+// TestReadThroughPlantedSymlinkBlocked checks files and directories outside
+// the root can't be found, listed or read through a planted symlink.
+func TestReadThroughPlantedSymlinkBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("planted directory symlinks can't be traversed on Windows")
+	}
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+
+	evil := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(evil, "file"), []byte("SECRET"), 0600))
+	require.NoError(t, os.Symlink("SECRET", filepath.Join(evil, "link")))
+	require.NoError(t, os.Mkdir(filepath.Join(evil, "sub"), 0700))
+
+	r := fstest.NewRun(t)
+	f := r.Flocal.(*Fs)
+	linksMode(f)
+	require.NoError(t, putFile(ctx, f, "dir/file", "data"))
+	require.NoError(t, putLink(ctx, f, "dir/link", "file"))
+	o, err := f.NewObject(ctx, "dir/file")
+	require.NoError(t, err)
+
+	// Control: a symlink which stays inside the root is followed.
+	require.NoError(t, putLink(ctx, f, "inside", "dir"))
+	_, err = f.NewObject(ctx, "inside/file")
+	require.NoError(t, err)
+	entries, err := f.List(ctx, "inside")
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+
+	require.NoError(t, putLink(ctx, f, "pwn", evil))
+	for _, remote := range []string{"pwn/file", "pwn/link.rclonelink"} {
+		_, err = f.NewObject(ctx, remote)
+		require.Error(t, err, remote)
+	}
+	for _, dir := range []string{"pwn", "pwn/sub"} {
+		_, err = f.List(ctx, dir)
+		require.ErrorIs(t, err, fs.ErrorDirNotFound, dir)
+	}
+
+	// An object found before its directory became a symlink can't be read.
+	require.NoError(t, os.Rename(filepath.Join(f.root, "dir"), filepath.Join(f.root, "old")))
+	require.NoError(t, putLink(ctx, f, "dir", evil))
+	_, err = o.Open(ctx)
+	require.Error(t, err)
+	_, err = f.openRead(filepath.Join(f.root, "dir", "file"))
+	require.Error(t, err)
+	_, err = f.readlink(filepath.Join(f.root, "dir", "link"))
+	require.Error(t, err)
 }
 
 // TestDirMoveThroughPlantedSymlinkBlocked checks DirMove can't move a
