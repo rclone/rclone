@@ -685,13 +685,36 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 	if err != nil {
 		return nil, err
 	}
-	_, err = os.Stat(fsDirPath)
-	if err != nil {
-		return nil, fs.ErrorDirNotFound
+	open := os.Open
+	lstatEntry := func(name string) (os.FileInfo, error) {
+		return os.Lstat(filepath.Join(fsDirPath, name))
+	}
+	if f.confineReads() && fsDirPath != f.root {
+		// Read the directory through os.Root so a symlink planted at any
+		// parent can't make a directory outside f.root appear inside it.
+		dirRoot, openErr := f.openDirRoot(fsDirPath)
+		if errors.Is(openErr, fs.ErrorDirNotFound) {
+			return nil, openErr
+		}
+		if dirRoot != nil {
+			defer fs.CheckClose(dirRoot, &err)
+			lstatEntry = dirRoot.Lstat
+		}
+		open = func(string) (*os.File, error) {
+			if openErr != nil {
+				return nil, openErr
+			}
+			return dirRoot.Open(".")
+		}
+	} else {
+		_, err = os.Stat(fsDirPath)
+		if err != nil {
+			return nil, fs.ErrorDirNotFound
+		}
 	}
 	var parents []os.FileInfo // fsDirPath and its parents, read on first use
 
-	fd, err := os.Open(fsDirPath)
+	fd, err := open(fsDirPath)
 	if err != nil {
 		isPerm := os.IsPermission(err)
 		err = fmt.Errorf("failed to open directory %q: %w", dir, err)
@@ -732,7 +755,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			if err == nil {
 				for _, name := range names {
 					namepath := filepath.Join(fsDirPath, name)
-					fi, fierr := os.Lstat(namepath)
+					fi, fierr := lstatEntry(name)
 					if os.IsNotExist(fierr) {
 						// skip entry removed by a concurrent goroutine
 						continue
@@ -1348,7 +1371,7 @@ func (o *Object) Hash(ctx context.Context, r hash.Type) (string, error) {
 
 		if !o.translatedLink {
 			var fd *os.File
-			fd, err = file.Open(o.path)
+			fd, err = o.fs.openRead(o.path)
 			if fd != nil {
 				in = fd
 			}
@@ -1503,7 +1526,7 @@ func (file *localOpenFile) Close() (err error) {
 // Returns a ReadCloser() object that contains the contents of a symbolic link
 func (o *Object) openTranslatedLink(offset, limit int64) (lrc io.ReadCloser, err error) {
 	// Read the link and return the destination  it as the contents of the object
-	linkdst, err := os.Readlink(o.path)
+	linkdst, err := o.fs.readlink(o.path)
 	if err != nil {
 		return nil, err
 	}
@@ -1559,7 +1582,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		return o.openTranslatedLink(offset, limit)
 	}
 
-	fd, err := file.Open(o.path)
+	fd, err := o.fs.openRead(o.path)
 	if err != nil {
 		return
 	}
@@ -1594,11 +1617,17 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 // f.root is the trusted destination the user chose, so it is created (and
 // followed if it is itself a symlink) before being opened.
 func (f *Fs) osRoot(localPath string) (root *os.Root, rel string, err error) {
-	rel, err = filepath.Rel(f.root, localPath)
-	if err != nil {
+	if err = file.MkdirAll(f.root, 0777); err != nil {
 		return nil, "", err
 	}
-	if err = file.MkdirAll(f.root, 0777); err != nil {
+	return f.openRoot(localPath)
+}
+
+// openRoot opens f.root, which must already exist, as an os.Root and returns
+// localPath relative to it.
+func (f *Fs) openRoot(localPath string) (root *os.Root, rel string, err error) {
+	rel, err = filepath.Rel(f.root, localPath)
+	if err != nil {
 		return nil, "", err
 	}
 	root, err = os.OpenRoot(f.root)
@@ -1606,6 +1635,62 @@ func (f *Fs) osRoot(localPath string) (root *os.Root, rel string, err error) {
 		return nil, "", err
 	}
 	return root, rel, nil
+}
+
+// openRead opens localPath for reading. When confining reads it goes through
+// os.Root so a symlink at any parent can't redirect it out of f.root.
+func (f *Fs) openRead(localPath string) (fd *os.File, err error) {
+	if !f.confineReads() || localPath == f.root {
+		return file.Open(localPath)
+	}
+	root, rel, err := f.openRoot(localPath)
+	if err != nil {
+		return nil, err
+	}
+	defer fs.CheckClose(root, &err)
+	return root.Open(rel)
+}
+
+// readlink returns the target of the symlink at localPath. When confining
+// reads it goes through os.Root so a symlink at any parent can't redirect it
+// out of f.root.
+func (f *Fs) readlink(localPath string) (target string, err error) {
+	if !f.confineReads() || localPath == f.root {
+		return os.Readlink(localPath)
+	}
+	root, rel, err := f.openRoot(localPath)
+	if err != nil {
+		return "", err
+	}
+	defer fs.CheckClose(root, &err)
+	return root.Readlink(rel)
+}
+
+// openDirRoot opens the directory localPath as an os.Root, resolving it
+// through f.root. It returns fs.ErrorDirNotFound if localPath doesn't exist
+// or lies outside f.root, or the error from opening it.
+func (f *Fs) openDirRoot(localPath string) (*os.Root, error) {
+	root, rel, err := f.openRoot(localPath)
+	if os.IsNotExist(err) {
+		return nil, fs.ErrorDirNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = root.Close()
+	}()
+	if _, err = root.Stat(rel); err != nil {
+		return nil, fs.ErrorDirNotFound
+	}
+	return root.OpenRoot(rel)
+}
+
+// confineReads reports whether paths are resolved through os.Root when
+// looking them up, so a symlink at any parent can't make a path outside
+// f.root appear to be inside it.
+func (f *Fs) confineReads() bool {
+	return f.opt.TranslateSymlinks
 }
 
 // mkdirAll makes localPath and any missing parents. When translating
@@ -1627,14 +1712,14 @@ func (f *Fs) mkdirAll(localPath string) (err error) {
 }
 
 // lstatRoot returns the info for localPath without following a symlink at
-// the leaf. When translating symlinks it goes through os.Root so a symlink
-// planted at any parent can't make a path outside the destination look like
-// it exists, which would let its metadata be written there.
+// the leaf. When confining reads it goes through os.Root so a symlink planted
+// at any parent can't make a path outside the destination look like it
+// exists, which would let it be read or its metadata be written there.
 func (f *Fs) lstatRoot(localPath string) (fi os.FileInfo, err error) {
-	if !f.opt.TranslateSymlinks {
+	if !f.confineReads() || localPath == f.root {
 		return f.lstat(localPath)
 	}
-	root, rel, err := f.osRoot(localPath)
+	root, rel, err := f.openRoot(localPath)
 	if err != nil {
 		return nil, err
 	}
@@ -1659,10 +1744,10 @@ func (f *Fs) openFile(localPath string, flags int, perm os.FileMode) (fi *os.Fil
 }
 
 // symlink creates a symlink with the given target at localPath, removing
-// any existing file or symlink there first. It goes through os.Root, which
-// creates the link verbatim (the target may point anywhere, preserving a
-// faithful backup) but refuses to create it through a planted symlink, and
-// won't remove a directory in the way.
+// any existing file, symlink or empty directory there first. It goes through
+// os.Root, which creates the link verbatim (the target may point anywhere,
+// preserving a faithful backup) but refuses to create it through a planted
+// symlink, and won't remove a directory with anything in it.
 func (f *Fs) symlink(target, localPath string) (err error) {
 	root, rel, err := f.osRoot(localPath)
 	if err != nil {
@@ -1991,7 +2076,7 @@ func (o *Object) setMetadata(info os.FileInfo) {
 	// - Some virtual filesystems (such ash LucidLink) links read as 0 size
 	// - Android - some versions the links are larger than readlink suggests
 	if o.translatedLink {
-		linkdst, err := os.Readlink(o.path)
+		linkdst, err := o.fs.readlink(o.path)
 		if err != nil {
 			fs.Errorf(o, "Failed to read link size: %v", err)
 		} else {
@@ -2009,7 +2094,7 @@ func (o *Object) clearHashCache() {
 
 // Stat an Object into info
 func (o *Object) lstat() error {
-	info, err := o.fs.lstat(o.path)
+	info, err := o.fs.lstatRoot(o.path)
 	if err == nil {
 		o.setMetadata(info)
 	}
