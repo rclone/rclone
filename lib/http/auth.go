@@ -25,8 +25,8 @@ username provided in the configured header with ` + "`--user-from-header`" + `  
 Ensure the proxy is trusted and headers cannot be spoofed, as misconfiguration
 may lead to unauthorized access.
 
-If either of the above authentication methods is not configured and client
-certificates are required by the ` + "`--client-ca`" + ` flag passed to the server, the
+If none of the above authentication methods are configured and client
+certificates are required by the ` + "`--{{ .Prefix }}client-ca`" + ` flag passed to the server, the
 client certificate common name will be considered as the username. Only the
 client's own certificate is used for this and it is refused if it has no common
 name.

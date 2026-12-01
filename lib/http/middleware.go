@@ -116,12 +116,25 @@ func MiddlewareAuthBasic(user, pass, realm, salt string) Middleware {
 }
 
 // MiddlewareAuthCustom instantiates middleware that authenticates using a custom function
+//
+// If userFromContext is set and the context has a user then fn is only
+// called for that user, with an empty password if there is no basic auth.
+// Basic auth for any other user is refused.
 func MiddlewareAuthCustom(fn CustomAuthFn, realm string, userFromContext bool) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user, pass, ok := parseAuthorization(r)
-			if !ok && userFromContext {
-				user, ok = CtxGetUser(r.Context())
+			if userFromContext {
+				// fn may rely on this user having been verified so
+				// the client must not be able to choose another
+				if ctxUser, found := CtxGetUser(r.Context()); found {
+					if ok && user != ctxUser {
+						fs.Infof(r.URL.Path, "%s: Auth failed: basic auth user %q doesn't match authenticated user %q", r.RemoteAddr, user, ctxUser)
+						requireBasicAuth(w, realm)
+						return
+					}
+					user, ok = ctxUser, true
+				}
 			}
 
 			if !ok {

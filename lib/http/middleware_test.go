@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -972,6 +973,119 @@ func TestParseAuthorization(t *testing.T) {
 			if test.ok {
 				require.Equal(t, test.user, user)
 				require.Equal(t, test.pass, pass)
+			}
+		})
+	}
+}
+
+// A user verified by a client certificate or by a trusted header must not be
+// able to become another user with an Authorization header.
+func TestMiddlewareAuthCustomUserFromContext(t *testing.T) {
+	const verified = "rclone-dev-client"
+	basic := func(userPass string) string {
+		return "Basic " + base64.StdEncoding.EncodeToString([]byte(userPass))
+	}
+	clientCert, err := tls.LoadX509KeyPair("./testdata/client.crt", "./testdata/client.key")
+	require.NoError(t, err)
+
+	servers := []struct {
+		name string
+		http Config
+		auth AuthConfig
+	}{{
+		name: "Certificate",
+		http: Config{
+			ListenAddr:    []string{"127.0.0.1:0"},
+			TLSCertBody:   testReadTestdataFile(t, "local.crt"),
+			TLSKeyBody:    testReadTestdataFile(t, "local.key"),
+			MinTLSVersion: "tls1.0",
+			ClientCA:      "./testdata/client-ca.crt",
+		},
+	}, {
+		name: "Header",
+		http: Config{
+			ListenAddr: []string{"127.0.0.1:0"},
+		},
+		auth: AuthConfig{UserFromHeader: "X-Remote-User"},
+	}}
+	// The custom function is used instead of these so setting them
+	// must not stop the user being verified
+	for _, ss := range slices.Clone(servers) {
+		withUser := ss
+		withUser.name += "/User"
+		withUser.auth.BasicUser = "user"
+		withUser.auth.BasicPass = "pass"
+		withHtPasswd := ss
+		withHtPasswd.name += "/HtPasswd"
+		withHtPasswd.auth.HtPasswd = "./testdata/.htpasswd"
+		servers = append(servers, withUser, withHtPasswd)
+	}
+	tests := []struct {
+		name          string
+		authorization string
+		wantPass      string
+		refused       bool
+	}{
+		{name: "None"},
+		{name: "SameUser", authorization: basic(verified + ":pass"), wantPass: "pass"},
+		{name: "SameUserEmptyPass", authorization: basic(verified + ":")},
+		{name: "OtherUser", authorization: basic("victim:pass"), refused: true},
+		{name: "OtherUserEmptyPass", authorization: basic("victim:"), refused: true},
+		{name: "OtherCase", authorization: basic("RCLONE-DEV-CLIENT:"), refused: true},
+		{name: "EmptyUser", authorization: basic(":"), refused: true},
+		{name: "LowerCaseScheme", authorization: strings.Replace(basic("victim:"), "Basic", "basic", 1), refused: true},
+		{name: "NoColon", authorization: basic("victim")},
+		{name: "BadBase64", authorization: "Basic !!!"},
+		{name: "Bearer", authorization: "Bearer victim"},
+	}
+	for _, ss := range servers {
+		t.Run(ss.name, func(t *testing.T) {
+			// Accept anything as a program which relies on the
+			// user having been verified does
+			var logins []string
+			ss.auth.CustomAuthFn = func(_ *http.Request, user, pass string) (any, error) {
+				logins = append(logins, user+":"+pass)
+				return true, nil
+			}
+			s, err := NewServer(context.Background(), WithConfig(ss.http), WithAuth(ss.auth))
+			require.NoError(t, err)
+			defer func() {
+				require.NoError(t, s.Shutdown())
+			}()
+			s.Router().Mount("/", testEchoHandler([]byte("ok")))
+			s.Serve()
+			url := testGetServerURL(t, s)
+			client := &http.Client{
+				Transport: &http.Transport{
+					DisableKeepAlives: true,
+					TLSClientConfig: &tls.Config{
+						Certificates:       []tls.Certificate{clientCert},
+						InsecureSkipVerify: true,
+					},
+				},
+			}
+			for _, test := range tests {
+				t.Run(test.name, func(t *testing.T) {
+					logins = nil
+					req, err := http.NewRequest("GET", url, nil)
+					require.NoError(t, err)
+					if ss.auth.UserFromHeader != "" {
+						req.Header.Set(ss.auth.UserFromHeader, verified)
+					}
+					if test.authorization != "" {
+						req.Header.Set("Authorization", test.authorization)
+					}
+					resp, err := client.Do(req)
+					require.NoError(t, err)
+					require.NoError(t, resp.Body.Close())
+					if test.refused {
+						assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+						assert.Empty(t, logins)
+						return
+					}
+					assert.Equal(t, http.StatusOK, resp.StatusCode)
+					assert.Equal(t, []string{verified + ":" + test.wantPass}, logins)
+				})
 			}
 		})
 	}

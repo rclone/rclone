@@ -453,7 +453,9 @@ func NewServer(ctx context.Context, options ...Option) (*Server, error) {
 
 func (s *Server) initAuth() {
 	s.usingAuth = false
-	altUsernameEnabled := s.auth.HtPasswd == "" && s.auth.BasicUser == ""
+	// CustomAuthFn is used instead of HtPasswd and BasicUser so they
+	// mustn't stop the user it is given from being verified.
+	altUsernameEnabled := s.auth.CustomAuthFn != nil || (s.auth.HtPasswd == "" && s.auth.BasicUser == "")
 
 	if altUsernameEnabled {
 		s.usingAuth = true
