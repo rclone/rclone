@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/text/unicode/norm"
 	"pgregory.net/rapid"
 )
 
@@ -28,6 +29,7 @@ func drawTestCryptor(t *rapid.T) *cryptor {
 func TestEncryptDecryptFilename(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		name := rapid.String().Draw(t, "name")
+		name = norm.NFC.String(name)
 		dirID := rapid.String().Draw(t, "dirID")
 		cryptor := drawTestCryptor(t)
 

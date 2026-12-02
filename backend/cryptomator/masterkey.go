@@ -12,6 +12,7 @@ import (
 
 	aeswrap "github.com/NickBall/go-aes-key-wrap"
 	"golang.org/x/crypto/scrypt"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -72,6 +73,13 @@ func calcVersionMac(m *masterKey, em *encryptedMasterKey) []byte {
 	return hash.Sum(nil)
 }
 
+func scryptPassphrase(encKey *encryptedMasterKey, passphrase string) ([]byte, error) {
+	// Since vault version 6, the password is NFC normalized.
+	passphrase = norm.NFC.String(passphrase)
+
+	return scrypt.Key([]byte(passphrase), encKey.ScryptSalt, encKey.ScryptCostParam, encKey.ScryptBlockSize, 1, masterEncryptKeySize)
+}
+
 // marshal encrypts the MasterKey with a passphrase and writes it.
 func (m masterKey) marshal(w io.Writer, passphrase string) (err error) {
 	encKey := encryptedMasterKey{
@@ -85,7 +93,7 @@ func (m masterKey) marshal(w io.Writer, passphrase string) (err error) {
 		return
 	}
 
-	kek, err := scrypt.Key([]byte(passphrase), encKey.ScryptSalt, encKey.ScryptCostParam, encKey.ScryptBlockSize, 1, masterEncryptKeySize)
+	kek, err := scryptPassphrase(&encKey, passphrase)
 	if err != nil {
 		return
 	}
@@ -127,7 +135,7 @@ func unmarshalMasterKey(r io.Reader, passphrase string) (m masterKey, err error)
 		return
 	}
 
-	kek, err := scrypt.Key([]byte(passphrase), encKey.ScryptSalt, encKey.ScryptCostParam, encKey.ScryptBlockSize, 1, masterEncryptKeySize)
+	kek, err := scryptPassphrase(encKey, passphrase)
 	if err != nil {
 		return
 	}

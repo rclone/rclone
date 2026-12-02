@@ -23,6 +23,7 @@ import (
 	"github.com/rclone/rclone/lib/file"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/unicode/norm"
 
 	_ "github.com/rclone/rclone/backend/webdav"
 )
@@ -263,6 +264,22 @@ func TestAgainstCryptomator(t *testing.T) {
 	})
 	t.Run("LongNames", func(t *testing.T) {
 		testCases(t, strings.Repeat(".", 1000))
+	})
+
+	t.Run("UnicodeNormalization", func (t *testing.T) {
+		rcloneFs, cryptomFs, check := makeFses(t)
+
+		weirdName := "D\u031B\u0323\u0307"
+		assert.NotEqual(t, norm.NFC.String(weirdName), weirdName)
+
+		rclone1, _ := put(t, rcloneFs, "rclone1"+weirdName, "testing 123")
+		// The file necessarily has a different name when listed than when uploaded, due to the NFC normalization.....
+		rclone1.Path = norm.NFC.String(rclone1.Path)
+		check(t, "put with rclone", []fstest.Item{rclone1}, []string{})
+
+		cryptom1, _ := put(t, cryptomFs, "cryptom1"+weirdName, "testing 456")
+		cryptom1.Path = norm.NFC.String(cryptom1.Path)
+		check(t, "put with cryptomator", []fstest.Item{rclone1, cryptom1}, []string{})
 	})
 
 	t.Run("CopyMove", func(t *testing.T) {

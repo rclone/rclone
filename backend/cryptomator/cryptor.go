@@ -14,6 +14,7 @@ import (
 	"hash"
 
 	"github.com/miscreant/miscreant.go"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -73,6 +74,9 @@ func (c *cryptor) encryptDirID(dirID string) string {
 
 // encryptFilename encrypts a filename.
 func (c *cryptor) encryptFilename(filename string, dirID string) string {
+	// Cryptomator always NFC normalizes filenames.
+	filename = norm.NFC.String(filename)
+
 	ciphertext, err := c.newSIV().Seal(nil, []byte(filename), []byte(dirID))
 	if err != nil {
 		// Seal can only actually fail if you pass in more than 126 associated data items.
