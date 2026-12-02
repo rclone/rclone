@@ -1636,7 +1636,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return fmt.Errorf("Update mkParentDir failed: %w", err)
 	}
 
-	if o.fs.canTus && src.Size() != 0 { // supports the tus upload protocol, ie. OpenCloud and InfiniteScale
+	// tus only for files above one chunk or of unknown size;
+	// a single PUT is cheaper for the rest and carries X-OC-Mtime and OC-Checksum.
+	if o.fs.canTus && src.Size() != 0 && (src.Size() < 0 || src.Size() > int64(o.fs.opt.ChunkSize)) {
 		fs.Debugf(src, "Update will use the tus protocol to upload")
 		contentType := fs.MimeType(ctx, src)
 		err = o.updateViaTus(ctx, in, contentType, src, options...)
