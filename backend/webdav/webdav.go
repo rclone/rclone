@@ -1368,7 +1368,9 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		NoResponse: true,
 		ExtraHeaders: map[string]string{
 			"Destination": addSlash(destinationURL.String()),
-			"Overwrite":   "T",
+			// Overwrite: F stops the server deleting a destination
+			// created after the existence check
+			"Overwrite": "F",
 		},
 	}
 	// Direct the MOVE/COPY to the source server
@@ -1376,6 +1378,9 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		resp, err = srcFs.srv.Call(ctx, &opts)
 		return srcFs.shouldRetry(ctx, resp, err)
 	})
+	if resp != nil && resp.StatusCode == http.StatusPreconditionFailed {
+		return fs.ErrorDirExists
+	}
 	if err != nil {
 		return fmt.Errorf("DirMove MOVE call failed: %w", err)
 	}
