@@ -4,6 +4,7 @@ package vfscache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -868,4 +869,132 @@ func TestItemHandleCachingStaleReopenReadsRemote(t *testing.T) {
 	n, err = item.ReadAt(buf, 0)
 	require.NoError(t, err)
 	assert.Equal(t, contents, string(buf[:n]))
+}
+
+// A handle to a deleted file can be closed after a new file with the same
+// name has been written. The old item must not overwrite the new item's
+// metadata, otherwise the new file looks clean on disk and its pending upload
+// is lost if rclone restarts before it is uploaded.
+func TestItemCloseAfterRemove(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.WriteBack = fs.Duration(time.Hour) // keep the new file waiting for upload
+	opt.HandleCaching = 0
+	_, c := newTestCacheOpt(t, opt)
+
+	oldItem := c.Item("potato")
+	require.NoError(t, oldItem.Open(nil))
+	_, err := oldItem.WriteAt([]byte("old"), 0)
+	require.NoError(t, err)
+
+	require.NoError(t, c.Remove("potato", func() error { return nil }))
+
+	_, err = oldItem.WriteAt([]byte("old again"), 0)
+	require.NoError(t, err)
+
+	newContents := "new contents"
+	item := c.Item("potato")
+	require.NoError(t, item.Open(nil))
+	_, err = item.WriteAt([]byte(newContents), 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
+
+	require.NoError(t, oldItem.Close(nil))
+
+	// The old close can overwrite on-disk metadata even when the new item looks right in memory.
+	reloaded := newItem(c, "potato")
+	assert.True(t, reloaded.info.Dirty, "new file no longer marked for upload")
+	assert.Equal(t, int64(len(newContents)), reloaded.info.Size)
+	assert.True(t, reloaded.info.Rs.Present(ranges.Range{Pos: 0, Size: int64(len(newContents))}))
+}
+
+// A handle which is open when its file is deleted keeps reading the data it
+// had, like an unlinked local file, even if it was never uploaded.
+func TestItemReadAfterRemove(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.WriteBack = fs.Duration(time.Hour) // never uploaded during the test
+	opt.HandleCaching = 0
+	_, c := newTestCacheOpt(t, opt)
+
+	item := c.Item("potato")
+	require.NoError(t, item.Open(nil))
+	contents := "potato contents"
+	_, err := item.WriteAt([]byte(contents), 0)
+	require.NoError(t, err)
+
+	require.NoError(t, c.Remove("potato", func() error { return nil }))
+
+	// A handle needs the cached size to distinguish a pending range from EOF.
+	size, err := item.GetSize()
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(contents)), size)
+
+	buf := make([]byte, len(contents))
+	n, err := item.ReadAt(buf, 0)
+	require.NoError(t, err)
+	assert.Equal(t, contents, string(buf[:n]))
+	require.NoError(t, item.Close(nil))
+}
+
+func TestItemRemoveDuringGrace(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.HandleCaching = fs.Duration(time.Hour)
+	r, c := newTestCacheOpt(t, opt)
+	contents, obj, item := newFile(t, r, c, "potato")
+	require.NoError(t, item.Open(obj))
+	buf := make([]byte, len(contents))
+	_, err := item.ReadAt(buf, 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
+	require.NotNil(t, item.graceTimer)
+	require.NoError(t, c.Remove("potato", func() error { return obj.Remove(context.Background()) }))
+	assert.Nil(t, item.graceTimer)
+	assert.Nil(t, item.fd)
+	assert.Nil(t, item.downloaders)
+	assert.Error(t, item.Open(nil))
+}
+
+func TestItemReadAfterRemoveNotCached(t *testing.T) {
+	r, c := newItemTestCache(t)
+	_, obj, item := newFile(t, r, c, "potato")
+	require.NoError(t, item.Open(obj))
+	require.NoError(t, c.Remove("potato", func() error { return obj.Remove(context.Background()) }))
+	_, err := item.ReadAt(make([]byte, 1), 0)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	assert.Nil(t, item.downloaders)
+	require.NoError(t, item.Close(nil))
+}
+
+func TestItemFailedRemoveDuringGrace(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.HandleCaching = fs.Duration(time.Hour)
+	r, c := newTestCacheOpt(t, opt)
+	contents, obj, item := newFile(t, r, c, "potato")
+	require.NoError(t, item.Open(obj))
+	buf := make([]byte, len(contents))
+	_, err := item.ReadAt(buf, 0)
+	require.NoError(t, err)
+	require.NoError(t, item.Close(nil))
+
+	deleteErr := errors.New("delete failed")
+	err = c.Remove("potato", func() error {
+		// The cache cleaner can run while remote deletion is pending.
+		// A failed unlink must leave the cached descriptor reusable.
+		rr, _, err := item.Reset()
+		require.NoError(t, err)
+		assert.Equal(t, SkippedPendingAccess, rr)
+		removed, _ := item.RemoveNotInUse(0, false)
+		assert.False(t, removed)
+		return deleteErr
+	})
+	require.ErrorIs(t, err, deleteErr)
+	require.NotNil(t, item.graceTimer)
+	require.NoError(t, item.Open(obj))
+	_, err = item.ReadAt(buf, 0)
+	require.NoError(t, err)
+	assert.Equal(t, contents, string(buf))
+	require.NoError(t, item.Close(nil))
 }
