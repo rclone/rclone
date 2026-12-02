@@ -94,8 +94,18 @@ func init() {
 		Fn:    rcListRemotes,
 		Title: "Lists the remotes in the config file and defined in environment variables.",
 		Help: `
+This takes the following parameters:
+
+- long - set to true to return an object for each remote instead of its name
+
 Returns
-- remotes - array of remote names
+- remotes - array of remote names, or if long is set, array of objects with
+    - name - name of the remote
+    - type - type of the remote, e.g. "s3"
+    - source - where the remote is defined: "file" or "environment"
+    - description - description of the remote
+
+The objects are the same as those output by "rclone listremotes --long --json".
 
 See the [listremotes](/commands/rclone_listremotes/) command for more information on the above.
 `,
@@ -105,6 +115,17 @@ See the [listremotes](/commands/rclone_listremotes/) command for more informatio
 // Return the a list of remotes in the config file
 // including any defined by environment variables.
 func rcListRemotes(ctx context.Context, in rc.Params) (out rc.Params, err error) {
+	long, err := in.GetBool("long")
+	if rc.NotErrParamNotFound(err) {
+		return nil, err
+	}
+	if long {
+		remotes := GetRemotes()
+		if remotes == nil {
+			remotes = []Remote{}
+		}
+		return rc.Params{"remotes": remotes}, nil
+	}
 	remoteNames := GetRemoteNames()
 	if remoteNames == nil {
 		remoteNames = []string{}
@@ -122,7 +143,16 @@ func init() {
 		Title: "Shows how providers are configured in the config file.",
 		Help: `
 Returns a JSON object:
-- providers - array of objects
+- providers - array of objects, one for each backend, with these keys
+    - Name - name of the backend, used as the type in the config file
+    - Description - description of the backend
+    - Prefix - prefix for the backend's command line flags
+    - Options - array of Option blocks for the backend's config
+    - CommandHelp - array of backend commands, each with Name, Short, Long and Opts
+    - Aliases - other names this backend is known by
+    - Hide - set if this backend shouldn't be shown in the configurator
+    - MetadataInfo - help about the metadata this backend supports, with System and Help keys, or null
+    - Overview - object describing the backend, e.g. its Tier, Features and Hashes
 
 See the [config providers](/commands/rclone_config_providers/) command
 for more information on the above.

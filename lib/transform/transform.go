@@ -65,7 +65,9 @@ func Path(ctx context.Context, s string, isDir bool) string {
 		}
 		if err != nil {
 			err = fs.CountError(ctx, fserrors.NoRetryError(err))
-			fs.Errorf(s, "Failed to transform: %v", err)
+			fs.Errorf(old, "Failed to transform: %v", err)
+			// a failed transform must not change where the file ends up
+			return old
 		}
 	}
 	if old != s {
@@ -91,10 +93,13 @@ func transformPath(s string, t transform, baseOnly bool) (string, error) {
 
 	if baseOnly {
 		transformedBase, err := transformPathSegment(path.Base(s), t)
+		if err != nil {
+			return "", err
+		}
 		if err := validateSegment(transformedBase); err != nil {
 			return "", err
 		}
-		return path.Join(path.Dir(s), transformedBase), err
+		return path.Join(path.Dir(s), escapeDots(transformedBase)), nil
 	}
 
 	segments := strings.Split(s, "/")
@@ -107,7 +112,7 @@ func transformPath(s string, t transform, baseOnly bool) (string, error) {
 		if err := validateSegment(convSeg); err != nil {
 			return "", err
 		}
-		transformedSegments = append(transformedSegments, convSeg)
+		transformedSegments = append(transformedSegments, escapeDots(convSeg))
 	}
 	return path.Join(transformedSegments...), nil
 }
@@ -320,6 +325,24 @@ func validateSegment(s string) error {
 		return fmt.Errorf("transform cannot add path separators: %v", s)
 	}
 	return nil
+}
+
+// escapeDots replaces a segment of "." or ".." with its full width equivalent
+// so that joining it to a path can't change where the path points.
+//
+// The equivalent is quoted as otherwise a backend whose encoding doesn't
+// include Dot would decode it back to the original.
+//
+// Failing the transform instead would leave the whole path unchanged, which
+// march wouldn't match with the copied file as it only transforms the leaf.
+func escapeDots(s string) string {
+	switch s {
+	case ".":
+		return string(encoder.QuoteRune) + "．"
+	case "..":
+		return string(encoder.QuoteRune) + "．" + string(encoder.QuoteRune) + "．"
+	}
+	return s
 }
 
 // ParseGlobs determines whether a string contains {brackets}
