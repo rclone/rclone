@@ -575,6 +575,57 @@ func TestListRestoreStatus(t *testing.T) {
 	}
 }
 
+func TestHeadRestoreStatus(t *testing.T) {
+	restoreHeaders := map[string]string{
+		"archived":  "",
+		"restoring": `ongoing-request="true"`,
+		"restored":  `ongoing-request="false", expiry-date="Mon, 21 Dec 2026 00:00:00 GMT"`,
+	}
+	var gets atomic.Int32
+	ctx, f := newRestoreTestFs(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			gets.Add(1)
+		}
+		if restore := restoreHeaders[path.Base(r.URL.Path)]; restore != "" {
+			w.Header().Set("X-Amz-Restore", restore)
+		}
+		w.Header().Set("X-Amz-Storage-Class", "GLACIER")
+		w.Header().Set("Content-Length", "2")
+		w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, "ok")
+		}
+	})
+
+	for _, test := range []struct {
+		name     string
+		enabled  bool
+		wantErr  bool
+		wantGets int32
+	}{
+		{name: "archived", enabled: true, wantErr: true, wantGets: 0},
+		{name: "restoring", enabled: true, wantErr: true, wantGets: 0},
+		{name: "restored", enabled: true, wantErr: false, wantGets: 1},
+		{name: "archived", enabled: false, wantErr: false, wantGets: 1},
+	} {
+		t.Run(fmt.Sprintf("%s/enabled=%v", test.name, test.enabled), func(t *testing.T) {
+			f.opt.ListRestoreStatus = fs.Tristate{Valid: true, Value: test.enabled}
+			gets.Store(0)
+			o, err := f.NewObject(ctx, test.name)
+			require.NoError(t, err)
+			in, err := o.Open(ctx)
+			if test.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "Object in GLACIER, restore first")
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, in.Close())
+			}
+			assert.Equal(t, test.wantGets, gets.Load())
+		})
+	}
+}
+
 func TestHashCRC32C(t *testing.T) {
 	const (
 		md5sum = "acbd18db4cc2f85cedef654fccc4a4d8" // of "foo"

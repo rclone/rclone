@@ -997,9 +997,11 @@ and doesn't implement Legal Hold via the S3 API).
 This should be true, false or left unset to use the default for the provider.
 
 If set, listings ask for the restore status of objects in the GLACIER
-and DEEP_ARCHIVE storage classes. Opening an object which the listing
-showed is not restored then fails straight away with "restore first",
-without sending a GET request which would be refused (and billed).
+and DEEP_ARCHIVE storage classes, and the x-amz-restore header of HEAD
+responses is used the same way. Opening an object which the listing or
+HEAD showed is not restored then fails straight away with "restore
+first", without sending a GET request which would be refused (and
+billed).
 
 Set to false for providers which reject the
 x-amz-optional-object-attributes header in listings.
@@ -1238,7 +1240,7 @@ type Object struct {
 
 	// Metadata as pointers to strings as they often won't be present
 	storageClass       *string // e.g. GLACIER
-	notRestored        bool    // set if a listing showed the object is archived and not restored
+	notRestored        bool    // set if a listing or HEAD showed the object is archived and not restored
 	cacheControl       *string // Cache-Control: header
 	contentDisposition *string // Content-Disposition: header
 	contentEncoding    *string // Content-Encoding: header
@@ -4398,6 +4400,8 @@ func (o *Object) setMetaData(resp *s3.HeadObjectOutput) {
 
 	// Set system metadata
 	o.storageClass = stringClone(string(resp.StorageClass))
+	o.notRestored = o.fs.opt.ListRestoreStatus.Value && isArchiveStorageClass(string(resp.StorageClass)) &&
+		(resp.Restore == nil || strings.Contains(*resp.Restore, `ongoing-request="true"`))
 	o.cacheControl = stringClonePointer(resp.CacheControl)
 	o.contentDisposition = stringClonePointer(resp.ContentDisposition)
 	o.contentEncoding = stringClonePointer(removeAWSChunked(resp.ContentEncoding))
