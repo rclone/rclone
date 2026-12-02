@@ -85,3 +85,21 @@ func TestMasterKeyUnmarshalReference(t *testing.T) {
 		}
 	}
 }
+
+func TestMasterKeyScryptLimits(t *testing.T) {
+	for _, key := range []encryptedMasterKey{
+		{ScryptCostParam: 1 << 30, ScryptBlockSize: 4},
+		{ScryptCostParam: 1 << 14, ScryptBlockSize: 128},
+		{ScryptCostParam: 1 << 20, ScryptBlockSize: 64},
+	} {
+		key.Version = 999
+		key.ScryptSalt = make([]byte, masterDefaultScryptSaltSize)
+		key.PrimaryMasterKey = make([]byte, 40)
+		key.HmacMasterKey = make([]byte, 40)
+		key.VersionMac = make([]byte, 32)
+		buf, err := json.Marshal(key)
+		assert.NoError(t, err)
+		_, err = unmarshalMasterKey(bytes.NewBuffer(buf), "")
+		assert.ErrorContains(t, err, "scrypt parameters exceed limits")
+	}
+}

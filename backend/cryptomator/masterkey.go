@@ -21,6 +21,10 @@ const (
 	masterDefaultScryptCostParam = 32 * 1024
 	masterDefaultScryptBlockSize = 8
 	masterDefaultScryptSaltSize  = 32
+
+	maxScryptCostParam     = 1 << 20
+	maxScryptBlockSize     = 64
+	maxScryptWorkingMemory = 1 << 30
 )
 
 // masterKey is the master key for a Cryptomator vault, typically saved in masterkey.cryptomator at the root of the vault.
@@ -113,6 +117,13 @@ func unmarshalMasterKey(r io.Reader, passphrase string) (m masterKey, err error)
 
 	if err = json.NewDecoder(r).Decode(encKey); err != nil {
 		err = fmt.Errorf("failed to parse master key json: %w", err)
+		return
+	}
+
+	if encKey.ScryptCostParam > maxScryptCostParam ||
+		encKey.ScryptBlockSize > maxScryptBlockSize ||
+		128*encKey.ScryptCostParam*encKey.ScryptBlockSize > maxScryptWorkingMemory {
+		err = fmt.Errorf("master key scrypt parameters exceed limits")
 		return
 	}
 
