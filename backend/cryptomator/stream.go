@@ -14,9 +14,17 @@ const (
 
 // encryptedFileSize returns the size of the file after encrypting it
 func (c *cryptor) encryptedFileSize(size int64) int64 {
+	if size < 0 {
+		return -1
+	}
+
 	overhead := int64(c.encryptionOverhead())
 
 	fullChunksSize := (size / chunkPayloadSize) * (chunkPayloadSize + overhead)
+	if fullChunksSize < 0 {
+		// overflow!
+		return -1
+	}
 
 	rest := size % chunkPayloadSize
 	if rest > 0 {
@@ -28,9 +36,16 @@ func (c *cryptor) encryptedFileSize(size int64) int64 {
 
 // decryptedFileSize returns the size of the file after decrypting it
 func (c *cryptor) decryptedFileSize(size int64) int64 {
+	if size < 0 {
+		return size
+	}
+
 	overhead := int64(c.encryptionOverhead())
 
 	size = size - headerPayloadSize - overhead
+	if size < 0 {
+		return -1
+	}
 
 	fullChunksSize := (size / (chunkPayloadSize + overhead)) * chunkPayloadSize
 

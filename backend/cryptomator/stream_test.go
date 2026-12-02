@@ -188,10 +188,23 @@ func TestHeaderReader(t *testing.T) {
 func TestEncryptedSize(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		key := drawMasterKey(t)
-		cryptor, err := newCryptor(key, cipherComboSivGcm)
+		cipher := rapid.SampledFrom([]string{cipherComboSivGcm, cipherComboSivCtrMac}).Draw(t, "cipherCombo")
+		cryptor, err := newCryptor(key, cipher)
 		assert.NoError(t, err)
 
-		assert.EqualValues(t, 196, cryptor.encryptedFileSize(100))
-		assert.EqualValues(t, 100, cryptor.decryptedFileSize(196))
+		switch cipher {
+		case cipherComboSivGcm:
+			assert.EqualValues(t, 196, cryptor.encryptedFileSize(100))
+			assert.EqualValues(t, 100, cryptor.decryptedFileSize(196))
+		case cipherComboSivCtrMac:
+			assert.EqualValues(t, 236, cryptor.encryptedFileSize(100))
+			assert.EqualValues(t, 100, cryptor.decryptedFileSize(236))
+		}
+
+		plainSize := rapid.Int64().Draw(t, "plainSize")
+		cipherSize := cryptor.encryptedFileSize(plainSize)
+		if cipherSize != -1 {
+			assert.EqualValues(t, plainSize, cryptor.decryptedFileSize(cipherSize))
+		}
 	})
 }
