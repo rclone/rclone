@@ -90,7 +90,7 @@ func (o *Object) CreateUploader(ctx context.Context, u *Upload, options ...fs.Op
 		NoResponse:    true,
 		RootURL:       o.fs.endpointURL,
 		ContentLength: &l,
-		ExtraHeaders:  o.extraHeaders(ctx, o),
+		ExtraHeaders:  map[string]string{},
 		Options:       options,
 	}
 	opts.ExtraHeaders["Upload-Length"] = strconv.FormatInt(u.size, 10)
