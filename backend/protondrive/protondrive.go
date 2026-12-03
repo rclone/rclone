@@ -93,7 +93,8 @@ The value can also be provided with --protondrive-2fa=000000
 
 The 2FA code of your proton drive account if the account is set up with 
 two-factor authentication`,
-			Required: false,
+			Required:  false,
+			Sensitive: true,
 		}, {
 			Name: "otp_secret_key",
 			Help: `The OTP secret key
