@@ -141,6 +141,18 @@ type PropValue struct {
 	Value   string   `xml:",chardata"`
 }
 
+// RetryErrorCodes are the HTTP status codes which rclone will retry for WebDAV.
+var RetryErrorCodes = []int{
+	423, // Locked
+	425, // Too Early
+	429, // Too Many Requests
+	500, // Internal Server Error
+	502, // Bad Gateway
+	503, // Service Unavailable
+	504, // Gateway Timeout
+	509, // Bandwidth Limit Exceeded
+}
+
 // Error is used to describe webdav errors
 //
 // <d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns">
@@ -154,6 +166,15 @@ type Error struct {
 	Message    string `xml:"message,omitempty"`
 	Status     string
 	StatusCode int
+}
+
+// Temporary returns true if the HTTP status code is one which may
+// succeed if the request is retried.
+func (e *Error) Temporary() bool {
+	if e == nil {
+		return false
+	}
+	return slices.Contains(RetryErrorCodes, e.StatusCode)
 }
 
 // Error returns a string for the error and satisfies the error interface
