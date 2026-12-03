@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/list"
 	"github.com/rclone/rclone/fs/operations"
@@ -53,6 +55,25 @@ Embedded spaces can be added using quotes
 `,
 			Required: true,
 			Default:  fs.SpaceSepList(nil),
+		}, {
+			Name: "allow_unavailable",
+			Help: `Keep working when some upstreams can't be created.
+
+Normally the combine remote fails if any upstream can't be created,
+for example because its remote isn't in the config file, its server
+can't be reached or its login has expired.
+
+If this is set, the other upstreams can still be used. The directory
+of an upstream that couldn't be created is still listed, but anything
+inside it returns the error, and about leaves it out of the totals.
+Each rclone command tries the upstream again when it starts, but a
+running mount or serve keeps it unavailable until it is restarted.
+The rc API keeps it unavailable until the combine remote drops out
+of the cache (after --fs-cache-expire-duration unused, or when
+fscache/clear is called). The combine remote fails if no upstream
+can be created.`,
+			Default:  false,
+			Advanced: true,
 		}},
 	}
 	fs.Register(fsi)
@@ -60,18 +81,20 @@ Embedded spaces can be added using quotes
 
 // Options defines the configuration for this backend
 type Options struct {
-	Upstreams fs.SpaceSepList `config:"upstreams"`
+	Upstreams        fs.SpaceSepList `config:"upstreams"`
+	AllowUnavailable bool            `config:"allow_unavailable"`
 }
 
 // Fs represents a combine of upstreams
 type Fs struct {
-	name      string               // name of this remote
-	features  *fs.Features         // optional features
-	opt       Options              // options for this Fs
-	root      string               // the path we are working on
-	hashSet   hash.Set             // common hashes
-	when      time.Time            // directory times
-	upstreams map[string]*upstream // map of upstreams
+	name           string               // name of this remote
+	features       *fs.Features         // optional features
+	opt            Options              // options for this Fs
+	root           string               // the path we are working on
+	hashSet        hash.Set             // common hashes
+	when           time.Time            // directory times
+	upstreams      map[string]*upstream // map of upstreams
+	unavailableErr error                // error of the first unavailable upstream by dir, if any
 }
 
 // adjustment stores the info to add a prefix to a path or chop characters off
@@ -129,6 +152,7 @@ type upstream struct {
 	parent         *Fs
 	dir            string     // directory the upstream is mounted
 	pathAdjustment adjustment // how to fiddle with the path
+	err            error      // set if the upstream couldn't be created
 }
 
 // Create an upstream from the directory it is mounted on and the remote
@@ -148,6 +172,82 @@ func (f *Fs) newUpstream(ctx context.Context, dir, remote string) (*upstream, er
 	}
 	cache.PinUntilFinalized(u.f, u)
 	return u, nil
+}
+
+// Create a placeholder for an upstream that couldn't be created
+func (f *Fs) newUnavailableUpstream(dir, remote string, err error) *upstream {
+	// The upstream isn't created again while this Fs is in use, so
+	// retrying the command can't get past the error.
+	err = fserrors.NoRetryError(err)
+	return &upstream{
+		f:              &unavailableFs{remote: remote, err: err},
+		parent:         f,
+		dir:            dir,
+		pathAdjustment: newAdjustment(f.root, dir),
+		err:            err,
+	}
+}
+
+// unavailableFs stands in for an upstream that couldn't be created.
+// It has no optional features and returns the error for everything.
+type unavailableFs struct {
+	remote string
+	err    error
+}
+
+// Name of the upstream's remote
+func (u *unavailableFs) Name() string {
+	return u.remote
+}
+
+// Root of the upstream
+func (u *unavailableFs) Root() string {
+	return ""
+}
+
+// String describes the upstream
+func (u *unavailableFs) String() string {
+	return fmt.Sprintf("unavailable upstream %q", u.remote)
+}
+
+// Precision of the upstream
+func (u *unavailableFs) Precision() time.Duration {
+	return fs.ModTimeNotSupported
+}
+
+// Hashes supported by the upstream
+func (u *unavailableFs) Hashes() hash.Set {
+	return hash.Set(hash.None)
+}
+
+// Features of the upstream: none
+func (u *unavailableFs) Features() *fs.Features {
+	return &fs.Features{}
+}
+
+// List returns the error
+func (u *unavailableFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	return nil, u.err
+}
+
+// NewObject returns the error
+func (u *unavailableFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	return nil, u.err
+}
+
+// Put returns the error
+func (u *unavailableFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	return nil, u.err
+}
+
+// Mkdir returns the error
+func (u *unavailableFs) Mkdir(ctx context.Context, dir string) error {
+	return u.err
+}
+
+// Rmdir returns the error
+func (u *unavailableFs) Rmdir(ctx context.Context, dir string) error {
+	return u.err
 }
 
 // NewFs constructs an Fs from the path.
@@ -186,6 +286,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (outFs fs
 
 	g, gCtx := errgroup.WithContext(ctx)
 	var mu sync.Mutex
+	var unavailable []*upstream
 	for _, upstream := range opt.Upstreams {
 		g.Go(func() (err error) {
 			equal := strings.IndexRune(upstream, '=')
@@ -204,9 +305,16 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (outFs fs
 			}
 			u, err := f.newUpstream(gCtx, dir, remote)
 			if err != nil {
-				return err
+				if !opt.AllowUnavailable || errors.Is(err, fs.ErrorIsFile) || gCtx.Err() != nil {
+					return err
+				}
+				u = f.newUnavailableUpstream(dir, remote, err)
+				err = nil
 			}
 			mu.Lock()
+			if u.err != nil {
+				unavailable = append(unavailable, u)
+			}
 			if _, found := f.upstreams[dir]; found {
 				err = fmt.Errorf("duplicate directory name %q", dir)
 			} else {
@@ -220,6 +328,26 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (outFs fs
 	if err != nil {
 		return nil, err
 	}
+	sort.Slice(unavailable, func(i, j int) bool { return unavailable[i].dir < unavailable[j].dir })
+	if len(unavailable) > 0 {
+		f.unavailableErr = unavailable[0].err
+	}
+	if len(unavailable) == len(f.upstreams) {
+		return nil, f.unavailableErr
+	}
+	for _, u := range unavailable {
+		if _, err := u.pathAdjustment.undo(""); err == nil {
+			return nil, u.err // the root is inside it
+		}
+	}
+	defer func() {
+		if outFs == nil {
+			return
+		}
+		for _, u := range unavailable {
+			fs.ErrorfCtx(ctx, f, "upstream %q is unavailable, using the others: %v", u.dir, u.err)
+		}
+	}()
 	// check features
 	var features = (&fs.Features{
 		CaseInsensitive:          true,
@@ -242,6 +370,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (outFs fs
 	}).Fill(ctx, f)
 	canMove, slowHash := true, false
 	for _, u := range f.upstreams {
+		if u.err != nil {
+			continue
+		}
 		features = features.Mask(ctx, u.f) // Mask all upstream fs
 		if !operations.CanServerSideMove(u.f) {
 			canMove = false
@@ -260,6 +391,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (outFs fs
 	// But not when all upstreams are local
 	if features.ListR == nil {
 		for _, u := range f.upstreams {
+			if u.err != nil {
+				continue
+			}
 			if u.f.Features().ListR != nil {
 				features.ListR = f.ListR
 			} else if !u.f.Features().IsLocal {
@@ -331,6 +465,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (outFs fs
 	var hashSet hash.Set
 	var first = true
 	for _, u := range f.upstreams {
+		if u.err != nil {
+			continue
+		}
 		if first {
 			hashSet = u.f.Hashes()
 			first = false
@@ -365,10 +502,13 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (outFs fs
 	return f, nil
 }
 
-// Run a function over all the upstreams in parallel
+// Run a function over all the available upstreams in parallel
 func (f *Fs) multithread(ctx context.Context, fn func(context.Context, *upstream) error) error {
 	g, gCtx := errgroup.WithContext(ctx)
 	for _, u := range f.upstreams {
+		if u.err != nil {
+			continue
+		}
 		g.Go(func() (err error) {
 			return fn(gCtx, u)
 		})
@@ -394,6 +534,9 @@ func (f *Fs) findUpstream(remote string) (u *upstream, uRemote string, err error
 	for _, u := range f.upstreams {
 		uRemote, err = u.pathAdjustment.undo(remote)
 		if err == nil {
+			if u.err != nil {
+				return nil, "", u.err
+			}
 			return u, uRemote, nil
 		}
 	}
@@ -495,9 +638,13 @@ func (u *upstream) purge(ctx context.Context, dir string) (err error) {
 // Return an error if it doesn't exist
 func (f *Fs) Purge(ctx context.Context, dir string) error {
 	if f.root == "" && dir == "" {
-		return f.multithread(ctx, func(ctx context.Context, u *upstream) error {
+		err := f.multithread(ctx, func(ctx context.Context, u *upstream) error {
 			return u.purge(ctx, "")
 		})
+		if err != nil {
+			return err
+		}
+		return f.unavailableErr
 	}
 	u, uRemote, err := f.findUpstream(dir)
 	if err != nil {
@@ -739,6 +886,9 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 		Objects: new(int64),
 	}
 	for _, u := range f.upstreams {
+		if u.err != nil {
+			continue
+		}
 		doAbout := u.f.Features().About
 		if doAbout == nil {
 			continue
@@ -901,7 +1051,7 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) (
 		if err != nil {
 			return err
 		}
-		return nil
+		return f.unavailableErr
 	}
 	u, uRemote, err := f.findUpstream(dir)
 	if err != nil {
@@ -945,6 +1095,9 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 func (f *Fs) Precision() time.Duration {
 	var greatestPrecision time.Duration
 	for _, u := range f.upstreams {
+		if u.err != nil {
+			continue
+		}
 		uPrecision := u.f.Precision()
 		if uPrecision > greatestPrecision {
 			greatestPrecision = uPrecision
@@ -1049,12 +1202,16 @@ func (f *Fs) DirSetModTime(ctx context.Context, dir string, modTime time.Time) e
 // Implement this if you have a way of emptying the trash or
 // otherwise cleaning up old versions of files.
 func (f *Fs) CleanUp(ctx context.Context) error {
-	return f.multithread(ctx, func(ctx context.Context, u *upstream) error {
+	err := f.multithread(ctx, func(ctx context.Context, u *upstream) error {
 		if do := u.f.Features().CleanUp; do != nil {
 			return do(ctx)
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return f.unavailableErr
 }
 
 // OpenWriterAt opens with a handle for random access writes
@@ -1176,6 +1333,7 @@ func (o *Object) SetTier(tier string) error {
 // Check the interfaces are satisfied
 var (
 	_ fs.Fs              = (*Fs)(nil)
+	_ fs.Fs              = (*unavailableFs)(nil)
 	_ fs.Purger          = (*Fs)(nil)
 	_ fs.PutStreamer     = (*Fs)(nil)
 	_ fs.Copier          = (*Fs)(nil)
