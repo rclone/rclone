@@ -93,10 +93,9 @@ different set of archive formats to the archive commands.
 }
 
 // ArchiveExtract extracts files from (src, srcFile) to (dst, dstDir)
-func ArchiveExtract(ctx context.Context, dst fs.Fs, dstDir string, src fs.Fs, srcFile string) error {
+func ArchiveExtract(ctx context.Context, dst fs.Fs, dstDir string, src fs.Fs, srcFile string) (err error) {
 	var srcObj fs.Object
 	var filesExtracted = 0
-	var err error
 
 	fi := filter.GetConfig(ctx)
 	ci := fs.GetConfig(ctx)
@@ -120,7 +119,11 @@ func ArchiveExtract(ctx context.Context, dst fs.Fs, dstDir string, src fs.Fs, sr
 	fs.Debugf(dst, "Destination for extracted files: %q", dstDir)
 	// start accounting
 	tr := accounting.Stats(ctx).NewTransfer(srcObj, nil)
-	defer tr.Done(ctx, err)
+	defer func() {
+		// Mark the returned error as counted so that callers don't count it again
+		err = fs.CountError(ctx, err)
+		tr.Done(ctx, err)
+	}()
 	// open source
 	var options []fs.OpenOption
 	for _, option := range fs.GetConfig(ctx).DownloadHeaders {
