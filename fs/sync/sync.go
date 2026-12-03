@@ -497,6 +497,24 @@ func (s *syncCopyMove) pairCopyOrMove(ctx context.Context, in *pipe, fdst fs.Fs,
 	}
 }
 
+// queuedTransfers returns the files waiting to be transferred
+func (s *syncCopyMove) queuedTransfers() (out []accounting.QueuedTransfer) {
+	srcFs, dstFs := fs.ConfigString(s.fsrc), fs.ConfigString(s.fdst)
+	for _, pair := range s.toBeUploaded.Items() {
+		// src == dst signals delete the src
+		if pair.Src == pair.Dst {
+			continue
+		}
+		out = append(out, accounting.QueuedTransfer{
+			Name:  pair.Src.Remote(),
+			Size:  pair.Src.Size(),
+			SrcFs: srcFs,
+			DstFs: dstFs,
+		})
+	}
+	return out
+}
+
 // This starts the background checkers.
 func (s *syncCopyMove) startCheckers() {
 	s.checkerWg.Add(s.ci.Checkers)
@@ -795,6 +813,8 @@ func (s *syncCopyMove) run() error {
 		fs.ErrorfCtx(s.ctx, s.fdst, "Nothing to do as source and destination are the same")
 		return nil
 	}
+
+	defer accounting.Stats(s.ctx).AddQueue(s.queuedTransfers)()
 
 	// Start background checking and transferring pipeline
 	s.startCheckers()
