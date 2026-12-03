@@ -1936,6 +1936,23 @@ func RcatSize(ctx context.Context, fdst fs.Fs, dstFileName string, in io.ReadClo
 // copyURLFunc is called from CopyURLFn
 type copyURLFunc func(ctx context.Context, dstFileName string, in io.ReadCloser, size int64, modTime time.Time) (err error)
 
+// filenameFromContentDisposition returns the base name in a Content-Disposition header.
+func filenameFromContentDisposition(disposition string) (string, error) {
+	_, params, err := mime.ParseMediaType(disposition)
+	if err != nil {
+		// Some servers send only the parameters, omitting the disposition type.
+		_, params, err = mime.ParseMediaType("attachment; " + disposition)
+	}
+	if err != nil || params["filename"] == "" {
+		return "", errors.New("CopyURL failed: filename not found in the Content-Disposition header")
+	}
+	filename := path.Base(strings.ReplaceAll(params["filename"], "\\", "/"))
+	if filename == "." || filename == ".." || filename == "/" {
+		return "", errors.New("CopyURL failed: invalid filename in the Content-Disposition header")
+	}
+	return filename, nil
+}
+
 // copyURLFn copies the data from the url to the function supplied
 func copyURLFn(ctx context.Context, dstFileName string, url string, autoFilename, dstFileNameFromHeader bool, fn copyURLFunc) (err error) {
 	client := fshttp.NewClient(ctx)
@@ -1960,10 +1977,9 @@ func copyURLFn(ctx context.Context, dstFileName string, url string, autoFilename
 	}
 	if autoFilename {
 		if dstFileNameFromHeader {
-			_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
-			headerFilename := path.Base(strings.ReplaceAll(params["filename"], "\\", "/"))
-			if err != nil || headerFilename == "" {
-				return fmt.Errorf("CopyURL failed: filename not found in the Content-Disposition header")
+			headerFilename, err := filenameFromContentDisposition(resp.Header.Get("Content-Disposition"))
+			if err != nil {
+				return err
 			}
 			fs.DebugfCtx(ctx, headerFilename, "filename found in Content-Disposition header.")
 			return fn(ctx, headerFilename, resp.Body, resp.ContentLength, modTime)

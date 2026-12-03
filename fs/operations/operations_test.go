@@ -907,14 +907,15 @@ func TestCopyURL(t *testing.T) {
 
 	// check when reading from regular HTTP server
 	status := 0
-	nameHeader := false
+	contentDisposition := ""
 	headerFilename := "headerfilename.txt"
+	bareHeaderFilename := "bareheaderfilename.txt"
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if status != 0 {
 			http.Error(w, "an error occurred", status)
 		}
-		if nameHeader {
-			w.Header().Set("Content-Disposition", `attachment; filename="folder\`+headerFilename+`"`)
+		if contentDisposition != "" {
+			w.Header().Set("Content-Disposition", contentDisposition)
 		}
 		_, err := w.Write([]byte(contents))
 		assert.NoError(t, err)
@@ -941,18 +942,25 @@ func TestCopyURL(t *testing.T) {
 	assert.Equal(t, urlFileName, o.Remote())
 
 	// Check header file naming
-	nameHeader = true
+	contentDisposition = `attachment; filename="folder\` + headerFilename + `"`
 	o, err = operations.CopyURL(ctx, r.Fremote, "", ts.URL, true, true, false)
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(contents)), o.Size())
 	assert.Equal(t, headerFilename, o.Remote())
+
+	// Check header file naming without a disposition type
+	contentDisposition = `filename="` + bareHeaderFilename + `"`
+	o, err = operations.CopyURL(ctx, r.Fremote, "", ts.URL, true, true, false)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(contents)), o.Size())
+	assert.Equal(t, bareHeaderFilename, o.Remote())
 
 	// Check auto file naming when url without file name
 	_, err = operations.CopyURL(ctx, r.Fremote, "file1", ts.URL, true, false, false)
 	require.Error(t, err)
 
 	// Check header file naming without header set
-	nameHeader = false
+	contentDisposition = ""
 	_, err = operations.CopyURL(ctx, r.Fremote, "file1", ts.URL, true, true, false)
 	require.Error(t, err)
 
@@ -974,7 +982,13 @@ func TestCopyURL(t *testing.T) {
 	o, err = operations.CopyURL(ctx, r.Fremote, "file2", tss.URL, false, false, false)
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(contents)), o.Size())
-	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{file1, file2, fstest.NewItem(urlFileName, contents, t1), fstest.NewItem(headerFilename, contents, t1)}, nil, fs.ModTimeNotSupported)
+	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{
+		file1,
+		file2,
+		fstest.NewItem(urlFileName, contents, t1),
+		fstest.NewItem(headerFilename, contents, t1),
+		fstest.NewItem(bareHeaderFilename, contents, t1),
+	}, nil, fs.ModTimeNotSupported)
 }
 
 func TestCopyURLDownloadHeaders(t *testing.T) {
