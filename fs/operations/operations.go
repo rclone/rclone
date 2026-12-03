@@ -2805,9 +2805,10 @@ func CopyDirMetadata(ctx context.Context, f fs.Fs, dst fs.Directory, dir string,
 		metadata["mtime"] = src.ModTime(ctx).Format(time.RFC3339Nano)
 	}
 
-	// With --no-update-dir-modtime keep the existing directory's
-	// modtime. Set it explicitly rather than removing it as some
-	// backends derive a missing mtime from another time, eg atime.
+	// With --no-update-dir-modtime a known destination modtime takes
+	// precedence over --metadata-set mtime. If the destination reports
+	// zero, keep the resolved metadata mtime. Some backends derive a
+	// missing mtime from another timestamp such as atime.
 	if ci.NoUpdateDirModTime && dst != nil {
 		if dstModTime := dst.ModTime(ctx); !dstModTime.IsZero() {
 			metadata["mtime"] = dstModTime.Format(time.RFC3339Nano)
