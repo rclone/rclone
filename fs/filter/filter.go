@@ -630,12 +630,20 @@ func (f *Filter) HaveFilesFrom() bool {
 
 var errFilesFromNotSet = errors.New("--files-from not set so can't use Filter.ListR")
 
-// MakeListR makes function to return all the files set using --files-from
+// MakeListR makes a function to return the files set using --files-from under the listed directory.
 func (f *Filter) MakeListR(ctx context.Context, NewObject func(ctx context.Context, remote string) (fs.Object, error)) fs.ListRFn {
 	return func(ctx context.Context, dir string, callback fs.ListRCallback) error {
 		ci := fs.GetConfig(ctx)
 		if !f.HaveFilesFrom() {
 			return errFilesFromNotSet
+		}
+		dir = strings.Trim(dir, "/")
+		prefix := ""
+		if dir != "" {
+			if _, ok := f.dirs[dir]; !ok {
+				return nil
+			}
+			prefix = dir + "/"
 		}
 		var (
 			checkers = ci.Checkers
@@ -667,6 +675,9 @@ func (f *Filter) MakeListR(ctx context.Context, NewObject func(ctx context.Conte
 		}
 	outer:
 		for remote := range f.files {
+			if prefix != "" && !strings.HasPrefix(remote, prefix) {
+				continue
+			}
 			select {
 			case remotes <- remote:
 			case <-gCtx.Done():
