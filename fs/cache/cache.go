@@ -232,7 +232,7 @@ func Put(fsString string, f fs.Fs) {
 // Returns number of entries deleted
 func ClearConfig(name string) (deleted int) {
 	createOnFirstUse()
-	ClearMappingsPrefix(name)
+	ClearMappingsPrefix(name + ":")
 	return c.DeletePrefix(name + ":")
 }
 
