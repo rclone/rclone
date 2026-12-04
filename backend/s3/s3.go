@@ -990,6 +990,35 @@ and doesn't implement Legal Hold via the S3 API).
 `,
 			Default:  fs.Tristate{},
 			Advanced: true,
+		}, {
+			Name: "about",
+			Help: `Query bucket usage and quota via the provider's admin API for rclone about and mount statfs (df).
+
+Leave empty (the default) to disable. The usage query is sent to the same
+endpoint with the same credentials as normal S3 operations, but requires
+elevated permissions on some providers.
+
+The reported values come from server-side background statistics (scanner
+or metering), so they can lag behind recent writes and are cached by the
+VFS for --dir-cache-time (5m by default).`,
+			Default:  "",
+			Advanced: true,
+			Examples: []fs.OptionExample{{
+				Value: "auto",
+				Help:  "Select the style from the provider (RustFS, Minio, Ceph, SeaweedFS).",
+			}, {
+				Value: "rustfs",
+				Help:  "RustFS admin API GET /rustfs/admin/v3/quota-stats/{bucket}.",
+			}, {
+				Value: "minio",
+				Help:  "MinIO admin API datausageinfo and get-bucket-quota.",
+			}, {
+				Value: "ceph",
+				Help:  "Ceph RGW admin ops API GET /admin/bucket?stats=true (requires buckets=read caps).",
+			}, {
+				Value: "seaweedfs",
+				Help:  "SeaweedFS S3 API GET /{bucket}?seaweedfs-quota (usage is not exposed, only quota).",
+			}},
 		},
 		}}))
 }
@@ -1179,25 +1208,27 @@ type Options struct {
 	BucketObjectLockEnabled     bool                 `config:"bucket_object_lock_enabled"`
 	ObjectLockSetAfterUpload    bool                 `config:"object_lock_set_after_upload"`
 	ObjectLockSupported         fs.Tristate          `config:"object_lock_supported"`
+	About                       string               `config:"about"`
 }
 
 // Fs represents a remote s3 server
 type Fs struct {
-	name           string          // the name of the remote
-	root           string          // root of the bucket - ignore all objects above this
-	opt            Options         // parsed options
-	ci             *fs.ConfigInfo  // global config
-	ctx            context.Context // global context for reading config
-	features       *fs.Features    // optional features
-	c              *s3.Client      // the connection to the s3 server
-	rootBucket     string          // bucket part of root (if any)
-	rootDirectory  string          // directory part of root (if any)
-	cache          *bucket.Cache   // cache for bucket creation status
-	pacer          *fs.Pacer       // To pace the API calls
-	srv            *http.Client    // a plain http client
-	srvRest        *rest.Client    // the rest connection to the server
-	etagIsNotMD5   bool            // if set ETags are not MD5s
-	hashes         hash.Set        // the hashes we support
+	name           string                  // the name of the remote
+	root           string                  // root of the bucket - ignore all objects above this
+	opt            Options                 // parsed options
+	ci             *fs.ConfigInfo          // global config
+	ctx            context.Context         // global context for reading config
+	features       *fs.Features            // optional features
+	c              *s3.Client              // the connection to the s3 server
+	rootBucket     string                  // bucket part of root (if any)
+	rootDirectory  string                  // directory part of root (if any)
+	cache          *bucket.Cache           // cache for bucket creation status
+	pacer          *fs.Pacer               // To pace the API calls
+	srv            *http.Client            // a plain http client
+	srvRest        *rest.Client            // the rest connection to the server
+	creds          aws.CredentialsProvider // credentials for signing admin API requests
+	etagIsNotMD5   bool                    // if set ETags are not MD5s
+	hashes         hash.Set                // the hashes we support
 	versioningMu   sync.Mutex
 	versioning     fs.Tristate // if set bucket is using versions
 	warnCompressed sync.Once   // warn once about compressed files
@@ -1508,7 +1539,7 @@ func (s3logger) Logf(classification logging.Classification, format string, v ...
 }
 
 // s3Connection makes a connection to s3
-func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Client *s3.Client, provider *Provider, err error) {
+func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Client *s3.Client, provider *Provider, creds aws.CredentialsProvider, err error) {
 	ci := fs.GetConfig(ctx)
 	var awsConfig aws.Config
 	// Make the default static auth
@@ -1533,7 +1564,7 @@ func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Cli
 		}
 		awsConfig, err = awsconfig.LoadDefaultConfig(ctx, configOpts...)
 		if err != nil {
-			return nil, nil, fmt.Errorf("couldn't load configuration with env_auth=true: %w", err)
+			return nil, nil, nil, fmt.Errorf("couldn't load configuration with env_auth=true: %w", err)
 		}
 
 	} else {
@@ -1546,9 +1577,9 @@ func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Cli
 			awsConfig.Credentials = aws.AnonymousCredentials{}
 			fs.Debugf(nil, "Using anonymous credentials - did you mean to set env_auth=true?")
 		case opt.AccessKeyID == "":
-			return nil, nil, errors.New("access_key_id not found")
+			return nil, nil, nil, errors.New("access_key_id not found")
 		case opt.SecretAccessKey == "":
-			return nil, nil, errors.New("secret_access_key not found")
+			return nil, nil, nil, errors.New("secret_access_key not found")
 		default:
 			// static credentials are already set
 		}
@@ -1623,7 +1654,7 @@ func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Cli
 	if opt.STSEndpoint != "" {
 		// FIXME not sure if anyone is using this
 		// Haven't figured out how to do it with the v2 SDK
-		return nil, nil, errors.New("--s3-sts-endpoint is no longer supported with the v2 SDK - please make an issue")
+		return nil, nil, nil, errors.New("--s3-sts-endpoint is no longer supported with the v2 SDK - please make an issue")
 	}
 	if opt.Endpoint != "" {
 		if !strings.HasPrefix(opt.Endpoint, "http") {
@@ -1661,7 +1692,7 @@ func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Cli
 	}
 
 	c := s3.NewFromConfig(awsConfig, options...)
-	return c, provider, nil
+	return c, provider, awsConfig.Credentials, nil
 }
 
 func checkUploadChunkSize(cs fs.SizeSuffix) error {
@@ -1881,7 +1912,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		opt.SSECustomerKeyMD5 = base64.StdEncoding.EncodeToString(md5sumBinary[:])
 	}
 	srv := getClient(ctx, opt)
-	c, provider, err := s3Connection(ctx, opt, srv)
+	c, provider, creds, err := s3Connection(ctx, opt, srv)
 	if err != nil {
 		return nil, err
 	}
@@ -1903,6 +1934,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		cache:   bucket.NewCache(),
 		srv:     srv,
 		srvRest: rest.NewClient(fshttp.NewClient(ctx)),
+		creds:   creds,
 	}
 	if opt.ServerSideEncryption == "aws:kms" || opt.SSECustomerAlgorithm != "" {
 		// From: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTCommonResponseHeaders.html
@@ -1938,6 +1970,29 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		f.hashes.Add(ht)
 	}
 	f.setRoot(root)
+	if opt.About != "" {
+		style, err := validateAboutOpt(opt.About)
+		if err != nil {
+			return nil, fmt.Errorf("s3: --s3-about: %w", err)
+		}
+		if style == "auto" {
+			style, err = aboutStyleFromProvider(opt.Provider)
+			if err != nil {
+				return nil, fmt.Errorf("s3: --s3-about: %w", err)
+			}
+		}
+		if opt.Endpoint == "" {
+			return nil, errors.New("s3: --s3-about: about requires an endpoint")
+		}
+		if style != "minio" && f.rootBucket == "" {
+			// The quota/usage APIs are per bucket; only the minio style
+			// can aggregate all buckets from the root.
+			fs.Debugf(f, "about needs a bucket in the root - disabling")
+			style = ""
+		}
+		opt.About = style
+		f.opt.About = style
+	}
 	f.features = (&fs.Features{
 		ReadMimeType:      true,
 		WriteMimeType:     true,
@@ -1972,6 +2027,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}
 	if opt.DirectoryMarkers {
 		f.features.CanHaveEmptyDirectories = true
+	}
+	if opt.About == "" {
+		// The About method exists, so Fill registered it; disable it
+		// unless the about option selected a style.
+		f.features.About = nil
 	}
 	// f.listMultipartUploads()
 	if !opt.UseMultipartUploads.Value {
@@ -2173,7 +2233,7 @@ func (f *Fs) updateRegionForBucket(ctx context.Context, bucket string) error {
 	// Make a new session with the new region
 	oldRegion := f.opt.Region
 	f.opt.Region = region
-	c, _, err := s3Connection(f.ctx, &f.opt, f.srv)
+	c, _, _, err := s3Connection(f.ctx, &f.opt, f.srv)
 	if err != nil {
 		return fmt.Errorf("creating new session failed: %w", err)
 	}
@@ -3796,7 +3856,7 @@ func (f *Fs) Command(ctx context.Context, name string, arg []string, opt map[str
 		if err != nil {
 			return nil, fmt.Errorf("reading config: %w", err)
 		}
-		c, _, err := s3Connection(f.ctx, &newOpt, f.srv)
+		c, _, _, err := s3Connection(f.ctx, &newOpt, f.srv)
 		if err != nil {
 			return nil, fmt.Errorf("updating session: %w", err)
 		}
