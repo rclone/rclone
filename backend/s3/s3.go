@@ -1963,6 +1963,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if opt.Provider == "Autonomys" {
 		// Versions are permanent, so Purge's version deletes are always refused.
 		f.features.Purge = nil
+		f.features.CleanUpVersions = nil
 		// There are no bucket endpoints: CreateBucket would be stored as an object.
 		f.opt.NoCheckBucket = true
 	}
@@ -2398,26 +2399,35 @@ func mergeDeleteMarkers(oldVersions []types.ObjectVersion, deleteMarkers []types
 	return newVersions
 }
 
-// List a bucket with versions
-func (ls *versionsList) List(ctx context.Context) (resp *s3.ListObjectsV2Output, versionIDs []*string, err error) {
+func (ls *versionsList) nextPage(ctx context.Context) (*s3.ListObjectVersionsOutput, error) {
 	respVersions, err := ls.f.c.ListObjectVersions(ctx, &ls.req)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	// Set up the request for next time
 	ls.req.KeyMarker = respVersions.NextKeyMarker
 	ls.req.VersionIdMarker = respVersions.NextVersionIdMarker
 	if deref(respVersions.IsTruncated) && ls.req.KeyMarker == nil {
-		return nil, nil, errors.New("s3 protocol error: received versions listing with IsTruncated set with no NextKeyMarker")
+		return nil, errors.New("s3 protocol error: received versions listing with IsTruncated set with no NextKeyMarker")
 	}
 
 	// If we are URL encoding then must decode the marker
 	if ls.req.KeyMarker != nil && ls.req.EncodingType == types.EncodingTypeUrl {
 		*ls.req.KeyMarker, err = url.QueryUnescape(*ls.req.KeyMarker)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to URL decode KeyMarker %q: %w", *ls.req.KeyMarker, err)
+			return nil, fmt.Errorf("failed to URL decode KeyMarker %q: %w", *ls.req.KeyMarker, err)
 		}
+	}
+
+	return respVersions, nil
+}
+
+// List a bucket with versions
+func (ls *versionsList) List(ctx context.Context) (resp *s3.ListObjectsV2Output, versionIDs []*string, err error) {
+	respVersions, err := ls.nextPage(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// convert Versions resp into v2 resp
@@ -4040,6 +4050,96 @@ func (f *Fs) CleanUp(ctx context.Context) (err error) {
 	return f.cleanUp(ctx, 24*time.Hour)
 }
 
+// CleanUpVersions removes older data versions under the configured bucket prefix.
+func (f *Fs) CleanUpVersions(ctx context.Context, keep int) error {
+	if keep < 1 {
+		return errors.New("version retention count must be positive")
+	}
+	if f.opt.VersionAt.IsSet() {
+		return errNotWithVersionAt
+	}
+	bucket, prefix := f.split("")
+	if bucket == "" {
+		return errors.New("version retention requires a bucket")
+	}
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	ls := versionsList{f: f, req: s3.ListObjectVersionsInput{
+		Bucket: &bucket, Prefix: &prefix, MaxKeys: &f.opt.ListChunk,
+	}}
+	ls.URLEncodeListings(f.opt.ListURLEncode.Value)
+	if f.opt.RequesterPays {
+		ls.req.RequestPayer = types.RequestPayerRequester
+	}
+
+	var key string
+	var versions []string
+	prune := func() error {
+		if len(versions) <= keep {
+			return nil
+		}
+		if f.opt.ListVersionsOldestFirst.Value {
+			slices.Reverse(versions)
+		}
+		for _, id := range versions[keep:] {
+			if id == "" {
+				continue
+			}
+			if operations.SkipDestructive(ctx, fmt.Sprintf("%s (version %s)", key, id), "remove old version") {
+				continue
+			}
+			if err := f.deleteObject(ctx, bucket, key, &id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for {
+		var page *s3.ListObjectVersionsOutput
+		lastKey, lastID := deref(ls.req.KeyMarker), deref(ls.req.VersionIdMarker)
+		err := f.pacer.Call(func() (bool, error) {
+			var err error
+			page, err = ls.nextPage(ctx)
+			return f.shouldRetry(ctx, err)
+		})
+		if err != nil {
+			return err
+		}
+		if deref(page.IsTruncated) && lastKey == deref(ls.req.KeyMarker) && lastID == deref(ls.req.VersionIdMarker) {
+			return errors.New("version listing returned a repeated pagination marker")
+		}
+		for _, v := range page.Versions {
+			name := deref(v.Key)
+			if ls.req.EncodingType == types.EncodingTypeUrl {
+				name, err = url.QueryUnescape(name)
+				if err != nil {
+					return err
+				}
+			}
+			if name == "" || !strings.HasPrefix(name, prefix) || v.IsLatest == nil {
+				return fmt.Errorf("invalid version listing for key %q", name)
+			}
+			if name != key {
+				// Finish listing a key before deleting its pagination markers.
+				if err := prune(); err != nil {
+					return err
+				}
+				key, versions = name, versions[:0]
+			}
+			id := deref(v.VersionId)
+			// Count current and mutable null versions, but never delete them.
+			if *v.IsLatest || id == "null" {
+				id = ""
+			}
+			versions = append(versions, id)
+		}
+		if !deref(page.IsTruncated) {
+			return prune()
+		}
+	}
+}
+
 // purge deletes all the files and directories
 //
 // if oldOnly is true then it deletes only non current files.
@@ -5425,20 +5525,24 @@ func (o *Object) Remove(ctx context.Context) error {
 		return errNotWithVersionAt
 	}
 	bucket, bucketPath := o.split()
+	return o.fs.deleteObject(ctx, bucket, bucketPath, o.versionID)
+}
+
+func (f *Fs) deleteObject(ctx context.Context, bucket, bucketPath string, versionID *string) error {
 	req := s3.DeleteObjectInput{
 		Bucket:    &bucket,
 		Key:       &bucketPath,
-		VersionId: o.versionID,
+		VersionId: versionID,
 	}
-	if o.fs.opt.RequesterPays {
+	if f.opt.RequesterPays {
 		req.RequestPayer = types.RequestPayerRequester
 	}
-	if o.fs.opt.BypassGovernanceRetention {
-		req.BypassGovernanceRetention = &o.fs.opt.BypassGovernanceRetention
+	if f.opt.BypassGovernanceRetention {
+		req.BypassGovernanceRetention = &f.opt.BypassGovernanceRetention
 	}
-	err := o.fs.pacer.Call(func() (bool, error) {
-		_, err := o.fs.c.DeleteObject(ctx, &req)
-		return o.fs.shouldRetry(ctx, err)
+	err := f.pacer.Call(func() (bool, error) {
+		_, err := f.c.DeleteObject(ctx, &req)
+		return f.shouldRetry(ctx, err)
 	})
 	return err
 }
@@ -5659,6 +5763,7 @@ var (
 	_ fs.ListPer         = &Fs{}
 	_ fs.Commander       = &Fs{}
 	_ fs.CleanUpper      = &Fs{}
+	_ fs.VersionCleaner  = &Fs{}
 	_ fs.OpenChunkWriter = &Fs{}
 	_ fs.Object          = &Object{}
 	_ fs.MimeTyper       = &Object{}
