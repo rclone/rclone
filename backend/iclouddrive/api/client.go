@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
@@ -53,8 +56,9 @@ type Client struct {
 	Session             *Session
 	sessionSaveCallback sessionSave
 
-	drive *DriveService
-	mu    sync.Mutex // protects drive and Authenticate
+	drive      *DriveService
+	mu         sync.Mutex    // protects drive and Authenticate
+	sessionGen atomic.Uint64 // counts sign-ins, so concurrent failures renew the session once
 }
 
 // New creates a new iCloud API client and initializes its HTTP session
@@ -93,29 +97,88 @@ func (c *Client) DriveService() (*DriveService, error) {
 
 // Request makes a request to the iCloud API, re-authenticating on 401/421
 func (c *Client) Request(ctx context.Context, opts rest.Opts, request any, response any) (resp *http.Response, err error) {
+	gen := c.sessionGen.Load()
 	resp, err = c.Session.Request(ctx, opts, request, response)
-	if err != nil && resp != nil {
-		// 401/421 = session expired, 423 = missing PCS cookies (ADP)
-		if resp.StatusCode == 401 || resp.StatusCode == 421 || resp.StatusCode == 423 {
-			err = c.Authenticate(ctx)
-			if err != nil {
+	if err != nil && resp != nil && needsReauth(resp.StatusCode) {
+		firstErr := err
+		if err = c.Reauthenticate(ctx, resp.StatusCode, gen); err != nil {
+			return nil, err
+		}
+		// The caller built opts for the old session: send the new
+		// cookies, and the body again from its start.
+		if _, ok := opts.ExtraHeaders["Cookie"]; ok {
+			opts.ExtraHeaders = maps.Clone(opts.ExtraHeaders)
+			opts.ExtraHeaders["Cookie"] = c.Session.GetCookieString()
+		}
+		if opts.Body != nil {
+			seeker, ok := opts.Body.(io.Seeker)
+			if !ok {
+				return nil, fmt.Errorf("session expired and the request can't be repeated: %w", firstErr)
+			}
+			if _, err = seeker.Seek(0, io.SeekStart); err != nil {
 				return nil, err
 			}
-
-			if c.Session.Requires2FA() {
-				return nil, errors.New("trust token expired, please reauth")
-			}
-			return c.Session.Request(ctx, opts, request, response)
 		}
+		return c.Session.Request(ctx, opts, request, response)
 	}
 	return resp, err
 }
+
+// needsReauth reports whether a response status asks for a new session
+//
+// 401/421 = session expired, 423 = missing PCS cookies (ADP)
+func needsReauth(status int) bool {
+	return status == 401 || status == 421 || status == 423
+}
+
+// SessionGen identifies the current session. Read it before a request
+// and pass it to Reauthenticate if the request fails.
+func (c *Client) SessionGen() uint64 {
+	return c.sessionGen.Load()
+}
+
+// Reauthenticate renews the session after a request made with session
+// generation gen failed with status.
+//
+// On 401/421 Apple has ended the session, so the saved cookies are
+// dropped to sign in again with the trust token. It returns an error
+// if that sign in needs 2FA.
+func (c *Client) Reauthenticate(ctx context.Context, status int, gen uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Signing in again can't succeed until the user completes 2FA, and
+	// each attempt may send a prompt to their devices.
+	if c.Session.Requires2FA() {
+		return errTrustTokenExpired
+	}
+	// Drop the session unless a concurrent request has renewed it already.
+	if status != 423 && c.sessionGen.Load() == gen {
+		fs.Debugf(nil, "iclouddrive: session expired (HTTP %d), signing in again", status)
+		c.Session.mu.Lock()
+		c.Session.Cookies = nil
+		c.Session.mu.Unlock()
+	}
+	if err := c.authenticate(ctx); err != nil {
+		return err
+	}
+	if c.Session.Requires2FA() {
+		return errTrustTokenExpired
+	}
+	return nil
+}
+
+var errTrustTokenExpired = errors.New("trust token expired, please reauth")
 
 // Authenticate authenticates the client, reusing existing session if valid
 func (c *Client) Authenticate(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.authenticate(ctx)
+}
 
+// authenticate does the work of Authenticate. Call with c.mu held.
+func (c *Client) authenticate(ctx context.Context) error {
 	if err := c.authenticateSession(ctx); err != nil {
 		return err
 	}
@@ -164,6 +227,7 @@ func (c *Client) authenticateSession(ctx context.Context) error {
 		}
 		err := c.Session.AuthWithToken(ctx)
 		if err == nil {
+			c.sessionGen.Add(1)
 			c.saveCachedWebservices()
 			if c.sessionSaveCallback != nil {
 				c.sessionSaveCallback(c.Session)
