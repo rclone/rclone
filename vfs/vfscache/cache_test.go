@@ -571,7 +571,7 @@ func TestCacheExistsAndRemove(t *testing.T) {
 
 	assert.True(t, c.Exists("potato"))
 
-	c.Remove("potato")
+	require.NoError(t, c.Remove("potato", func() error { return nil }))
 
 	assert.False(t, c.Exists("potato"))
 
@@ -621,7 +621,7 @@ func TestCacheRename(t *testing.T) {
 
 	// remove
 
-	c.Remove("sub/newPotato")
+	require.NoError(t, c.Remove("sub/newPotato", func() error { return nil }))
 	assertPathNotExist(t, osPath)
 	assertPathNotExist(t, osPathMeta)
 	assert.False(t, c.Exists("sub/newPotato"))
@@ -745,7 +745,7 @@ func TestCacheDump(t *testing.T) {
 	want := "Cache{\n\t\"potato\": "
 	assert.Equal(t, want, out[:len(want)])
 
-	c.Remove("potato")
+	require.NoError(t, c.Remove("potato", func() error { return nil }))
 
 	out = c.Dump()
 	assert.Equal(t, "Cache{\n}\n", out)
