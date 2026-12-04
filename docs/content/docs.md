@@ -3155,7 +3155,7 @@ reduce the number of API calls necessary.
 
 This flag is only supported on certain backends and will be silently
 ignored on unsupported backends. Supported backends include
-`azureblob`, `oracleobjectstorage`, `s3`, `swift`.
+`azureblob`, `googlecloudstorage`, `oracleobjectstorage`, `s3`, `swift`.
 
 Using this flag on a sync operation without also using `--update` would cause
 all files modified at any time other than the last upload time to be uploaded
