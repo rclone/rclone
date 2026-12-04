@@ -1228,6 +1228,7 @@ type Fs struct {
 	pacer          *fs.Pacer       // To pace the API calls
 	srv            *http.Client    // a plain http client
 	srvRest        *rest.Client    // the rest connection to the server
+	creds          aws.CredentialsProvider // credentials for signing admin API requests
 	etagIsNotMD5   bool            // if set ETags are not MD5s
 	hashes         hash.Set        // the hashes we support
 	versioningMu   sync.Mutex
@@ -1540,7 +1541,7 @@ func (s3logger) Logf(classification logging.Classification, format string, v ...
 }
 
 // s3Connection makes a connection to s3
-func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Client *s3.Client, provider *Provider, err error) {
+func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Client *s3.Client, provider *Provider, creds aws.CredentialsProvider, err error) {
 	ci := fs.GetConfig(ctx)
 	var awsConfig aws.Config
 	// Make the default static auth
@@ -1565,7 +1566,7 @@ func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Cli
 		}
 		awsConfig, err = awsconfig.LoadDefaultConfig(ctx, configOpts...)
 		if err != nil {
-			return nil, nil, fmt.Errorf("couldn't load configuration with env_auth=true: %w", err)
+			return nil, nil, nil, fmt.Errorf("couldn't load configuration with env_auth=true: %w", err)
 		}
 
 	} else {
@@ -1578,9 +1579,9 @@ func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Cli
 			awsConfig.Credentials = aws.AnonymousCredentials{}
 			fs.Debugf(nil, "Using anonymous credentials - did you mean to set env_auth=true?")
 		case opt.AccessKeyID == "":
-			return nil, nil, errors.New("access_key_id not found")
+			return nil, nil, nil, errors.New("access_key_id not found")
 		case opt.SecretAccessKey == "":
-			return nil, nil, errors.New("secret_access_key not found")
+			return nil, nil, nil, errors.New("secret_access_key not found")
 		default:
 			// static credentials are already set
 		}
@@ -1655,7 +1656,7 @@ func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Cli
 	if opt.STSEndpoint != "" {
 		// FIXME not sure if anyone is using this
 		// Haven't figured out how to do it with the v2 SDK
-		return nil, nil, errors.New("--s3-sts-endpoint is no longer supported with the v2 SDK - please make an issue")
+		return nil, nil, nil, errors.New("--s3-sts-endpoint is no longer supported with the v2 SDK - please make an issue")
 	}
 	if opt.Endpoint != "" {
 		if !strings.HasPrefix(opt.Endpoint, "http") {
@@ -1693,7 +1694,7 @@ func s3Connection(ctx context.Context, opt *Options, client *http.Client) (s3Cli
 	}
 
 	c := s3.NewFromConfig(awsConfig, options...)
-	return c, provider, nil
+	return c, provider, awsConfig.Credentials, nil
 }
 
 func checkUploadChunkSize(cs fs.SizeSuffix) error {
@@ -1913,7 +1914,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		opt.SSECustomerKeyMD5 = base64.StdEncoding.EncodeToString(md5sumBinary[:])
 	}
 	srv := getClient(ctx, opt)
-	c, provider, err := s3Connection(ctx, opt, srv)
+	c, provider, creds, err := s3Connection(ctx, opt, srv)
 	if err != nil {
 		return nil, err
 	}
@@ -1935,6 +1936,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		cache:   bucket.NewCache(),
 		srv:     srv,
 		srvRest: rest.NewClient(fshttp.NewClient(ctx)),
+		creds:   creds,
 	}
 	if opt.ServerSideEncryption == "aws:kms" || opt.SSECustomerAlgorithm != "" {
 		// From: https://docs.aws.amazon.com/AmazonS3/latest/API/RESTCommonResponseHeaders.html
@@ -1970,6 +1972,29 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		f.hashes.Add(ht)
 	}
 	f.setRoot(root)
+	if opt.About != "" {
+		style, err := validateAboutOpt(opt.About)
+		if err != nil {
+			return nil, fmt.Errorf("s3: --s3-about: %w", err)
+		}
+		if style == "auto" {
+			style, err = aboutStyleFromProvider(opt.Provider)
+			if err != nil {
+				return nil, fmt.Errorf("s3: --s3-about: %w", err)
+			}
+		}
+		if opt.Endpoint == "" {
+			return nil, errors.New("s3: --s3-about: about requires an endpoint")
+		}
+		if style != "minio" && f.rootBucket == "" {
+			// The quota/usage APIs are per bucket; only the minio style
+			// can aggregate all buckets from the root.
+			fs.Logf(f, "about needs a bucket in the root - disabling")
+			style = ""
+		}
+		opt.About = style
+		f.opt.About = style
+	}
 	f.features = (&fs.Features{
 		ReadMimeType:      true,
 		WriteMimeType:     true,
@@ -2004,6 +2029,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}
 	if opt.DirectoryMarkers {
 		f.features.CanHaveEmptyDirectories = true
+	}
+	if opt.About == "" {
+		// The About method exists, so Fill registered it; disable it
+		// unless the about option selected a style.
+		f.features.About = nil
 	}
 	// f.listMultipartUploads()
 	if !opt.UseMultipartUploads.Value {
@@ -2205,7 +2235,7 @@ func (f *Fs) updateRegionForBucket(ctx context.Context, bucket string) error {
 	// Make a new session with the new region
 	oldRegion := f.opt.Region
 	f.opt.Region = region
-	c, _, err := s3Connection(f.ctx, &f.opt, f.srv)
+	c, _, _, err := s3Connection(f.ctx, &f.opt, f.srv)
 	if err != nil {
 		return fmt.Errorf("creating new session failed: %w", err)
 	}
@@ -3828,7 +3858,7 @@ func (f *Fs) Command(ctx context.Context, name string, arg []string, opt map[str
 		if err != nil {
 			return nil, fmt.Errorf("reading config: %w", err)
 		}
-		c, _, err := s3Connection(f.ctx, &newOpt, f.srv)
+		c, _, _, err := s3Connection(f.ctx, &newOpt, f.srv)
 		if err != nil {
 			return nil, fmt.Errorf("updating session: %w", err)
 		}
