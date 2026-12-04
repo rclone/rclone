@@ -307,8 +307,8 @@ func TestAboutCeph(t *testing.T) {
 // all mean no quota → no Total/Free, Used still set.
 func TestAboutCephUnsetQuota(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		quota  string
+		name  string
+		quota string
 	}{
 		{"disabled", `"bucket_quota":{"enabled":false,"max_size":1073741824}`},
 		{"unlimited", `"bucket_quota":{"enabled":true,"max_size":-1}`},
@@ -343,4 +343,50 @@ func TestAboutCephMissingUsage(t *testing.T) {
 	assert.Nil(t, usage.Objects)
 	require.NotNil(t, usage.Total)
 	assert.Equal(t, int64(1073741824), *usage.Total)
+}
+
+// TestAboutSeaweedfs pins: GET /{bucket}?seaweedfs-quota, enabled quota →
+// Total only (no usage API exists).
+func TestAboutSeaweedfs(t *testing.T) {
+	var gotPath, gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		_, _ = w.Write([]byte(`{"quota_size":1073741824,"quota_unit":"B","quota_enabled":true}`))
+	}))
+	defer srv.Close()
+	f := newTestFs(t, "seaweedfs", srv.URL)
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "/b", gotPath)
+	// Go's http server may normalise a valueless query param to "seaweedfs-quota="
+	assert.Contains(t, gotQuery, "seaweedfs-quota")
+	require.NotNil(t, usage.Total)
+	assert.Equal(t, int64(1073741824), *usage.Total)
+	assert.Nil(t, usage.Used)
+	assert.Nil(t, usage.Free)
+}
+
+// TestAboutSeaweedfsQuotaOff pins: quota_enabled=false or quota_size=0 →
+// nothing set.
+func TestAboutSeaweedfsQuotaOff(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"disabled", `{"quota_size":1073741824,"quota_unit":"B","quota_enabled":false}`},
+		{"zero", `{"quota_size":0,"quota_unit":"B","quota_enabled":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			f := newTestFs(t, "seaweedfs", srv.URL)
+			usage, err := f.About(context.Background())
+			require.NoError(t, err)
+			assert.Nil(t, usage.Total)
+			assert.Nil(t, usage.Used)
+			assert.Nil(t, usage.Free)
+		})
+	}
 }
