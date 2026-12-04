@@ -233,8 +233,14 @@ func (dh *diskHandler) ToHandle(f billy.Filesystem, splitPath []string) (fh []by
 	return fh
 }
 
-// Write the fullPath into cachePath returning the possibly updated fh
+// Write the fullPath into cachePath unless it is there already,
+// returning the possibly updated fh
 func (dh *diskHandler) diskCacheWrite(fh []byte, cachePath string, fullPath string) ([]byte, error) {
+	// This runs on every lookup, so skip the write for a handle file
+	// which is already correct.
+	if old, err := os.ReadFile(cachePath); err == nil && string(old) == fullPath {
+		return fh, nil
+	}
 	return fh, os.WriteFile(cachePath, []byte(fullPath), 0600)
 }
 
