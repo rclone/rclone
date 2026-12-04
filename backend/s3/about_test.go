@@ -2,6 +2,7 @@ package s3
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -60,18 +61,6 @@ func TestLoadProviderRustFS(t *testing.T) {
 	p := loadProvider("RustFS")
 	require.NotNil(t, p)
 	assert.Equal(t, "RustFS", p.Name)
-}
-
-// TestAboutDisabledByDefault pins: about="" → Features().About is nil
-// even though the About method exists (Fill detects it, NewFs nils it).
-func TestAboutDisabledByDefault(t *testing.T) {
-	f := &Fs{opt: Options{}}
-	f.features = (&fs.Features{}).Fill(context.Background(), f)
-	assert.NotNil(t, f.features.About, "Fill should detect the About method")
-	if f.opt.About == "" {
-		f.features.About = nil
-	}
-	assert.Nil(t, f.features.About, "about=\"\" must unregister About")
 }
 
 // TestAboutSignAdminRequest pins the SigV4 signing of a GET admin
@@ -389,4 +378,117 @@ func TestAboutSeaweedfsQuotaOff(t *testing.T) {
 			assert.Nil(t, usage.Free)
 		})
 	}
+}
+
+// TestNewFsAbout pins the NewFs wiring for the about option through real
+// NewFs calls: default-off unregistration, auto resolution, fail-fast
+// errors and the bucketless downgrade.
+func TestNewFsAbout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Any S3 endpoint response is fine; NewFs with no_check_bucket
+		// should not need the bucket to exist.
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	newFs := func(t *testing.T, opts, root string) (fs.Fs, error) {
+		return fs.NewFs(ctx, fmt.Sprintf(":s3,provider=Minio,endpoint='%s',access_key_id=key,secret_access_key=secret,force_path_style,no_check_bucket%s:%s", srv.URL, opts, root))
+	}
+
+	t.Run("AboutUnsetByDefault", func(t *testing.T) {
+		f, err := newFs(t, "", "bucket")
+		require.NoError(t, err)
+		assert.Nil(t, f.Features().About, "about unset must leave About unregistered")
+	})
+
+	t.Run("AutoResolvesStyle", func(t *testing.T) {
+		f, err := newFs(t, ",about=auto", "bucket")
+		require.NoError(t, err)
+		require.NotNil(t, f.Features().About, "about=auto with provider=Minio must register About")
+	})
+
+	t.Run("AutoUnmappedProvider", func(t *testing.T) {
+		_, err := fs.NewFs(ctx, fmt.Sprintf(":s3,provider=AWS,about=auto,access_key_id=key,secret_access_key=secret:bucket"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no known usage/quota API")
+	})
+
+	t.Run("BogusStyle", func(t *testing.T) {
+		_, err := newFs(t, ",about=bogus", "bucket")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not one of")
+	})
+
+	t.Run("BucketlessCephDowngrades", func(t *testing.T) {
+		f, err := fs.NewFs(ctx, fmt.Sprintf(":s3,provider=Ceph,endpoint='%s',about=ceph,access_key_id=key,secret_access_key=secret:", srv.URL))
+		require.NoError(t, err)
+		assert.Nil(t, f.Features().About, "bucketless ceph must downgrade and unregister About")
+	})
+
+	t.Run("BucketlessMinioStaysRegistered", func(t *testing.T) {
+		f, err := fs.NewFs(ctx, fmt.Sprintf(":s3,provider=Minio,endpoint='%s',about=auto,access_key_id=key,secret_access_key=secret:", srv.URL))
+		require.NoError(t, err)
+		assert.NotNil(t, f.Features().About, "bucketless minio must keep About (it aggregates)")
+	})
+}
+
+// TestAboutTrailingSlashEndpoint pins: a trailing slash on the endpoint
+// (accepted by the SDK for normal operations) must not produce
+// double-slash admin URLs.
+func TestAboutTrailingSlashEndpoint(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		_, _ = w.Write([]byte(`{"bucket":"b","quota_limit":1073741824,"current_usage":1048576,"remaining_quota":1072693248}`))
+	}))
+	defer srv.Close()
+	f := newTestFs(t, "rustfs", srv.URL+"/")
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "/rustfs/admin/v3/quota-stats/b", gotPath, "double slash in admin path")
+	require.NotNil(t, usage.Total)
+}
+
+// TestAboutMinioOverQuota pins: used > quota → Free unset, not negative.
+func TestAboutMinioOverQuota(t *testing.T) {
+	srv := minioMux(t,
+		`{"objectsTotalSize":3000,"bucketsUsageInfo":{"b":{"size":3000,"objectsCount":30}},"capacity":10000,"freeCapacity":7000}`,
+		`{"size":2000}`, http.StatusOK)
+	f := newTestFs(t, "minio", srv.URL)
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, usage.Total)
+	assert.Equal(t, int64(2000), *usage.Total)
+	require.NotNil(t, usage.Used)
+	assert.Equal(t, int64(3000), *usage.Used)
+	assert.Nil(t, usage.Free, "Free must be unset when usage exceeds the quota, not negative")
+}
+
+// TestAboutMinioLegacyQuotaField pins: older MinIO reports the quota in
+// the deprecated quota field only.
+func TestAboutMinioLegacyQuotaField(t *testing.T) {
+	srv := minioMux(t,
+		`{"objectsTotalSize":1000,"bucketsUsageInfo":{"b":{"size":1000,"objectsCount":10}},"capacity":10000,"freeCapacity":9000}`,
+		`{"quota":2000}`, http.StatusOK)
+	f := newTestFs(t, "minio", srv.URL)
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, usage.Total)
+	assert.Equal(t, int64(2000), *usage.Total, "legacy quota field must be honoured")
+}
+
+// TestAboutCephOverQuota pins: used > quota → Free unset, not negative.
+func TestAboutCephOverQuota(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"bucket":"b","usage":{"rgw.main":{"size":3000,"num_objects":30}},"bucket_quota":{"enabled":true,"max_size":2000}}`))
+	}))
+	defer srv.Close()
+	f := newTestFs(t, "ceph", srv.URL)
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, usage.Total)
+	assert.Equal(t, int64(2000), *usage.Total)
+	require.NotNil(t, usage.Used)
+	assert.Equal(t, int64(3000), *usage.Used)
+	assert.Nil(t, usage.Free, "Free must be unset when usage exceeds the quota, not negative")
 }

@@ -1989,7 +1989,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		if style != "minio" && f.rootBucket == "" {
 			// The quota/usage APIs are per bucket; only the minio style
 			// can aggregate all buckets from the root.
-			fs.Logf(f, "about needs a bucket in the root - disabling")
+			fs.Debugf(f, "about needs a bucket in the root - disabling")
 			style = ""
 		}
 		opt.About = style

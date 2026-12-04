@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -131,6 +132,14 @@ type rustfsQuotaStats struct {
 	UsagePercentage *float64 `json:"usage_percentage"`
 }
 
+// aboutURL joins the endpoint with an admin API path.
+//
+// A trailing slash on the endpoint is accepted by the SDK for normal
+// operations but would produce double-slash admin paths, so it is trimmed.
+func (f *Fs) aboutURL(path string) string {
+	return strings.TrimRight(f.opt.Endpoint, "/") + path
+}
+
 // aboutRustfs queries the RustFS admin quota-stats API for the root bucket.
 //
 // It returns an error if the bucket is not configured or the request fails.
@@ -143,7 +152,7 @@ func (f *Fs) aboutRustfs(ctx context.Context) (*fs.Usage, error) {
 		region = "us-east-1"
 	}
 	var stats rustfsQuotaStats
-	err := f.aboutRequest(ctx, fmt.Sprintf("%s/rustfs/admin/v3/quota-stats/%s", f.opt.Endpoint, f.rootBucket), region, &stats)
+	err := f.aboutRequest(ctx, f.aboutURL(fmt.Sprintf("/rustfs/admin/v3/quota-stats/%s", f.rootBucket)), region, &stats)
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +232,7 @@ type minioBucketQuota struct {
 func (f *Fs) aboutMinio(ctx context.Context) (*fs.Usage, error) {
 	var info minioDataUsageInfo
 	// MinIO's madmin signs admin requests with an empty region.
-	err := f.aboutRequest(ctx, f.opt.Endpoint+"/minio/admin/v3/datausageinfo?capacity=true", "", &info)
+	err := f.aboutRequest(ctx, f.aboutURL("/minio/admin/v3/datausageinfo")+"?capacity=true", "", &info)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +255,7 @@ func (f *Fs) aboutMinio(ctx context.Context) (*fs.Usage, error) {
 	usage.Used = fs.NewUsageValue(int64(bucketUsage.Size))
 	usage.Objects = fs.NewUsageValue(int64(bucketUsage.ObjectsCount))
 	var quota minioBucketQuota
-	err = f.aboutRequest(ctx, f.opt.Endpoint+"/minio/admin/v3/get-bucket-quota?bucket="+url.QueryEscape(f.rootBucket), "", &quota)
+	err = f.aboutRequest(ctx, f.aboutURL("/minio/admin/v3/get-bucket-quota")+"?bucket="+url.QueryEscape(f.rootBucket), "", &quota)
 	if err != nil {
 		if !isIgnorableAboutError(err) {
 			return nil, err
@@ -254,9 +263,16 @@ func (f *Fs) aboutMinio(ctx context.Context) (*fs.Usage, error) {
 		// No permission to read the quota: report cluster numbers instead.
 		fs.Debugf(f, "s3: about: minio: bucket quota unavailable: %v", err)
 	}
-	if quota.Size > 0 {
-		usage.Total = fs.NewUsageValue(int64(quota.Size))
-		usage.Free = fs.NewUsageValue(int64(quota.Size) - int64(bucketUsage.Size))
+	// Older MinIO reports the quota in the deprecated quota field only.
+	quotaSize := quota.Size
+	if quotaSize == 0 {
+		quotaSize = quota.Quota
+	}
+	if quotaSize > 0 {
+		usage.Total = fs.NewUsageValue(int64(quotaSize))
+		if free := int64(quotaSize) - int64(bucketUsage.Size); free > 0 {
+			usage.Free = fs.NewUsageValue(free)
+		}
 	} else {
 		if info.Capacity > 0 {
 			usage.Total = fs.NewUsageValue(int64(info.Capacity))
@@ -312,7 +328,7 @@ func (f *Fs) aboutCeph(ctx context.Context) (*fs.Usage, error) {
 	v.Set("format", "json")
 	// go-ceph signs the admin ops API with region "default".
 	var info cephBucketInfo
-	err := f.aboutRequest(ctx, f.opt.Endpoint+"/admin/bucket?"+v.Encode(), "default", &info)
+	err := f.aboutRequest(ctx, f.aboutURL("/admin/bucket")+"?"+v.Encode(), "default", &info)
 	if err != nil {
 		return nil, err
 	}
@@ -327,7 +343,9 @@ func (f *Fs) aboutCeph(ctx context.Context) (*fs.Usage, error) {
 		info.BucketQuota.MaxSize != nil && *info.BucketQuota.MaxSize > 0 {
 		usage.Total = fs.NewUsageValue(*info.BucketQuota.MaxSize)
 		if usage.Used != nil {
-			usage.Free = fs.NewUsageValue(*info.BucketQuota.MaxSize - *usage.Used)
+			if free := *info.BucketQuota.MaxSize - *usage.Used; free > 0 {
+				usage.Free = fs.NewUsageValue(free)
+			}
 		}
 	}
 	return usage, nil
@@ -355,7 +373,7 @@ func (f *Fs) aboutSeaweedfs(ctx context.Context) (*fs.Usage, error) {
 		region = "us-east-1"
 	}
 	var quota seaweedfsQuota
-	err := f.aboutRequest(ctx, f.opt.Endpoint+"/"+f.rootBucket+"?seaweedfs-quota", region, &quota)
+	err := f.aboutRequest(ctx, f.aboutURL("/"+f.rootBucket)+"?seaweedfs-quota", region, &quota)
 	if err != nil {
 		return nil, err
 	}
