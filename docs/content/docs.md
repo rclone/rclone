@@ -3083,6 +3083,10 @@ just leave the default, let rclone decide, i.e. not use `--fast-list`.
 This sets the IO idle timeout.  If a transfer has started but then
 becomes idle for this long it is considered broken and disconnected.
 
+Retries can make the total transfer time longer than this timeout. See
+[`--low-level-retries`](#low-level-retries-int) and [`--retries`](#retries-int)
+to control how many attempts rclone makes.
+
 The default is `5m`.  Set to `0` to disable.
 
 ### --transfers int
