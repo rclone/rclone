@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -169,6 +170,14 @@ func (p *pipe) Stats() (items int, totalSize int64) {
 	items, totalSize = len(p.queue), p.totalSize
 	p.mu.Unlock()
 	return items, totalSize
+}
+
+// Items returns a copy of the pairs waiting in the pipe, in no
+// particular order
+func (p *pipe) Items() []fs.ObjectPair {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.queue)
 }
 
 // Close the pipe
