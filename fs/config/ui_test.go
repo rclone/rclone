@@ -250,6 +250,71 @@ func TestCreateUpdatePasswordRemote(t *testing.T) {
 	}
 }
 
+func TestCreateUpdatePasswordRemoteContinue(t *testing.T) {
+	ctx := context.Background()
+	defer testConfigFile(t, simpleOptions, "continue.conf")()
+
+	reveal := func(t *testing.T, value string) string {
+		revealed, err := obscure.Reveal(value)
+		require.NoError(t, err, "password %q is not obscured", value)
+		return revealed
+	}
+
+	for _, doObscure := range []bool{false, true} {
+		for _, noObscure := range []bool{false, true} {
+			if doObscure && noObscure {
+				break
+			}
+			t.Run(fmt.Sprintf("doObscure=%v,noObscure=%v", doObscure, noObscure), func(t *testing.T) {
+				_, err := config.CreateRemote(ctx, "test2", "config_test_remote", rc.Params{}, config.UpdateRemoteOpt{})
+				require.NoError(t, err)
+
+				// Answer the "pass" question of the "*all" config
+				setPass := func(result string) string {
+					_, err := config.UpdateRemote(ctx, "test2", rc.Params{}, config.UpdateRemoteOpt{
+						Obscure:   doObscure,
+						NoObscure: noObscure,
+						Continue:  true,
+						State:     "*all-set,1,false",
+						Result:    result,
+					})
+					require.NoError(t, err)
+					return config.GetValue("test2", "pass")
+				}
+
+				checkPass := func(wantPw string) {
+					gotPw := setPass(wantPw)
+					if !noObscure {
+						gotPw = reveal(t, gotPw)
+					}
+					assert.Equal(t, wantPw, gotPw)
+				}
+
+				checkPass("potato")
+				// A clear password which looks like an obscured one
+				checkPass(obscure.MustObscure("potato2"))
+
+				// Answering with the default offered, which is the
+				// stored value, keeps it as it is
+				stored := config.GetValue("test2", "pass")
+				out, err := config.UpdateRemote(ctx, "test2", rc.Params{}, config.UpdateRemoteOpt{
+					NonInteractive: true,
+					State:          "*all,1,false",
+				})
+				require.NoError(t, err)
+				require.NotNil(t, out.Option)
+				assert.Equal(t, "*all-set,1,false", out.State)
+				assert.Equal(t, stored, fmt.Sprint(out.Option.Default))
+				assert.Equal(t, stored, setPass(stored))
+
+				checkPass("potato3")
+
+				assert.Equal(t, "", setPass(""))
+			})
+		}
+	}
+}
+
 func TestUnsetRemote(t *testing.T) {
 	ctx := context.Background()
 	defer testConfigFile(t, simpleOptions, "unset.conf")()
