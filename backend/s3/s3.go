@@ -990,6 +990,35 @@ and doesn't implement Legal Hold via the S3 API).
 `,
 			Default:  fs.Tristate{},
 			Advanced: true,
+		}, {
+			Name: "about",
+			Help: `Query bucket usage and quota via the provider's admin API for rclone about and mount statfs (df).
+
+Leave empty (the default) to disable. The usage query is sent to the same
+endpoint with the same credentials as normal S3 operations, but requires
+elevated permissions on some providers.
+
+The reported values come from server-side background statistics (scanner
+or metering), so they can lag behind recent writes and are cached by the
+VFS for --dir-cache-time (5m by default).`,
+			Default:  "",
+			Advanced: true,
+			Examples: []fs.OptionExample{{
+				Value: "auto",
+				Help:  "Select the style from the provider (RustFS, Minio, Ceph, SeaweedFS).",
+			}, {
+				Value: "rustfs",
+				Help:  "RustFS admin API GET /rustfs/admin/v3/quota-stats/{bucket}.",
+			}, {
+				Value: "minio",
+				Help:  "MinIO admin API datausageinfo and get-bucket-quota.",
+			}, {
+				Value: "ceph",
+				Help:  "Ceph RGW admin ops API GET /admin/bucket?stats=true (requires buckets=read caps).",
+			}, {
+				Value: "seaweedfs",
+				Help:  "SeaweedFS S3 API GET /{bucket}?seaweedfs-quota (usage is not exposed, only quota).",
+			}},
 		},
 		}}))
 }
@@ -1179,6 +1208,7 @@ type Options struct {
 	BucketObjectLockEnabled     bool                 `config:"bucket_object_lock_enabled"`
 	ObjectLockSetAfterUpload    bool                 `config:"object_lock_set_after_upload"`
 	ObjectLockSupported         fs.Tristate          `config:"object_lock_supported"`
+	About                       string               `config:"about"`
 }
 
 // Fs represents a remote s3 server

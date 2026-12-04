@@ -1,0 +1,10 @@
+name: RustFS
+description: RustFS Object Storage
+region: {}
+endpoint: {}
+location_constraint: {}
+acl: {}
+bucket_acl: true
+quirks:
+  force_path_style: true
+  use_already_exists: false
