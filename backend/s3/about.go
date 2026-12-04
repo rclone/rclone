@@ -6,9 +6,11 @@ package s3
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -19,6 +21,24 @@ import (
 // emptyPayloadSHA256 is the SHA-256 of an empty body, used as the
 // payload hash when signing admin GET requests.
 const emptyPayloadSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// aboutHTTPError is a non-200 response from an admin API call.
+type aboutHTTPError struct {
+	url    string
+	status string
+	code   int
+	body   string
+}
+
+// Error implements the error interface.
+func (e *aboutHTTPError) Error() string {
+	return fmt.Sprintf("s3: about: %s: %s: %s", e.url, e.status, e.body)
+}
+
+// HTTPStatusCode makes the status available for error classification.
+func (e *aboutHTTPError) HTTPStatusCode() int {
+	return e.code
+}
 
 // signAdminRequest signs req with AWS SigV4 for an admin API call,
 // using the service "s3" and the given region.
@@ -161,7 +181,7 @@ func (f *Fs) aboutRequest(ctx context.Context, url, region string, out any) erro
 		defer fs.CheckClose(resp.Body, &err)
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			err = fmt.Errorf("s3: about: %s: %s: %s", req.URL.Redacted(), resp.Status, string(body))
+			err = &aboutHTTPError{url: req.URL.Redacted(), status: resp.Status, code: resp.StatusCode, body: string(body)}
 			return f.shouldRetry(ctx, err)
 		}
 		err = json.NewDecoder(resp.Body).Decode(out)
@@ -172,9 +192,92 @@ func (f *Fs) aboutRequest(ctx context.Context, url, region string, out any) erro
 	})
 }
 
-// aboutMinio queries the MinIO admin datausageinfo and get-bucket-quota APIs.
+// minioBucketUsageInfo is the per-bucket entry of datausageinfo.
+type minioBucketUsageInfo struct {
+	Size         uint64 `json:"size"`
+	ObjectsCount uint64 `json:"objectsCount"`
+}
+
+// minioDataUsageInfo is the response of GET /minio/admin/v3/datausageinfo?capacity=true.
+type minioDataUsageInfo struct {
+	ObjectsTotalSize uint64                          `json:"objectsTotalSize"`
+	ObjectsCount     uint64                          `json:"objectsCount"`
+	BucketsCount     uint64                          `json:"bucketsCount"`
+	BucketsUsageInfo map[string]minioBucketUsageInfo `json:"bucketsUsageInfo"`
+	Capacity         uint64                          `json:"capacity"`
+	FreeCapacity     uint64                          `json:"freeCapacity"`
+}
+
+// minioBucketQuota is the response of GET /minio/admin/v3/get-bucket-quota?bucket={bucket}.
+// Size 0 means no quota.
+type minioBucketQuota struct {
+	Quota uint64 `json:"quota"`
+	Size  uint64 `json:"size"`
+}
+
+// aboutMinio queries the MinIO admin datausageinfo API and, when a bucket
+// is configured, the bucket quota API.
+//
+// With a quota set the usage is reported against the quota; otherwise
+// against the cluster capacity.
 func (f *Fs) aboutMinio(ctx context.Context) (*fs.Usage, error) {
-	return nil, fs.ErrorNotImplemented
+	var info minioDataUsageInfo
+	// MinIO's madmin signs admin requests with an empty region.
+	err := f.aboutRequest(ctx, f.opt.Endpoint+"/minio/admin/v3/datausageinfo?capacity=true", "", &info)
+	if err != nil {
+		return nil, err
+	}
+	usage := &fs.Usage{}
+	if f.rootBucket == "" {
+		usage.Used = fs.NewUsageValue(int64(info.ObjectsTotalSize))
+		usage.Objects = fs.NewUsageValue(int64(info.ObjectsCount))
+		if info.Capacity > 0 {
+			usage.Total = fs.NewUsageValue(int64(info.Capacity))
+		}
+		if info.FreeCapacity > 0 {
+			usage.Free = fs.NewUsageValue(int64(info.FreeCapacity))
+		}
+		return usage, nil
+	}
+	bucketUsage, ok := info.BucketsUsageInfo[f.rootBucket]
+	if !ok {
+		return nil, fmt.Errorf("s3: about: minio: bucket %q missing from datausageinfo", f.rootBucket)
+	}
+	usage.Used = fs.NewUsageValue(int64(bucketUsage.Size))
+	usage.Objects = fs.NewUsageValue(int64(bucketUsage.ObjectsCount))
+	var quota minioBucketQuota
+	err = f.aboutRequest(ctx, f.opt.Endpoint+"/minio/admin/v3/get-bucket-quota?bucket="+url.QueryEscape(f.rootBucket), "", &quota)
+	if err != nil {
+		if !isIgnorableAboutError(err) {
+			return nil, err
+		}
+		// No permission to read the quota: report cluster numbers instead.
+		fs.Debugf(f, "s3: about: minio: bucket quota unavailable: %v", err)
+	}
+	if quota.Size > 0 {
+		usage.Total = fs.NewUsageValue(int64(quota.Size))
+		usage.Free = fs.NewUsageValue(int64(quota.Size) - int64(bucketUsage.Size))
+	} else {
+		if info.Capacity > 0 {
+			usage.Total = fs.NewUsageValue(int64(info.Capacity))
+		}
+		if info.FreeCapacity > 0 {
+			usage.Free = fs.NewUsageValue(int64(info.FreeCapacity))
+		}
+	}
+	return usage, nil
+}
+
+// isIgnorableAboutError reports whether err is an About failure that
+// only degrades the result (missing permission or missing endpoint)
+// rather than making the whole query fail.
+func isIgnorableAboutError(err error) bool {
+	var httpErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpErr) {
+		code := httpErr.HTTPStatusCode()
+		return code == http.StatusForbidden || code == http.StatusNotFound
+	}
+	return false
 }
 
 // aboutCeph queries the Ceph RGW admin ops bucket info API.

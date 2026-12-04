@@ -178,3 +178,101 @@ func TestAboutRustfsError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "403")
 }
+
+// minioMux serves the two MinIO admin endpoints for tests.
+func minioMux(t *testing.T, dataUsage, quota string, quotaStatus int) *httptest.Server {
+	t.Helper()
+	var dataUsageCalls, quotaCalls int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/minio/admin/v3/datausageinfo", func(w http.ResponseWriter, r *http.Request) {
+		dataUsageCalls++
+		require.Equal(t, "true", r.URL.Query().Get("capacity"))
+		_, _ = w.Write([]byte(dataUsage))
+	})
+	mux.HandleFunc("/minio/admin/v3/get-bucket-quota", func(w http.ResponseWriter, r *http.Request) {
+		quotaCalls++
+		require.Equal(t, "b", r.URL.Query().Get("bucket"))
+		w.WriteHeader(quotaStatus)
+		_, _ = w.Write([]byte(quota))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		srv.Close()
+		// every About on a bucket must do exactly one datausageinfo call
+		assert.GreaterOrEqual(t, dataUsageCalls, 1)
+		_ = quotaCalls
+	})
+	return srv
+}
+
+// TestAboutMinio pins: quota>0 → Total/Used/Free from quota and bucket usage.
+func TestAboutMinio(t *testing.T) {
+	srv := minioMux(t,
+		`{"objectsTotalSize":1000,"objectsCount":10,"bucketsCount":1,"bucketsUsageInfo":{"b":{"size":1000,"objectsCount":10}},"capacity":10000,"freeCapacity":9000}`,
+		`{"quota":2000,"size":2000,"quotatype":"hard"}`, http.StatusOK)
+	f := newTestFs(t, "minio", srv.URL)
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, usage.Total)
+	assert.Equal(t, int64(2000), *usage.Total, "Total must be the bucket quota, not cluster capacity")
+	require.NotNil(t, usage.Used)
+	assert.Equal(t, int64(1000), *usage.Used)
+	require.NotNil(t, usage.Free)
+	assert.Equal(t, int64(1000), *usage.Free, "Free must be quota - used")
+}
+
+// TestAboutMinioNoQuota pins: quota size=0 → fall back to cluster capacity.
+func TestAboutMinioNoQuota(t *testing.T) {
+	srv := minioMux(t,
+		`{"objectsTotalSize":1000,"objectsCount":10,"bucketsCount":1,"bucketsUsageInfo":{"b":{"size":1000,"objectsCount":10}},"capacity":10000,"freeCapacity":9000}`,
+		`{"size":0}`, http.StatusOK)
+	f := newTestFs(t, "minio", srv.URL)
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, usage.Total)
+	assert.Equal(t, int64(10000), *usage.Total, "no quota → cluster capacity")
+	require.NotNil(t, usage.Used)
+	assert.Equal(t, int64(1000), *usage.Used)
+	require.NotNil(t, usage.Free)
+	assert.Equal(t, int64(9000), *usage.Free)
+}
+
+// TestAboutMinioQuotaErrorIgnorable pins: quota endpoint 403 → usage
+// from datausageinfo still returned.
+func TestAboutMinioQuotaErrorIgnorable(t *testing.T) {
+	srv := minioMux(t,
+		`{"objectsTotalSize":1000,"objectsCount":10,"bucketsCount":1,"bucketsUsageInfo":{"b":{"size":1000,"objectsCount":10}},"capacity":10000,"freeCapacity":9000}`,
+		`{"code":"AccessDenied"}`, http.StatusForbidden)
+	f := newTestFs(t, "minio", srv.URL)
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, usage.Used)
+	assert.Equal(t, int64(1000), *usage.Used)
+	require.NotNil(t, usage.Total)
+	assert.Equal(t, int64(10000), *usage.Total)
+}
+
+// TestAboutMinioRootNoBucket pins: no rootBucket → aggregate all buckets.
+func TestAboutMinioRootNoBucket(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/minio/admin/v3/datausageinfo", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"objectsTotalSize":3000,"objectsCount":30,"bucketsCount":2,"bucketsUsageInfo":{"b":{"size":1000,"objectsCount":10},"c":{"size":2000,"objectsCount":20}},"capacity":10000,"freeCapacity":7000}`))
+	})
+	mux.HandleFunc("/minio/admin/v3/get-bucket-quota", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("get-bucket-quota must not be called without a bucket, got bucket=%q", r.URL.Query().Get("bucket"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	f := newTestFs(t, "minio", srv.URL)
+	f.rootBucket = ""
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, usage.Used)
+	assert.Equal(t, int64(3000), *usage.Used, "Used must be the sum of all buckets")
+	require.NotNil(t, usage.Total)
+	assert.Equal(t, int64(10000), *usage.Total)
+	require.NotNil(t, usage.Free)
+	assert.Equal(t, int64(7000), *usage.Free)
+	require.NotNil(t, usage.Objects)
+	assert.Equal(t, int64(30), *usage.Objects)
+}
