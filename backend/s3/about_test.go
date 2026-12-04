@@ -127,4 +127,54 @@ func serverClient() *http.Client {
 	return &http.Client{}
 }
 
-var _ = httptest.NewServer // keep import for later tasks
+// TestAboutRustfs pins: single GET /rustfs/admin/v3/quota-stats/{bucket},
+// response→Usage mapping, SigV4 headers on the wire.
+func TestAboutRustfs(t *testing.T) {
+	var gotPath, gotAuth, gotSha string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotAuth, gotSha = r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("X-Amz-Content-Sha256")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"bucket":"b","quota_limit":1073741824,"current_usage":1048576,"remaining_quota":1072693248,"usage_percentage":0.09765625}`))
+	}))
+	defer srv.Close()
+
+	f := newTestFs(t, "rustfs", srv.URL)
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "/rustfs/admin/v3/quota-stats/b", gotPath)
+	assert.True(t, strings.HasPrefix(gotAuth, "AWS4-HMAC-SHA256 "), "Authorization %q is not SigV4", gotAuth)
+	assert.Equal(t, emptyPayloadSHA256, gotSha)
+	require.NotNil(t, usage.Total)
+	assert.Equal(t, int64(1073741824), *usage.Total)
+	require.NotNil(t, usage.Used)
+	assert.Equal(t, int64(1048576), *usage.Used)
+	require.NotNil(t, usage.Free)
+	assert.Equal(t, int64(1072693248), *usage.Free)
+}
+
+// TestAboutRustfsNullUsage pins: null fields (scanner not run yet, quota
+// not set) must not become 0 - they stay unset.
+func TestAboutRustfsNullUsage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"bucket":"b","quota_limit":null,"current_usage":null,"remaining_quota":null}`))
+	}))
+	defer srv.Close()
+	f := newTestFs(t, "rustfs", srv.URL)
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	assert.Nil(t, usage.Total)
+	assert.Nil(t, usage.Used)
+	assert.Nil(t, usage.Free)
+}
+
+// TestAboutRustfsError pins: non-200 → error with status.
+func TestAboutRustfsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"code":"AccessDenied"}`, http.StatusForbidden)
+	}))
+	defer srv.Close()
+	f := newTestFs(t, "rustfs", srv.URL)
+	_, err := f.About(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "403")
+}
