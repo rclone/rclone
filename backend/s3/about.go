@@ -5,7 +5,9 @@ package s3
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -99,9 +101,75 @@ func (f *Fs) aboutDo(ctx context.Context, style string) (*fs.Usage, error) {
 	}
 }
 
-// aboutRustfs queries the RustFS admin quota-stats API.
+// rustfsQuotaStats is the response of GET /rustfs/admin/v3/quota-stats/{bucket}.
+// All fields are null when the quota is not set or usage is not yet computed.
+type rustfsQuotaStats struct {
+	Bucket          string   `json:"bucket"`
+	QuotaLimit      *uint64  `json:"quota_limit"`
+	CurrentUsage    *uint64  `json:"current_usage"`
+	RemainingQuota  *uint64  `json:"remaining_quota"`
+	UsagePercentage *float64 `json:"usage_percentage"`
+}
+
+// aboutRustfs queries the RustFS admin quota-stats API for the root bucket.
+//
+// It returns an error if the bucket is not configured or the request fails.
 func (f *Fs) aboutRustfs(ctx context.Context) (*fs.Usage, error) {
-	return nil, fs.ErrorNotImplemented
+	if f.rootBucket == "" {
+		return nil, fmt.Errorf("s3: about: rustfs requires a bucket in the root")
+	}
+	region := f.opt.Region
+	if region == "" {
+		region = "us-east-1"
+	}
+	var stats rustfsQuotaStats
+	err := f.aboutRequest(ctx, fmt.Sprintf("%s/rustfs/admin/v3/quota-stats/%s", f.opt.Endpoint, f.rootBucket), region, &stats)
+	if err != nil {
+		return nil, err
+	}
+	usage := &fs.Usage{}
+	if stats.QuotaLimit != nil {
+		usage.Total = fs.NewUsageValue(int64(*stats.QuotaLimit))
+	}
+	if stats.CurrentUsage != nil {
+		usage.Used = fs.NewUsageValue(int64(*stats.CurrentUsage))
+	}
+	if stats.RemainingQuota != nil {
+		usage.Free = fs.NewUsageValue(int64(*stats.RemainingQuota))
+	}
+	return usage, nil
+}
+
+// aboutRequest signs and sends an admin GET request and decodes the JSON
+// response into out.
+//
+// It retries with the Fs pacer on retryable errors.
+func (f *Fs) aboutRequest(ctx context.Context, url, region string, out any) error {
+	return f.pacer.Call(func() (bool, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return false, err
+		}
+		err = signAdminRequest(ctx, f.creds, req, region)
+		if err != nil {
+			return false, err
+		}
+		resp, err := f.srv.Do(req)
+		if err != nil {
+			return f.shouldRetry(ctx, err)
+		}
+		defer fs.CheckClose(resp.Body, &err)
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			err = fmt.Errorf("s3: about: %s: %s: %s", req.URL.Redacted(), resp.Status, string(body))
+			return f.shouldRetry(ctx, err)
+		}
+		err = json.NewDecoder(resp.Body).Decode(out)
+		if err != nil {
+			return f.shouldRetry(ctx, err)
+		}
+		return false, nil
+	})
 }
 
 // aboutMinio queries the MinIO admin datausageinfo and get-bucket-quota APIs.
