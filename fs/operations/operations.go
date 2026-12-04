@@ -2113,6 +2113,13 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 		return errors.New("can't use --no-check-dest with --immutable")
 	}
 	logger, usingLogger := GetLogger(ctx)
+	opCtx := ctx
+	if transform.Transforming(ctx) {
+		dstFileName = transform.Path(ctx, dstFileName, false)
+		var opCI *fs.ConfigInfo
+		opCtx, opCI = fs.AddConfig(ctx)
+		opCI.NameTransform = nil
+	}
 	dstFilePath := path.Join(fdst.Root(), dstFileName)
 	srcFilePath := path.Join(fsrc.Root(), srcFileName)
 	if fdst.Name() == fsrc.Name() && dstFilePath == srcFilePath && !allowOverlap {
@@ -2159,7 +2166,7 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 		defer func() {
 			tr.Done(ctx, err)
 		}()
-		_, err = MoveCaseInsensitive(ctx, fdst, fsrc, dstFileName, srcFileName, cp, srcObj)
+		_, err = MoveCaseInsensitive(opCtx, fdst, fsrc, dstFileName, srcFileName, cp, srcObj)
 		return err
 	}
 
@@ -2212,7 +2219,7 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 			dstObj = nil
 		}
 
-		_, err = Op(ctx, fdst, dstObj, dstFileName, srcObj)
+		_, err = Op(opCtx, fdst, dstObj, dstFileName, srcObj)
 	} else if !cp {
 		if ci.IgnoreExisting {
 			fs.DebugfCtx(ctx, srcObj, "Not removing source file as destination file exists and --ignore-existing is set")
