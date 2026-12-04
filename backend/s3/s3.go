@@ -1213,22 +1213,22 @@ type Options struct {
 
 // Fs represents a remote s3 server
 type Fs struct {
-	name           string          // the name of the remote
-	root           string          // root of the bucket - ignore all objects above this
-	opt            Options         // parsed options
-	ci             *fs.ConfigInfo  // global config
-	ctx            context.Context // global context for reading config
-	features       *fs.Features    // optional features
-	c              *s3.Client      // the connection to the s3 server
-	rootBucket     string          // bucket part of root (if any)
-	rootDirectory  string          // directory part of root (if any)
-	cache          *bucket.Cache   // cache for bucket creation status
-	pacer          *fs.Pacer       // To pace the API calls
-	srv            *http.Client    // a plain http client
-	srvRest        *rest.Client    // the rest connection to the server
+	name           string                  // the name of the remote
+	root           string                  // root of the bucket - ignore all objects above this
+	opt            Options                 // parsed options
+	ci             *fs.ConfigInfo          // global config
+	ctx            context.Context         // global context for reading config
+	features       *fs.Features            // optional features
+	c              *s3.Client              // the connection to the s3 server
+	rootBucket     string                  // bucket part of root (if any)
+	rootDirectory  string                  // directory part of root (if any)
+	cache          *bucket.Cache           // cache for bucket creation status
+	pacer          *fs.Pacer               // To pace the API calls
+	srv            *http.Client            // a plain http client
+	srvRest        *rest.Client            // the rest connection to the server
 	creds          aws.CredentialsProvider // credentials for signing admin API requests
-	etagIsNotMD5   bool            // if set ETags are not MD5s
-	hashes         hash.Set        // the hashes we support
+	etagIsNotMD5   bool                    // if set ETags are not MD5s
+	hashes         hash.Set                // the hashes we support
 	versioningMu   sync.Mutex
 	versioning     fs.Tristate // if set bucket is using versions
 	warnCompressed sync.Once   // warn once about compressed files

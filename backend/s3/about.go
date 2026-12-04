@@ -333,7 +333,38 @@ func (f *Fs) aboutCeph(ctx context.Context) (*fs.Usage, error) {
 	return usage, nil
 }
 
+// seaweedfsQuota is the response of GET /{bucket}?seaweedfs-quota.
+// The GET always reports quota_unit "B" (absolute bytes) and quota_size
+// 0 when no quota is set.
+type seaweedfsQuota struct {
+	QuotaSize    int64  `json:"quota_size"`
+	QuotaUnit    string `json:"quota_unit"`
+	QuotaEnabled bool   `json:"quota_enabled"`
+}
+
 // aboutSeaweedfs queries the SeaweedFS S3 bucket quota API.
+//
+// SeaweedFS does not expose bucket usage over HTTP, so only the quota
+// (Total) is reported when enabled.
 func (f *Fs) aboutSeaweedfs(ctx context.Context) (*fs.Usage, error) {
-	return nil, fs.ErrorNotImplemented
+	if f.rootBucket == "" {
+		return nil, fmt.Errorf("s3: about: seaweedfs requires a bucket in the root")
+	}
+	region := f.opt.Region
+	if region == "" {
+		region = "us-east-1"
+	}
+	var quota seaweedfsQuota
+	err := f.aboutRequest(ctx, f.opt.Endpoint+"/"+f.rootBucket+"?seaweedfs-quota", region, &quota)
+	if err != nil {
+		return nil, err
+	}
+	usage := &fs.Usage{}
+	if quota.QuotaEnabled && quota.QuotaSize > 0 {
+		if quota.QuotaUnit != "" && quota.QuotaUnit != "B" {
+			return nil, fmt.Errorf("s3: about: seaweedfs: unexpected quota_unit %q", quota.QuotaUnit)
+		}
+		usage.Total = fs.NewUsageValue(quota.QuotaSize)
+	}
+	return usage, nil
 }
