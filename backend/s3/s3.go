@@ -990,6 +990,24 @@ and doesn't implement Legal Hold via the S3 API).
 `,
 			Default:  fs.Tristate{},
 			Advanced: true,
+		}, {
+			Name: "list_restore_status",
+			Help: `Whether to read the restore status of archived objects in listings.
+
+This should be true, false or left unset to use the default for the provider.
+
+If set, listings ask for the restore status of objects in the GLACIER
+and DEEP_ARCHIVE storage classes, and the x-amz-restore header of HEAD
+responses is used the same way. Opening an object which the listing or
+HEAD showed is not restored then fails straight away with "restore
+first", without sending a GET request which would be refused (and
+billed).
+
+Set to false for providers which reject the
+x-amz-optional-object-attributes header in listings.
+`,
+			Default:  fs.Tristate{},
+			Advanced: true,
 		},
 		}}))
 }
@@ -1179,6 +1197,7 @@ type Options struct {
 	BucketObjectLockEnabled     bool                 `config:"bucket_object_lock_enabled"`
 	ObjectLockSetAfterUpload    bool                 `config:"object_lock_set_after_upload"`
 	ObjectLockSupported         fs.Tristate          `config:"object_lock_supported"`
+	ListRestoreStatus           fs.Tristate          `config:"list_restore_status"`
 }
 
 // Fs represents a remote s3 server
@@ -1221,6 +1240,7 @@ type Object struct {
 
 	// Metadata as pointers to strings as they often won't be present
 	storageClass       *string // e.g. GLACIER
+	notRestored        bool    // set if a listing or HEAD showed the object is archived and not restored
 	cacheControl       *string // Cache-Control: header
 	contentDisposition *string // Content-Disposition: header
 	contentEncoding    *string // Content-Encoding: header
@@ -1828,6 +1848,7 @@ func setQuirks(opt *Options, provider *Provider) {
 	set(&opt.SignAcceptEncoding, true, provider.Quirks.SignAcceptEncoding)
 	set(&opt.ObjectLockSupported, true, provider.Quirks.ObjectLockSupported)
 	set(&opt.ListVersionsOldestFirst, false, provider.Quirks.ListVersionsOldestFirst)
+	set(&opt.ListRestoreStatus, false, provider.Quirks.ListRestoreStatus)
 }
 
 // setRoot changes the root of the Fs
@@ -1925,6 +1946,8 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		f.etagIsNotMD5 = true
 		// The normal API doesn't work for creating directory buckets, so don't try
 		f.opt.NoCheckBucket = true
+		// Directory buckets don't support optional object attributes in listings
+		f.opt.ListRestoreStatus.Value = false
 	}
 	for _, hashName := range opt.Hashes {
 		var ht hash.Type
@@ -2126,6 +2149,8 @@ func (f *Fs) newObjectWithInfo(ctx context.Context, remote string, info *types.O
 		o.setMD5FromEtag(deref(info.ETag))
 		o.bytes = deref(info.Size)
 		o.storageClass = stringClone(string(info.StorageClass))
+		o.notRestored = f.opt.ListRestoreStatus.Value && isArchiveStorageClass(string(info.StorageClass)) &&
+			(info.RestoreStatus == nil || deref(info.RestoreStatus.IsRestoreInProgress))
 		o.versionID = stringClonePointer(versionID)
 		// If is delete marker, show that metadata has been read as there is none to read
 		if info.Size == isDeleteMarker {
@@ -2547,7 +2572,7 @@ func (f *Fs) list(ctx context.Context, opt listOpt, fn listFn) error {
 		Prefix:    &opt.directory,
 		MaxKeys:   &f.opt.ListChunk,
 	}
-	if opt.restoreStatus {
+	if opt.restoreStatus || f.opt.ListRestoreStatus.Value {
 		req.OptionalObjectAttributes = []types.OptionalObjectAttributes{types.OptionalObjectAttributesRestoreStatus}
 	}
 	if f.opt.RequesterPays {
@@ -4375,6 +4400,8 @@ func (o *Object) setMetaData(resp *s3.HeadObjectOutput) {
 
 	// Set system metadata
 	o.storageClass = stringClone(string(resp.StorageClass))
+	o.notRestored = o.fs.opt.ListRestoreStatus.Value && isArchiveStorageClass(string(resp.StorageClass)) &&
+		(resp.Restore == nil || strings.Contains(*resp.Restore, `ongoing-request="true"`))
 	o.cacheControl = stringClonePointer(resp.CacheControl)
 	o.contentDisposition = stringClonePointer(resp.ContentDisposition)
 	o.contentEncoding = stringClonePointer(removeAWSChunked(resp.ContentEncoding))
@@ -4573,12 +4600,29 @@ func (f *Fs) acceptEncoding() (APIOptions []func(*middleware.Stack) error) {
 	return APIOptions
 }
 
+// isArchiveStorageClass returns true for storage classes which must
+// be restored before the object can be read
+func isArchiveStorageClass(storageClass string) bool {
+	return storageClass == "GLACIER" || storageClass == "DEEP_ARCHIVE"
+}
+
+// restoreFirstError is returned when reading an archived object which
+// hasn't been restored
+func restoreFirstError(storageClass, bucket, bucketPath string) error {
+	return fmt.Errorf("Object in %s, restore first: bucket=%q, key=%q", storageClass, bucket, bucketPath)
+}
+
 // Open an object for read
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.ReadCloser, err error) {
 	bucket, bucketPath := o.split()
 
 	if o.fs.opt.DownloadURL != "" {
 		return o.downloadFromURL(ctx, bucketPath, options...)
+	}
+
+	// Don't send a GET which S3 will refuse (and bill for)
+	if o.notRestored {
+		return nil, restoreFirstError(deref(o.storageClass), bucket, bucketPath)
 	}
 
 	req := s3.GetObjectInput{
@@ -4641,7 +4685,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 			} else if o.storageClass != nil && *o.storageClass != "" {
 				storageClass = *o.storageClass
 			}
-			return nil, fmt.Errorf("Object in %s, restore first: bucket=%q, key=%q", storageClass, bucket, bucketPath)
+			return nil, restoreFirstError(storageClass, bucket, bucketPath)
 		}
 	}
 	if err != nil {
