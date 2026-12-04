@@ -41,6 +41,7 @@ docs = [
     "cloudinary.md",
     "sharefile.md",
     "crypt.md",
+    "cryptomator.md",
     "compress.md",
     "combine.md",
     "doi.md",
