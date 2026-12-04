@@ -5,9 +5,11 @@ package nfs
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/object"
@@ -169,6 +171,34 @@ func TestCache(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Check the disk cache leaves a correct handle file alone and repairs a damaged one
+func TestDiskCacheWrite(t *testing.T) {
+	h := &Handler{
+		vfs:     vfs.New(context.Background(), object.MemoryFs, nil),
+		billyFS: &FS{},
+	}
+	h.opt.HandleCacheDir = t.TempDir()
+	dh, err := newDiskHandler(h)
+	require.NoError(t, err)
+
+	splitPath := []string{"dir", "file"}
+	fh := dh.ToHandle(h.billyFS, splitPath)
+	cachePath := dh.handleToPath(fh)
+
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	require.NoError(t, os.Chtimes(cachePath, old, old))
+	assert.Equal(t, fh, dh.ToHandle(h.billyFS, splitPath))
+	fi, err := os.Stat(cachePath)
+	require.NoError(t, err)
+	assert.True(t, fi.ModTime().Equal(old), "handle file was rewritten")
+
+	require.NoError(t, os.Truncate(cachePath, 0))
+	assert.Equal(t, fh, dh.ToHandle(h.billyFS, splitPath))
+	_, gotPath, err := dh.FromHandle(fh)
+	require.NoError(t, err)
+	assert.Equal(t, splitPath, gotPath)
 }
 
 // Check that a file accessed via a root mount and via a subpath mount
