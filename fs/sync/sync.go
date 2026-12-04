@@ -896,6 +896,17 @@ func (s *syncCopyMove) run() error {
 	return s.currentError()
 }
 
+// SrcListError records that listing the source directory dir failed.
+// The destination directory modtime is left unchanged.
+func (s *syncCopyMove) SrcListError(dir string) {
+	if !s.setDirModTime || !s.setDirModTimeAfter {
+		return
+	}
+	s.setDirModTimeMu.Lock()
+	delete(s.modifiedDirs, dir)
+	s.setDirModTimeMu.Unlock()
+}
+
 // DstOnly have an object which is in the destination only
 func (s *syncCopyMove) DstOnly(dst fs.DirEntry) (recurse bool) {
 	if s.deleteMode == fs.DeleteModeOff {
