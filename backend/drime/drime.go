@@ -213,6 +213,7 @@ type Object struct {
 	mimeType string    // mime type of the object
 	url      string    // where to download this object
 	sha256   string    // SHA-256 of the object if known
+	noSHA256 bool      // set if Drime failed to compute the SHA-256
 }
 
 // ------------------------------------------------------------
@@ -1514,11 +1515,12 @@ func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
 	if t != hash.SHA256 {
 		return "", hash.ErrUnsupported
 	}
-	if o.sha256 == "" && o.id != "" {
+	if o.sha256 == "" && o.id != "" && !o.noSHA256 {
 		sum, err := o.serverHash(ctx, noHash)
 		if err != nil {
-			// e.g. no permission to verify the file
-			fs.Debugf(o, "Failed to read hash: %v", err)
+			// e.g. no permission to verify the file or it is too big
+			fs.Infof(o, "Drime couldn't compute the SHA-256: %v", err)
+			o.noSHA256 = true
 			return "", nil
 		}
 		o.sha256 = sum
@@ -1528,41 +1530,34 @@ func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
 
 // noHash is sent to verify-integrity to make Drime compute and record
 // the hash of a file when the expected value isn't known.
-const noHash = "0000000000000000000000000000000000000000000000000000000000000000"
-
-// hashTries is how many times to ask Drime for the hash of a file.
 //
-// Drime replies only after reading the whole file and its gateway cuts
-// the request off after about two minutes, which abandons the hashing.
-// The first read after an upload is the slowest so it is worth asking
-// again, but very large files never finish.
-const hashTries = 3
+// This relies on Drime recording the hash it computed even though it
+// doesn't match, which isn't documented. If Drime stops doing that the
+// hash is still returned but every call makes Drime read the whole file.
+//
+// FIXME use an API which computes and records the hash if Drime adds one
+const noHash = "0000000000000000000000000000000000000000000000000000000000000000"
 
 // serverHash makes Drime compare its stored data with sum and returns
 // the SHA-256 Drime computed, which it also records on the file.
+//
+// Drime replies only after reading the whole file and its gateway cuts
+// the request off after about two minutes, which abandons the hashing,
+// so this fails for very large files.
 func (o *Object) serverHash(ctx context.Context, sum string) (string, error) {
 	var resp api.VerifyIntegrityResponse
 	opts := rest.Opts{
 		Method: "POST",
 		Path:   "/file-entries/" + o.id + "/verify-integrity",
 	}
-	var err error
-	for try := 1; try <= hashTries; try++ {
-		retry := false
-		err = o.fs.pacer.CallNoRetry(func() (bool, error) {
-			res, err := o.fs.srv.CallJSON(ctx, &opts, &api.VerifyIntegrityRequest{SHA256: sum}, &resp)
-			retry, err = shouldRetry(ctx, res, err)
-			return false, err
-		})
-		if err == nil {
-			return strings.ToLower(resp.ServerHash), nil
-		}
-		if !retry {
-			break
-		}
-		fs.Debugf(o, "Hashing on Drime failed (try %d/%d): %v", try, hashTries, err)
+	err := o.fs.pacer.CallNoRetry(func() (bool, error) {
+		res, err := o.fs.srv.CallJSON(ctx, &opts, &api.VerifyIntegrityRequest{SHA256: sum}, &resp)
+		return shouldRetry(ctx, res, err)
+	})
+	if err != nil {
+		return "", err
 	}
-	return "", err
+	return strings.ToLower(resp.ServerHash), nil
 }
 
 // Size returns the size of an object in bytes
@@ -1760,7 +1755,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 }
 
 // finishUpload sets the metadata from the upload response and then asks
-// Drime to verify the stored bytes against the source SHA-256.
+// Drime to hash the stored bytes so the caller can check the upload.
 //
 // A hash supplied by the client at upload time is stored without being
 // checked, so it is not sent. Verifying instead makes the server hash
@@ -1781,18 +1776,15 @@ func (o *Object) finishUpload(ctx context.Context, info *api.Item, src fs.Object
 		return nil
 	}
 	serverSum, err := o.serverHash(ctx, sum)
+	o.noSHA256 = err != nil
 	if err != nil {
-		// e.g. no permission to verify the file
-		fs.Debugf(o, "Failed to verify upload: %v", err)
+		// e.g. the file is too big for Drime to hash
+		fs.Logf(o, "Upload not verified as Drime couldn't compute the SHA-256: %v", err)
 		return nil
 	}
-	if serverSum != sum {
-		if rmErr := o.Remove(ctx); rmErr != nil {
-			fs.Errorf(o, "Failed to remove corrupted upload: %v", rmErr)
-		}
-		return fmt.Errorf("corrupted on transfer: SHA-256 differ src %q vs dst %q", sum, serverSum)
+	if serverSum != "" {
+		o.sha256 = serverSum
 	}
-	o.sha256 = sum
 	return nil
 }
 
