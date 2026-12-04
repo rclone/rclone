@@ -220,7 +220,8 @@ func (n *Node) Opendir(ctx context.Context) syscall.Errno {
 var _ = (fusefs.NodeOpendirer)((*Node)(nil))
 
 type dirStream struct {
-	nodes []os.FileInfo
+	dir   *vfs.Dir
+	nodes vfs.Nodes
 	i     int
 }
 
@@ -279,12 +280,16 @@ func (ds *dirStream) Close() {
 // continuation. Handling only offset 0 made go-fuse return ENOTSUP for those
 // resumes, so any listing spanning more than one readdir batch failed over NFS.
 //
-// dirStream is a snapshot taken at Readdir time and go-fuse assigns each entry
-// a sequential offset in Next() order (the entry yielded at index i carries
-// offset i+1), so repositioning to off means the next entry is the one at
-// index off. Values past the end clamp to EOF via HasNext.
-// See: https://github.com/hanwen/go-fuse/issues/549
+// A rewind starts a new listing through the VFS directory cache. Nonzero
+// offsets resume the same snapshot so directory cookies stay meaningful.
 func (ds *dirStream) Seekdir(_ context.Context, off uint64) syscall.Errno {
+	if off == 0 {
+		nodes, err := ds.dir.ReadDirAll()
+		if err != nil {
+			return translateError(err)
+		}
+		ds.nodes = nodes
+	}
 	ds.i = int(off)
 	return 0
 }
@@ -305,26 +310,15 @@ var _ fusefs.FileSeekdirer = (*dirStream)(nil)
 // static in-memory file systems need not implement NodeReaddirer.
 func (n *Node) Readdir(ctx context.Context) (ds fusefs.DirStream, errno syscall.Errno) {
 	defer log.Trace(n, "")("ds=%v, errno=%v", &ds, &errno)
-	if !n.node.IsDir() {
+	dir, ok := n.node.(*vfs.Dir)
+	if !ok {
 		return nil, syscall.ENOTDIR
 	}
-	fh, err := n.node.Open(os.O_RDONLY)
-	if err != nil {
-		return nil, translateError(err)
+	stream := &dirStream{dir: dir}
+	if errno := stream.Seekdir(ctx, 0); errno != 0 {
+		return nil, errno
 	}
-	defer func() {
-		closeErr := fh.Close()
-		if errno == 0 && closeErr != nil {
-			errno = translateError(closeErr)
-		}
-	}()
-	items, err := fh.Readdir(-1)
-	if err != nil {
-		return nil, translateError(err)
-	}
-	return &dirStream{
-		nodes: items,
-	}, 0
+	return stream, 0
 }
 
 var _ = (fusefs.NodeReaddirer)((*Node)(nil))
