@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -275,4 +276,71 @@ func TestAboutMinioRootNoBucket(t *testing.T) {
 	assert.Equal(t, int64(7000), *usage.Free)
 	require.NotNil(t, usage.Objects)
 	assert.Equal(t, int64(30), *usage.Objects)
+}
+
+// TestAboutCeph pins: single GET /admin/bucket?bucket=X&stats=true&format=json,
+// rgw.main usage + enabled quota → all fields.
+func TestAboutCeph(t *testing.T) {
+	var gotQuery url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Query()
+		_, _ = w.Write([]byte(`{"bucket":"b","usage":{"rgw.main":{"size":1048576,"num_objects":42}},"bucket_quota":{"enabled":true,"max_size":1073741824}}`))
+	}))
+	defer srv.Close()
+	f := newTestFs(t, "ceph", srv.URL)
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "b", gotQuery.Get("bucket"))
+	assert.Equal(t, "true", gotQuery.Get("stats"))
+	assert.Equal(t, "json", gotQuery.Get("format"))
+	require.NotNil(t, usage.Used)
+	assert.Equal(t, int64(1048576), *usage.Used)
+	require.NotNil(t, usage.Objects)
+	assert.Equal(t, int64(42), *usage.Objects)
+	require.NotNil(t, usage.Total)
+	assert.Equal(t, int64(1073741824), *usage.Total)
+	require.NotNil(t, usage.Free)
+	assert.Equal(t, int64(1072693248), *usage.Free)
+}
+
+// TestAboutCephUnsetQuota pins: enabled=false, max_size=-1 and max_size=0
+// all mean no quota → no Total/Free, Used still set.
+func TestAboutCephUnsetQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		quota  string
+	}{
+		{"disabled", `"bucket_quota":{"enabled":false,"max_size":1073741824}`},
+		{"unlimited", `"bucket_quota":{"enabled":true,"max_size":-1}`},
+		{"zero", `"bucket_quota":{"enabled":true,"max_size":0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"bucket":"b","usage":{"rgw.main":{"size":1048576,"num_objects":42}},` + tc.quota + `}`))
+			}))
+			defer srv.Close()
+			f := newTestFs(t, "ceph", srv.URL)
+			usage, err := f.About(context.Background())
+			require.NoError(t, err)
+			assert.Nil(t, usage.Total, "%s: Total must be unset", tc.name)
+			assert.Nil(t, usage.Free, "%s: Free must be unset", tc.name)
+			require.NotNil(t, usage.Used)
+			assert.Equal(t, int64(1048576), *usage.Used)
+		})
+	}
+}
+
+// TestAboutCephMissingUsage pins: usage.rgw.main missing → no Used/Objects.
+func TestAboutCephMissingUsage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"bucket":"b","usage":{},"bucket_quota":{"enabled":true,"max_size":1073741824}}`))
+	}))
+	defer srv.Close()
+	f := newTestFs(t, "ceph", srv.URL)
+	usage, err := f.About(context.Background())
+	require.NoError(t, err)
+	assert.Nil(t, usage.Used)
+	assert.Nil(t, usage.Objects)
+	require.NotNil(t, usage.Total)
+	assert.Equal(t, int64(1073741824), *usage.Total)
 }

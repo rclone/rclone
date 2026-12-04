@@ -280,9 +280,57 @@ func isIgnorableAboutError(err error) bool {
 	return false
 }
 
-// aboutCeph queries the Ceph RGW admin ops bucket info API.
+// cephRgwUsage is the usage entry of a Ceph RGW bucket info response.
+type cephRgwUsage struct {
+	Size       uint64  `json:"size"`
+	NumObjects *uint64 `json:"num_objects"`
+}
+
+// cephQuotaSpec is the bucket_quota field of a Ceph RGW bucket info response.
+// max_size < 0 or enabled false means no quota.
+type cephQuotaSpec struct {
+	Enabled *bool  `json:"enabled"`
+	MaxSize *int64 `json:"max_size"`
+}
+
+// cephBucketInfo is the response of GET /admin/bucket?bucket={bucket}&stats=true.
+type cephBucketInfo struct {
+	Usage       map[string]cephRgwUsage `json:"usage"`
+	BucketQuota cephQuotaSpec           `json:"bucket_quota"`
+}
+
+// aboutCeph queries the Ceph RGW admin ops API for bucket stats and quota.
+//
+// It requires a bucket in the root and a user with buckets=read caps.
 func (f *Fs) aboutCeph(ctx context.Context) (*fs.Usage, error) {
-	return nil, fs.ErrorNotImplemented
+	if f.rootBucket == "" {
+		return nil, fmt.Errorf("s3: about: ceph requires a bucket in the root")
+	}
+	v := url.Values{}
+	v.Set("bucket", f.rootBucket)
+	v.Set("stats", "true")
+	v.Set("format", "json")
+	// go-ceph signs the admin ops API with region "default".
+	var info cephBucketInfo
+	err := f.aboutRequest(ctx, f.opt.Endpoint+"/admin/bucket?"+v.Encode(), "default", &info)
+	if err != nil {
+		return nil, err
+	}
+	usage := &fs.Usage{}
+	if rgwMain, ok := info.Usage["rgw.main"]; ok {
+		usage.Used = fs.NewUsageValue(int64(rgwMain.Size))
+		if rgwMain.NumObjects != nil {
+			usage.Objects = fs.NewUsageValue(int64(*rgwMain.NumObjects))
+		}
+	}
+	if info.BucketQuota.Enabled != nil && *info.BucketQuota.Enabled &&
+		info.BucketQuota.MaxSize != nil && *info.BucketQuota.MaxSize > 0 {
+		usage.Total = fs.NewUsageValue(*info.BucketQuota.MaxSize)
+		if usage.Used != nil {
+			usage.Free = fs.NewUsageValue(*info.BucketQuota.MaxSize - *usage.Used)
+		}
+	}
+	return usage, nil
 }
 
 // aboutSeaweedfs queries the SeaweedFS S3 bucket quota API.
