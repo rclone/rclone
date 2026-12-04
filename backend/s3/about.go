@@ -248,12 +248,15 @@ func (f *Fs) aboutMinio(ctx context.Context) (*fs.Usage, error) {
 		}
 		return usage, nil
 	}
-	bucketUsage, ok := info.BucketsUsageInfo[f.rootBucket]
-	if !ok {
-		return nil, fmt.Errorf("s3: about: minio: bucket %q missing from datausageinfo", f.rootBucket)
+	bucketUsage, bucketKnown := info.BucketsUsageInfo[f.rootBucket]
+	if !bucketKnown {
+		// A bucket the usage scanner has not reported yet (e.g. freshly
+		// created): its usage is unknown, not zero.
+		fs.Debugf(f, "s3: about: minio: bucket %q missing from datausageinfo", f.rootBucket)
+	} else {
+		usage.Used = fs.NewUsageValue(int64(bucketUsage.Size))
+		usage.Objects = fs.NewUsageValue(int64(bucketUsage.ObjectsCount))
 	}
-	usage.Used = fs.NewUsageValue(int64(bucketUsage.Size))
-	usage.Objects = fs.NewUsageValue(int64(bucketUsage.ObjectsCount))
 	var quota minioBucketQuota
 	err = f.aboutRequest(ctx, f.aboutURL("/minio/admin/v3/get-bucket-quota")+"?bucket="+url.QueryEscape(f.rootBucket), "", &quota)
 	if err != nil {
@@ -270,8 +273,10 @@ func (f *Fs) aboutMinio(ctx context.Context) (*fs.Usage, error) {
 	}
 	if quotaSize > 0 {
 		usage.Total = fs.NewUsageValue(int64(quotaSize))
-		if free := int64(quotaSize) - int64(bucketUsage.Size); free > 0 {
-			usage.Free = fs.NewUsageValue(free)
+		if bucketKnown {
+			if free := int64(quotaSize) - int64(bucketUsage.Size); free > 0 {
+				usage.Free = fs.NewUsageValue(free)
+			}
 		}
 	} else {
 		if info.Capacity > 0 {

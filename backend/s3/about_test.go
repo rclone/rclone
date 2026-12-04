@@ -492,3 +492,34 @@ func TestAboutCephOverQuota(t *testing.T) {
 	assert.Equal(t, int64(3000), *usage.Used)
 	assert.Nil(t, usage.Free, "Free must be unset when usage exceeds the quota, not negative")
 }
+
+// TestAboutMinioBucketNotScanned pins: a bucket missing from
+// datausageinfo (freshly created, scanner has not run yet) must
+// degrade to quota/cluster numbers with Used unknown, not error.
+func TestAboutMinioBucketNotScanned(t *testing.T) {
+	t.Run("WithQuota", func(t *testing.T) {
+		srv := minioMux(t,
+			`{"objectsTotalSize":1000,"bucketsUsageInfo":{},"capacity":10000,"freeCapacity":9000}`,
+			`{"size":5368709120}`, http.StatusOK)
+		f := newTestFs(t, "minio", srv.URL)
+		usage, err := f.About(context.Background())
+		require.NoError(t, err)
+		require.NotNil(t, usage.Total)
+		assert.Equal(t, int64(5368709120), *usage.Total, "quota must still be reported")
+		assert.Nil(t, usage.Used, "usage unknown, must not be zero")
+		assert.Nil(t, usage.Free, "free unknown, must not be faked")
+	})
+	t.Run("NoQuota", func(t *testing.T) {
+		srv := minioMux(t,
+			`{"objectsTotalSize":1000,"bucketsUsageInfo":{},"capacity":10000,"freeCapacity":9000}`,
+			`{"size":0}`, http.StatusOK)
+		f := newTestFs(t, "minio", srv.URL)
+		usage, err := f.About(context.Background())
+		require.NoError(t, err)
+		require.NotNil(t, usage.Total)
+		assert.Equal(t, int64(10000), *usage.Total, "cluster capacity fallback")
+		require.NotNil(t, usage.Free)
+		assert.Equal(t, int64(9000), *usage.Free)
+		assert.Nil(t, usage.Used, "usage unknown, must not be zero")
+	})
+}
