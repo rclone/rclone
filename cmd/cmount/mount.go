@@ -104,6 +104,10 @@ func mountOptions(VFS *vfs.VFS, device string, mountpoint string, opt *mountlib.
 	return options
 }
 
+// unmountWaitTimeout is how long to wait for FUSE to finish
+// unmounting after a signal has been received
+const unmountWaitTimeout = 10 * time.Second
+
 // waitFor runs fn() until it returns true or the timeout expires
 func waitFor(fn func() bool) (ok bool) {
 	const totalWait = 10 * time.Second
@@ -149,7 +153,9 @@ func mount(VFS *vfs.VFS, mountPath string, opt *mountlib.Options) (<-chan error,
 
 	// Serve the mount point in the background returning error to errChan
 	errChan := make(chan error, 1)
+	mountDone := make(chan struct{}) // closed when host.Mount returns
 	go func() {
+		defer close(mountDone)
 		defer func() {
 			if r := recover(); r != nil {
 				err := fmt.Errorf("mount failed: %v", r)
@@ -181,6 +187,18 @@ func mount(VFS *vfs.VFS, mountPath string, opt *mountlib.Options) (<-chan error,
 		} else {
 			fs.Debugf(nil, "Calling host.Unmount")
 			umountOK = host.Unmount()
+		}
+		if runtime.GOOS == "darwin" && atexit.Signalled() {
+			// cgofuse unmounts the file system when it receives a signal. If
+			// we exit before that has finished the kernel waits for the reply
+			// to FUSE_DESTROY until --daemon-timeout expires, so wait for it.
+			fs.Debugf(nil, "Waiting for FUSE to finish unmounting")
+			select {
+			case <-mountDone:
+				fs.Debugf(nil, "FUSE finished unmounting")
+			case <-time.After(unmountWaitTimeout):
+				fs.Errorf(nil, "Timed out after %v waiting for FUSE to finish unmounting - continuing anyway", unmountWaitTimeout)
+			}
 		}
 		if umountOK {
 			fs.Debugf(nil, "Unmounted successfully")
