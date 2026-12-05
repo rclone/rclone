@@ -158,10 +158,15 @@ func newOptions() []fs.Option {
 		Name:     "directory_markers",
 		Default:  false,
 		Advanced: true,
-		Help: `Upload an empty object with a trailing slash when a new directory is created
+		Help: `Store directory markers to preserve empty directories and their modification times.
 
-Empty folders are unsupported for bucket based remotes, this option creates an empty
-object ending with "/", to persist the folder.
+Rclone represents a directory with a zero-byte object whose name ends in "/".
+When copying or syncing a directory tree, use --create-empty-src-dirs to
+include empty directories.
+
+Rclone can preserve source directory modification times in marker metadata.
+With --use-server-modtime, rclone reports the marker object's OCI
+modification time instead of the stored source time.
 `,
 	}, {
 		Name: "upload_cutoff",
