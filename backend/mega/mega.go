@@ -73,9 +73,10 @@ func init() {
 			Required:   true,
 			IsPassword: true,
 		}, {
-			Name:     "2fa",
-			Help:     `The 2FA code of your MEGA account if the account is set up with one`,
-			Required: false,
+			Name:      "2fa",
+			Help:      `The 2FA code of your MEGA account if the account is set up with one`,
+			Required:  false,
+			Sensitive: true,
 		}, {
 			Name:      sessionIDConfigKey,
 			Help:      "Session (internal use only)",
