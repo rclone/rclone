@@ -3548,7 +3548,7 @@ It returns a list of status dictionaries:
 Usage examples:
 
 ` + "```console" + `
-rclone backend list-multipart s3:bucket/path/to/object
+rclone backend list-multipart-uploads s3:bucket/path/to/object
 ` + "```" + `
 
 It returns a dictionary of buckets with values as lists of unfinished
