@@ -117,6 +117,9 @@ func UploadMultipart(ctx context.Context, src fs.ObjectInfo, in io.Reader, opt U
 		off += n
 		g.Go(func() (err error) {
 			defer free()
+			if gCtx.Err() != nil || failed.Load() {
+				return nil
+			}
 			fs.Debugf(src, "multipart upload: starting chunk %d size %v offset %v/%v", partNum, fs.SizeSuffix(n), fs.SizeSuffix(partOff), fs.SizeSuffix(size))
 			_, err = chunkWriter.WriteChunk(partCtx, int(partNum), rw)
 			if err != nil {

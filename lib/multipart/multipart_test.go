@@ -213,4 +213,70 @@ func TestUploadMultipartLeavePartsOnError(t *testing.T) {
 		assert.False(t, writer.aborted)
 		assert.False(t, writer.closed)
 	})
+
+	t.Run("does not start chunk upload that finishes buffering after another part failed", func(t *testing.T) {
+		ctx := context.Background()
+		terminalErr := errors.New("terminal part error")
+		chunk1Reading := make(chan struct{})
+		releaseChunk1Read := make(chan struct{})
+		chunk0Failed := make(chan struct{})
+
+		writer := &testChunkWriter{
+			leavePartsOnError: true,
+			concurrency:       2,
+			chunkSize:         4,
+			writeFn: func(ctx context.Context, chunk int) (int64, error) {
+				if chunk == 0 {
+					<-chunk1Reading
+					close(chunk0Failed)
+					return 0, terminalErr
+				}
+				return 4, nil
+			},
+		}
+
+		// Custom reader: serves first 4 bytes cleanly, then blocks on second 4-byte read until released.
+		readCalls := 0
+		reader := &gatedReader{
+			data: payload,
+			onRead: func(call int) {
+				if call == 2 {
+					close(chunk1Reading)
+					<-releaseChunk1Read
+				}
+			},
+			calls: &readCalls,
+		}
+
+		go func() {
+			<-chunk0Failed
+			time.Sleep(50 * time.Millisecond)
+			close(releaseChunk1Read)
+		}()
+
+		src := mockobject.New("file.bin").WithContent(payload, mockobject.SeekModeNone)
+		_, err := UploadMultipart(ctx, src, reader, UploadMultipartOptions{Open: writer})
+		require.ErrorIs(t, err, terminalErr)
+		assert.Equal(t, []int{0}, writer.started)
+	})
+}
+
+type gatedReader struct {
+	data   []byte
+	pos    int
+	calls  *int
+	onRead func(call int)
+}
+
+func (r *gatedReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	*r.calls++
+	if r.onRead != nil {
+		r.onRead(*r.calls)
+	}
+	n := copy(p, r.data[r.pos:min(r.pos+4, len(r.data))])
+	r.pos += n
+	return n, nil
 }
