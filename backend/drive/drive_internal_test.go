@@ -964,3 +964,19 @@ func TestRefillListRInputSendsQueuedDirectory(t *testing.T) {
 	require.Equal(t, listREntry{id: "folder", path: "folder"}, got)
 	wg.Done()
 }
+
+// TestChangeNotifyRunnerKeepsPageTokenOnError checks that a failed
+// changes.list call returns the page token it was given, so the next poll
+// resumes from there instead of starting again from a fresh token and
+// losing the changes in between.
+func TestChangeNotifyRunnerKeepsPageTokenOnError(t *testing.T) {
+	f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"code":400,"message":"bad request"}}`)
+	}))
+	f.dirCache = dircache.New("", "root-id", f)
+	nextPageToken, err := f.changeNotifyRunner(context.Background(), func(string, fs.EntryType) {}, "page-token")
+	require.Error(t, err)
+	assert.Equal(t, "page-token", nextPageToken)
+}
