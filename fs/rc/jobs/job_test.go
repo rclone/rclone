@@ -572,6 +572,9 @@ func TestRcJobStatus(t *testing.T) {
 	assert.Equal(t, "", out["error"])
 	assert.Equal(t, false, out["finished"])
 	assert.Equal(t, false, out["success"])
+	progress, ok := out["progress"].(rc.Params)
+	require.True(t, ok, "running job should report progress")
+	assert.Contains(t, progress, "bytes")
 
 	in = rc.Params{"jobid": 123123123}
 	_, err = call.Fn(context.Background(), in)
