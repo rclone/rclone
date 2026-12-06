@@ -701,7 +701,11 @@ func TestConfigAndFilter(t *testing.T) {
 	newTestProxy := func(ctx context.Context) *Proxy {
 		opt := Opt
 		opt.AuthProxy = "go run proxy_code.go " + root
-		p := New(ctx, &opt, &vfscommon.Opt)
+		// --vfs-case-insensitive defaults to true on Windows and macOS which
+		// would hide whether IgnoreCaseSync from _config reached the VFS
+		vfsOpt := vfscommon.Opt
+		vfsOpt.CaseInsensitive = false
+		p := New(ctx, &opt, &vfsOpt)
 		t.Cleanup(p.Shutdown)
 		return p
 	}
