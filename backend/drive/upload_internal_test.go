@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -122,6 +123,32 @@ func TestResumableUploadMultiChunkFullCommit(t *testing.T) {
 	_, err := rx.Upload(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, content, received)
+}
+
+func TestResumableUploadPartialRoundsExhausted(t *testing.T) {
+	content := bytes.Repeat([]byte("x"), 3001)
+	var calls atomic.Int32
+	var ranges []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		n := int(calls.Add(1))
+		ranges = append(ranges, r.Header.Get("Content-Range"))
+		w.Header().Set("Range", "bytes=0-"+strconv.Itoa(n-1))
+		w.WriteHeader(statusResumeIncomplete)
+	}))
+	defer server.Close()
+
+	f := &Fs{pacer: fs.NewPacer(context.Background(), pacer.NewGoogleDrive()), client: server.Client()}
+	f.opt.ChunkSize = 3000
+	rx := &resumableUpload{f: f, remote: "remote", URI: server.URL, Media: bytes.NewReader(content),
+		MediaType: "application/octet-stream", ContentLength: int64(len(content))}
+
+	_, err := rx.Upload(context.Background())
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "not fully committed")
+	assert.True(t, fserrors.IsRetryError(err))
+	assert.Equal(t, int32(maxPartialRounds+1), calls.Load())
+	assert.NotContains(t, ranges, "bytes 3000-3000/3001", "must not start next chunk before current chunk committed")
 }
 
 func TestParseCommitted(t *testing.T) {

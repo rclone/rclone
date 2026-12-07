@@ -245,6 +245,9 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
 				err = fserrors.RetryErrorf("drive: resumable upload made no progress at byte %d", committed)
 			}
 		}
+		if err == nil && StatusCode == statusResumeIncomplete && rx.committed >= 0 && rx.committed < start+reqSize {
+			err = fserrors.RetryErrorf("drive: resumable upload: chunk at %d not fully committed after %d attempts", start, maxPartialRounds+1)
+		}
 		closeErr := rw.Close()
 		if err != nil {
 			return nil, err
