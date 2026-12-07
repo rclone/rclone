@@ -75,8 +75,10 @@ func rcLog(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	logRing.mu.Lock()
 	defer logRing.mu.Unlock()
 	first := max(int64(1), logRing.next-logRingSize)
-	dropped := since+1 < first
-	from := max(since+1, first)
+	dropped := since < first-1
+	fromSeq := max(since, first-1)
+	fromSeq = min(fromSeq, logRing.next-1)
+	from := fromSeq + 1
 	lines := make([]logLine, 0, logRing.next-from)
 	for seq := from; seq < logRing.next; seq++ {
 		lines = append(lines, logRing.lines[seq%logRingSize])
