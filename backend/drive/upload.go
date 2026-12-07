@@ -245,8 +245,17 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
 				err = fserrors.RetryErrorf("drive: resumable upload made no progress at byte %d", committed)
 			}
 		}
-		if err == nil && StatusCode == statusResumeIncomplete && rx.committed >= 0 && rx.committed < start+reqSize {
-			err = fserrors.RetryErrorf("drive: resumable upload: chunk at %d not fully committed after %d attempts", start, maxPartialRounds+1)
+		if err == nil && StatusCode == statusResumeIncomplete && rx.committed >= 0 {
+			committed := rx.committed
+			chunkEnd := start + reqSize
+			switch {
+			case committed < start:
+				err = fmt.Errorf("drive: resumable upload: server committed %d bytes, before chunk start %d", committed, start)
+			case committed > chunkEnd:
+				err = fmt.Errorf("drive: resumable upload: server committed %d bytes, beyond chunk end %d", committed, chunkEnd)
+			case committed < chunkEnd:
+				err = fserrors.RetryErrorf("drive: resumable upload: chunk at %d not fully committed after %d attempts", start, maxPartialRounds+1)
+			}
 		}
 		closeErr := rw.Close()
 		if err != nil {
@@ -285,7 +294,8 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
 }
 
 // maxPartialRounds limits how many times the rest of a partly committed
-// chunk is resent before giving up.
+// chunk is resent before giving up. Slow but steady progress is not enough;
+// the chunk must be fully committed within these resends.
 const maxPartialRounds = 5
 
 // parseCommitted returns the number of bytes the server has committed
@@ -313,6 +323,7 @@ type offsetReadSeeker struct {
 func (o *offsetReadSeeker) Read(p []byte) (int, error) { return o.rs.Read(p) }
 
 func (o *offsetReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	// Only io.SeekStart is supported; currently callers only use Seek(0, io.SeekStart).
 	if whence == io.SeekStart {
 		offset += o.off
 	}
