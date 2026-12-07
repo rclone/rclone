@@ -674,6 +674,54 @@ system service ensures that it is run at startup even if the user it is running 
 has no active session. Running rclone as a user service ensures that it only
 starts after the configured user has logged into the system.
 
+#### Suspend with mounts running as user services {#linux-suspend}
+
+On laptops, an `rclone mount` running as a systemd **user** service can stop
+the system from suspending. Since version 256, systemd freezes `user.slice`
+before it suspends, and that includes the rclone process. If another program
+(a file indexer, a file manager, ...) accesses the mount at that moment, it
+waits for an answer the frozen rclone cannot give, and the kernel cannot
+freeze that program either. The suspend is aborted and retried for as long as
+the lid stays closed. The journal then shows messages like these:
+
+```text
+systemd-sleep: Failed to freeze unit 'user.slice': Connection timed out
+kernel: Freezing user space processes failed after 20.002 seconds (1 tasks refusing to freeze, wq_busy=0):
+kernel:  request_wait_answer+0xe2/0x2f0 [fuse]
+systemd-sleep: Failed to put system to sleep. System resumed again: Device or resource busy
+```
+
+To avoid this, stop the mounts before the system goes to sleep and start them
+again when it wakes up. This system unit does that for the user services
+`rclone-a.service` and `rclone-b.service` of the user `USER`:
+
+```ini
+# /etc/systemd/system/rclone-sleep.service
+[Unit]
+Description=Stop rclone mounts before sleep, start them again after resume
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=30
+ExecStart=/usr/bin/systemctl --user --machine=USER@.host stop rclone-a.service rclone-b.service
+ExecStop=/usr/bin/systemctl --user --machine=USER@.host start --no-block rclone-a.service rclone-b.service
+
+[Install]
+WantedBy=sleep.target
+```
+
+Enable it with `systemctl enable rclone-sleep.service`. The unit is started
+before `sleep.target` is reached, which stops the mounts, and it is stopped
+when the system resumes, which starts them again.
+
+When a mount service is stopped, rclone may exit with status 143 (terminated
+by `SIGTERM`), which systemd reports as a failure. This is harmless, and
+adding `SuccessExitStatus=143` to the `[Service]` section of the mount
+services avoids it.
+
 #### Run periodically from cron
 
 To run a periodic command, such as a copy/sync, you can set up a cron job.
