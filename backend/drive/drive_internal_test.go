@@ -966,17 +966,36 @@ func TestRefillListRInputSendsQueuedDirectory(t *testing.T) {
 }
 
 // TestChangeNotifyRunnerKeepsPageTokenOnError checks that a failed
-// changes.list call returns the page token it was given, so the next poll
-// resumes from there instead of starting again from a fresh token and
+// changes.list call returns the token of the page which failed, so the next
+// poll resumes from there instead of starting again from a fresh token and
 // losing the changes in between.
 func TestChangeNotifyRunnerKeepsPageTokenOnError(t *testing.T) {
-	f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"error":{"code":400,"message":"bad request"}}`)
-	}))
-	f.dirCache = dircache.New("", "root-id", f)
-	nextPageToken, err := f.changeNotifyRunner(context.Background(), func(string, fs.EntryType) {}, "page-token")
-	require.Error(t, err)
-	assert.Equal(t, "page-token", nextPageToken)
+	for _, test := range []struct {
+		name    string
+		failOn  string // page token whose request fails
+		wantTok string
+	}{
+		{name: "first page fails", failOn: "page-1", wantTok: "page-1"},
+		{name: "later page fails", failOn: "page-2", wantTok: "page-2"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var tokens []string
+			f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				token := r.URL.Query().Get("pageToken")
+				tokens = append(tokens, token)
+				w.Header().Set("Content-Type", "application/json")
+				if token == test.failOn {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":{"code":400,"message":"bad request"}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"changes":[],"nextPageToken":"page-2"}`)
+			}))
+			f.dirCache = dircache.New("", "root-id", f)
+			nextPageToken, err := f.changeNotifyRunner(context.Background(), func(string, fs.EntryType) {}, "page-1")
+			require.Error(t, err)
+			assert.Equal(t, test.wantTok, nextPageToken)
+			assert.Equal(t, test.failOn, tokens[len(tokens)-1], "the failing request should be the last one made")
+		})
+	}
 }
