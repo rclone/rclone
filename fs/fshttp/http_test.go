@@ -9,12 +9,15 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -422,4 +425,125 @@ type closeRecorder struct {
 func (c *closeRecorder) Close() error {
 	c.closed = true
 	return nil
+}
+
+func TestHTTP2HealthCheckConfig(t *testing.T) {
+	ctx, ci := fs.AddConfig(context.Background())
+
+	var enabled *http.HTTP2Config
+	NewTransportCustom(ctx, func(tr *http.Transport) {
+		enabled = tr.HTTP2
+	})
+	require.NotNil(t, enabled)
+	assert.Equal(t, 30*time.Second, enabled.SendPingTimeout)
+	assert.Equal(t, 15*time.Second, enabled.PingTimeout)
+
+	ci.DisableHTTP2 = true
+	var disabled *http.HTTP2Config
+	NewTransportCustom(ctx, func(tr *http.Transport) {
+		disabled = tr.HTTP2
+	})
+	if disabled != nil {
+		assert.Zero(t, disabled.SendPingTimeout)
+		assert.Zero(t, disabled.PingTimeout)
+	}
+}
+
+type blackholeConn struct {
+	net.Conn
+	stall  atomic.Bool
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (b *blackholeConn) Read(p []byte) (int, error) {
+	if b.stall.Load() {
+		<-b.closed
+		return 0, net.ErrClosed
+	}
+	return b.Conn.Read(p)
+}
+
+func (b *blackholeConn) Write(p []byte) (int, error) {
+	if b.stall.Load() {
+		return len(p), nil
+	}
+	return b.Conn.Write(p)
+}
+
+func (b *blackholeConn) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return b.Conn.Close()
+}
+
+func TestHTTP2BlackholedConnClosesViaPing(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	var (
+		mu        sync.Mutex
+		firstConn *blackholeConn
+		dials     atomic.Int32
+	)
+
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.Timeout = fs.Duration(5 * time.Second)
+
+	tr := NewTransportCustom(ctx, func(h *http.Transport) {
+		require.NotNil(t, h.HTTP2)
+		h.HTTP2.SendPingTimeout = 50 * time.Millisecond
+		h.HTTP2.PingTimeout = 100 * time.Millisecond
+		h.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+		origDial := h.DialContext
+		h.DialContext = func(dctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := origDial(dctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			if dials.Add(1) == 1 {
+				bc := &blackholeConn{Conn: c, closed: make(chan struct{})}
+				mu.Lock()
+				firstConn = bc
+				mu.Unlock()
+				return bc, nil
+			}
+			return c, nil
+		}
+	})
+	client := &http.Client{Transport: tr}
+
+	// First request establishes the pooled HTTP/2 connection.
+	resp, err := client.Get(srv.URL)
+	require.NoError(t, err)
+	assert.Equal(t, 2, resp.ProtoMajor)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	// Blackhole the first connection to simulate a silent route/VPN change.
+	mu.Lock()
+	require.NotNil(t, firstConn)
+	firstConn.stall.Store(true)
+	mu.Unlock()
+
+	// Next request must fail via HTTP/2 PING timeout well before the 5s ResponseHeaderTimeout.
+	start := time.Now()
+	resp, err = client.Get(srv.URL)
+	elapsed := time.Since(start)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	assert.Error(t, err)
+	assert.Less(t, elapsed, 2*time.Second, "expected PING timeout to close dead HTTP/2 connection quickly")
+
+	// Subsequent request should dial a fresh HTTP/2 connection and succeed.
+	resp, err = client.Get(srv.URL)
+	require.NoError(t, err)
+	assert.Equal(t, 2, resp.ProtoMajor)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	assert.GreaterOrEqual(t, dials.Load(), int32(2))
 }
