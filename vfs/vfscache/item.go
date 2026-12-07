@@ -12,6 +12,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/lib/file"
 	"github.com/rclone/rclone/lib/ranges"
@@ -60,6 +61,7 @@ type Item struct {
 	mu              sync.Mutex               // protect the variables
 	cond            sync.Cond                // synchronize with cache cleaner
 	name            string                   // name in the VFS
+	renameSeq       uint64                   // incremented on each rename to detect concurrent renames
 	opens           int                      // number of times file is open
 	downloaders     *downloaders.Downloaders // a record of the downloaders in action - may be nil
 	o               fs.Object                // object we are caching - may be nil
@@ -635,6 +637,88 @@ func unlockMutexForCall(mu *sync.Mutex, f func()) {
 	f()
 }
 
+const maxStoreRenameRetries = 10
+
+func sameRemoteObject(a, b fs.Object) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if aID, ok := a.(fs.IDer); ok {
+		if bID, ok := b.(fs.IDer); ok {
+			idA, idB := aID.ID(), bID.ID()
+			if idA != "" && idB != "" {
+				return idA == idB
+			}
+		}
+	}
+	return a.Remote() == b.Remote()
+}
+
+// removeStaleUpload removes an object uploaded under an old name after a
+// concurrent rename or remove, avoiding deletion if the old object is now the
+// item's current object or if a newer file has taken over the old name.
+//
+// Must not be called with item.mu held.
+func (item *Item) removeStaleUpload(ctx context.Context, name string, staleObj, curObj fs.Object) {
+	if staleObj == nil || ctx.Err() != nil {
+		return
+	}
+	if sameRemoteObject(staleObj, curObj) {
+		return
+	}
+	if item.c.nameReused(name, item) {
+		fs.Debugf(name, "vfs cache: keeping remote object at old name after rename as name is reused in cache")
+		return
+	}
+	// Verify the remote object at the old name still matches our upload
+	// before deleting it, so we don't delete an already-moved object (on
+	// ID-based remotes) or a newly uploaded file at the same path.
+	remoteObj, err := item.c.fremote.NewObject(ctx, name)
+	if err != nil {
+		if !errors.Is(err, fs.ErrorObjectNotFound) {
+			fs.Errorf(name, "vfs cache: failed to verify stale upload after rename: %v", err)
+		}
+		return
+	}
+	if staleID, ok := staleObj.(fs.IDer); ok {
+		if remoteID, ok := remoteObj.(fs.IDer); ok {
+			idS, idR := staleID.ID(), remoteID.ID()
+			if idS != "" && idR != "" && idS != idR {
+				fs.Debugf(name, "vfs cache: keeping remote object at old name after rename as remote ID changed")
+				return
+			}
+		}
+	}
+	if remoteObj.Size() != staleObj.Size() {
+		fs.Debugf(name, "vfs cache: keeping remote object at old name after rename as remote size changed")
+		return
+	}
+	if precision := item.c.fremote.Precision(); precision != fs.ModTimeNotSupported && !item.c.fremote.Features().SlowModTime {
+		dt := remoteObj.ModTime(ctx).Sub(staleObj.ModTime(ctx))
+		if dt >= precision || dt <= -precision {
+			fs.Debugf(name, "vfs cache: keeping remote object at old name after rename as remote modtime changed")
+			return
+		}
+	}
+	if !item.c.fremote.Features().SlowHash {
+		if ht := item.c.fremote.Hashes().GetOne(); ht != hash.None {
+			staleHash, errS := staleObj.Hash(ctx, ht)
+			remoteHash, errR := remoteObj.Hash(ctx, ht)
+			if errS == nil && errR == nil && staleHash != "" && remoteHash != "" && staleHash != remoteHash {
+				fs.Debugf(name, "vfs cache: keeping remote object at old name after rename as remote hash changed")
+				return
+			}
+		}
+	}
+	if item.c.nameReused(name, item) {
+		fs.Debugf(name, "vfs cache: keeping remote object at old name after rename as name is reused in cache")
+		return
+	}
+	if err := staleObj.Remove(ctx); err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
+		fs.Errorf(name, "vfs cache: failed to remove stale upload after rename: %v", err)
+	}
+}
+
 // Store stores the local cache file to the remote object, returning
 // the new remote object. objOld is the old object if known.
 //
@@ -642,49 +726,115 @@ func unlockMutexForCall(mu *sync.Mutex, f func()) {
 func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	// defer log.Trace(item.name, "item=%p", item)("err=%v", &err)
 
-	// Transfer the temp file to the remote
-	cacheObj, err := item.c.fcache.NewObject(ctx, item.name)
-	if err != nil && err != fs.ErrorObjectNotFound {
-		return fmt.Errorf("vfs cache: failed to find cache file: %w", err)
-	}
+	for retries := 0; ; retries++ {
+		if !item.info.Dirty {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 
-	// Object has disappeared if cacheObj == nil
-	if cacheObj != nil {
-		o, name := item.o, item.name
-		unlockMutexForCall(&item.mu, func() {
-			o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
-		})
-		if err != nil {
-			if errors.Is(err, fs.ErrorCantUploadEmptyFiles) {
-				fs.Errorf(name, "Writeback failed: %v", err)
+		name := item.name
+		renameSeq := item.renameSeq
+
+		// Transfer the temp file to the remote
+		cacheObj, err := item.c.fcache.NewObject(ctx, name)
+		if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
+			return fmt.Errorf("vfs cache: failed to find cache file: %w", err)
+		}
+
+		// Object has disappeared if cacheObj == nil
+		var uploaded fs.Object
+		if cacheObj != nil {
+			o := item.o
+			unlockMutexForCall(&item.mu, func() {
+				o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
+			})
+			if item.renameSeq != renameSeq {
+				if o != nil && (item.name != name || !item.info.Dirty) {
+					curObj := item.o
+					// Use the cache context for cleanup so a stale upload is still
+					// removed even if an async writeback context was cancelled by Rename.
+					unlockMutexForCall(&item.mu, func() {
+						item.removeStaleUpload(item.c.ctx, name, o, curObj)
+					})
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				if !item.info.Dirty {
+					return nil
+				}
+				if retries >= maxStoreRenameRetries {
+					return fmt.Errorf("vfs cache: failed to transfer file from cache to remote: renamed %d times during upload", retries+1)
+				}
+				fs.Debugf(name, "vfs cache: item renamed to %q during upload, retrying", item.name)
+				continue
+			}
+			if err != nil {
+				if errors.Is(err, fs.ErrorCantUploadEmptyFiles) {
+					fs.Errorf(name, "Writeback failed: %v", err)
+					return nil
+				}
+				return fmt.Errorf("vfs cache: failed to transfer file from cache to remote: %w", err)
+			}
+			if !item.info.Dirty {
+				if o != nil {
+					curObj := item.o
+					unlockMutexForCall(&item.mu, func() {
+						item.removeStaleUpload(item.c.ctx, name, o, curObj)
+					})
+				}
 				return nil
 			}
-			return fmt.Errorf("vfs cache: failed to transfer file from cache to remote: %w", err)
+			uploaded = o
+			item.o = o
+			item._updateFingerprint()
 		}
-		item.o = o
-		item._updateFingerprint()
-	}
 
-	// Write the object back to the VFS layer before we mark it as
-	// clean, otherwise it will become eligible for removal which
-	// can cause a deadlock
-	if storeFn != nil && item.o != nil {
-		fs.Debugf(item.name, "vfs cache: writeback object to VFS layer")
-		// Write the object back to the VFS layer last with mutex unlocked
-		o := item.o
-		item.mu.Unlock()
-		storeFn(o)
-		item.mu.Lock()
-	}
+		// Write the object back to the VFS layer before we mark it as
+		// clean, otherwise it will become eligible for removal which
+		// can cause a deadlock
+		if storeFn != nil && item.o != nil {
+			fs.Debugf(item.name, "vfs cache: writeback object to VFS layer")
+			// Write the object back to the VFS layer last with mutex unlocked
+			o := item.o
+			unlockMutexForCall(&item.mu, func() {
+				storeFn(o)
+			})
+			if item.renameSeq != renameSeq {
+				if uploaded != nil && (item.name != name || !item.info.Dirty) {
+					curObj := item.o
+					unlockMutexForCall(&item.mu, func() {
+						item.removeStaleUpload(item.c.ctx, name, uploaded, curObj)
+					})
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				if !item.info.Dirty {
+					return nil
+				}
+				if retries >= maxStoreRenameRetries {
+					return fmt.Errorf("vfs cache: failed to transfer file from cache to remote: renamed %d times during upload", retries+1)
+				}
+				fs.Debugf(name, "vfs cache: item renamed to %q during VFS writeback, retrying", item.name)
+				continue
+			}
+			if !item.info.Dirty {
+				return nil
+			}
+		}
 
-	// Show item is clean and is eligible for cache removal
-	item.info.Dirty = false
-	err = item._save()
-	if err != nil {
-		fs.Errorf(item.name, "vfs cache: failed to write metadata file: %v", err)
-	}
+		// Show item is clean and is eligible for cache removal
+		item.info.Dirty = false
+		err = item._save()
+		if err != nil {
+			fs.Errorf(item.name, "vfs cache: failed to write metadata file: %v", err)
+		}
 
-	return nil
+		return nil
+	}
 }
 
 // Store stores the local cache file to the remote object, returning
@@ -1573,6 +1723,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object) (err err
 
 	// Set internal state
 	item.name = newName
+	item.renameSeq++
 	item.o = newObj
 	item._updateFingerprint()
 

@@ -548,6 +548,26 @@ func (f *File) setObject(o fs.Object) {
 	d.addObject(f)
 }
 
+// Update the object when written back from the VFS cache and add it to the
+// directory, ignoring stale objects uploaded under an old name before a
+// concurrent rename.
+func (f *File) setCacheObject(o fs.Object) {
+	f.mu.Lock()
+	if f.pendingRenameFun == nil && o != nil && o.Remote() != f._cachePath() {
+		fs.Debugf(f._path(), "Ignoring stale cache writeback object %q", o.Remote())
+		f.mu.Unlock()
+		return
+	}
+	f.o = o
+	f._setIsLink()
+	_ = f._applyPendingModTime()
+	d := f.d
+	f.mu.Unlock()
+
+	// Release File.mu before calling Dir method
+	d.addObject(f)
+}
+
 // Update the object but don't update the directory cache - for use by
 // the directory cache
 func (f *File) setObjectNoUpdate(o fs.Object) {

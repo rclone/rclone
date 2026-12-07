@@ -165,7 +165,7 @@ func (fh *RWFileHandle) close() (err error) {
 	fh.closed = true
 	fh.updateSize()
 	if fh.opened {
-		err = fh.item.Close(fh.file.setObject)
+		err = fh.item.Close(fh.file.setCacheObject)
 		fh.opened = false
 	} else {
 		// apply any pending mod times if any
