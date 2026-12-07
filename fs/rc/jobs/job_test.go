@@ -587,6 +587,24 @@ func TestRcJobStatus(t *testing.T) {
 	assert.Contains(t, err.Error(), "Didn't find key")
 }
 
+func TestRcJobStatusFinishedHasNoProgress(t *testing.T) {
+	ctx := context.Background()
+	job, _, err := NewJob(ctx, shortFn, rc.Params{"_async": true})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		job.mu.Lock()
+		defer job.mu.Unlock()
+		return job.Finished
+	}, 10*time.Second, 10*time.Millisecond)
+
+	call := rc.Calls.Get("job/status")
+	require.NotNil(t, call)
+	out, err := call.Fn(ctx, rc.Params{"jobid": job.ID})
+	require.NoError(t, err)
+	assert.Equal(t, true, out["finished"])
+	assert.NotContains(t, out, "progress", "finished jobs must not re-create their stats group")
+}
+
 func TestRcJobList(t *testing.T) {
 	ctx := context.Background()
 	jobID.Store(0)
