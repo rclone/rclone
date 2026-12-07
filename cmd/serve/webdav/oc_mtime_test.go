@@ -159,19 +159,24 @@ func TestPutOCMtimeETag(t *testing.T) {
 			require.NoError(t, err)
 			assert.True(t, node2.ModTime().Equal(time.Unix(mtime2, 0)), "modtime got %v, want %v", node2.ModTime(), time.Unix(mtime2, 0))
 
-			// 3. PUT without X-OC-MTime should still return a consistent ETag.
+			// 3. PUT without X-OC-MTime should still return a non-empty, consistent ETag.
 			putNoMtime := doPut("/no-mtime.txt", "plain", "")
 			require.Equal(t, http.StatusCreated, putNoMtime.Code)
+			putNoMtimeETag := putNoMtime.Header().Get("ETag")
+			require.NotEmpty(t, putNoMtimeETag)
 			headNoMtime := doReq("HEAD", "/no-mtime.txt")
 			require.Equal(t, http.StatusOK, headNoMtime.Code)
-			assert.Equal(t, putNoMtime.Header().Get("ETag"), headNoMtime.Header().Get("ETag"))
+			assert.Equal(t, putNoMtimeETag, headNoMtime.Header().Get("ETag"))
 
-			// 4. PUT with invalid X-OC-MTime should still succeed and return a consistent ETag.
+			// 4. PUT with invalid X-OC-MTime logs a parse error and ignores the header,
+			// storing the file with its upload time while still returning a non-empty, consistent ETag.
 			putBadMtime := doPut("/bad-mtime.txt", "invalid", "not-a-timestamp")
 			require.Equal(t, http.StatusCreated, putBadMtime.Code)
+			putBadMtimeETag := putBadMtime.Header().Get("ETag")
+			require.NotEmpty(t, putBadMtimeETag)
 			headBadMtime := doReq("HEAD", "/bad-mtime.txt")
 			require.Equal(t, http.StatusOK, headBadMtime.Code)
-			assert.Equal(t, putBadMtime.Header().Get("ETag"), headBadMtime.Header().Get("ETag"))
+			assert.Equal(t, putBadMtimeETag, headBadMtime.Header().Get("ETag"))
 		})
 	}
 }
