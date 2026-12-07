@@ -20,8 +20,11 @@ type logLine struct {
 var logRing struct {
 	mu      sync.Mutex
 	started bool
-	lines   []logLine // circular buffer
-	next    int64     // seq of the next line to be written
+	// lines is a circular buffer: the line with seq s is stored at
+	// lines[s%logRingSize]. Both the writer below and rcLog rely on
+	// this indexing, including the fact that seq 1 lands in slot 1.
+	lines []logLine
+	next  int64 // seq of the next line to be written
 }
 
 func startLogRing() {
@@ -33,6 +36,9 @@ func startLogRing() {
 	logRing.started = true
 	logRing.lines = make([]logLine, logRingSize)
 	logRing.next = 1
+	// AddOutput has no corresponding remove, so this handler stays
+	// installed for the rest of the process lifetime once core/log has
+	// been called, taking logRing.mu on every log line.
 	Handler.AddOutput(false, func(level slog.Level, text string) {
 		logRing.mu.Lock()
 		defer logRing.mu.Unlock()
@@ -50,8 +56,10 @@ func init() {
 2000 lines, so a client can show the log while jobs run.
 
 The buffer starts on the first call to core/log, so lines logged before
-that are not available. Lines are logged at the current log level, and
-are not split by job.
+that are not available. The first call also installs a log handler which
+cannot be removed, so it keeps collecting lines for the rest of the
+process lifetime. Lines are logged at the current log level, and are not
+split by job.
 
 Parameters:
 
@@ -75,7 +83,13 @@ func rcLog(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	logRing.mu.Lock()
 	defer logRing.mu.Unlock()
 	first := max(int64(1), logRing.next-logRingSize)
-	dropped := since < first-1
+	// Seq numbers start at 1, so a negative since asks for the same
+	// window as since=0: nothing at or below seq 0 ever existed, so
+	// nothing after it can have been dropped. Clamping here also stops
+	// a "give me everything" value from looking like a stale cursor.
+	// first is always at least 1, so first-1 cannot overflow.
+	requested := max(since, 0)
+	dropped := first-1 > requested
 	fromSeq := max(since, first-1)
 	fromSeq = min(fromSeq, logRing.next-1)
 	from := fromSeq + 1

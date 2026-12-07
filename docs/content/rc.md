@@ -1194,8 +1194,10 @@ This returns log lines from an in-memory buffer of the most recent
 2000 lines, so a client can show the log while jobs run.
 
 The buffer starts on the first call to core/log, so lines logged before
-that are not available. Lines are logged at the current log level, and
-are not split by job.
+that are not available. The first call also installs a log handler which
+cannot be removed, so it keeps collecting lines for the rest of the
+process lifetime. Lines are logged at the current log level, and are not
+split by job.
 
 Parameters:
 

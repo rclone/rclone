@@ -2,6 +2,7 @@ package log
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/rclone/rclone/fs"
@@ -10,7 +11,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// resetLogRing clears the process-global ring so each test starts from a
+// known state. The output handler installed by core/log stays registered
+// (AddOutput has no remove) and keeps writing to the ring.
+//
+// These tests must not call t.Parallel: they share logRing with every
+// other test in this package that logs.
+func resetLogRing() {
+	startLogRing()
+	logRing.mu.Lock()
+	defer logRing.mu.Unlock()
+	clear(logRing.lines)
+	logRing.next = 1
+}
+
 func TestRcLog(t *testing.T) {
+	resetLogRing()
 	call := rc.Calls.Get("core/log")
 	require.NotNil(t, call)
 	out, err := call.Fn(context.Background(), rc.Params{})
@@ -37,6 +53,7 @@ func TestRcLog(t *testing.T) {
 }
 
 func TestRcLogSinceAhead(t *testing.T) {
+	resetLogRing()
 	call := rc.Calls.Get("core/log")
 	require.NotNil(t, call)
 	out, err := call.Fn(context.Background(), rc.Params{})
@@ -61,4 +78,32 @@ func TestRcLogSinceAhead(t *testing.T) {
 			assert.Equal(t, false, got["dropped"])
 		})
 	}
+}
+
+func TestRcLogSinceNegative(t *testing.T) {
+	resetLogRing()
+	call := rc.Calls.Get("core/log")
+	require.NotNil(t, call)
+
+	// Lines at or below seq 0 never existed, so a negative since must
+	// return the same window and dropped flag as since=0 while the ring
+	// has not wrapped.
+	for _, since := range []int64{-1, math.MinInt64} {
+		want, err := call.Fn(context.Background(), rc.Params{"since": int64(0)})
+		require.NoError(t, err)
+		got, err := call.Fn(context.Background(), rc.Params{"since": since})
+		require.NoError(t, err)
+		assert.Equal(t, want, got, "since=%d", since)
+		assert.Equal(t, false, got["dropped"], "since=%d", since)
+	}
+
+	// Once the ring has wrapped, a negative since is behind the oldest
+	// retained line, so dropped must be reported.
+	for range logRingSize + 10 {
+		fs.Errorf(nil, "filler")
+	}
+	out, err := call.Fn(context.Background(), rc.Params{"since": int64(-1)})
+	require.NoError(t, err)
+	assert.Equal(t, true, out["dropped"])
+	assert.Len(t, out["lines"].([]logLine), logRingSize)
 }
