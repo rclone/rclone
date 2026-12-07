@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+	"golang.org/x/text/unicode/norm"
 )
 
 // TestUploadRetry checks that an upload from a seekable pooled buffer
@@ -62,4 +63,18 @@ func TestUploadRetry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, wantHash, gotHash)
 	assert.Equal(t, int32(2), attempts.Load(), "expected exactly one failed attempt and one retry")
+}
+
+// TestAbsPathNormalizesNFC checks that server-facing paths use NFC, since
+// Mail.ru rejects names in NFD form (e.g. names coming from macOS Finder).
+func TestAbsPathNormalizesNFC(t *testing.T) {
+	nfdRoot := norm.NFD.String("корень-й")
+	nfcRoot := norm.NFC.String("корень-й")
+	nfd := norm.NFD.String("тест-й")
+	nfc := norm.NFC.String("тест-й")
+	f := &Fs{root: nfdRoot}
+
+	require.NotEqual(t, nfdRoot, nfcRoot, "test root must actually be in NFD form")
+	require.NotEqual(t, nfd, nfc, "test input must actually be in NFD form")
+	assert.Equal(t, "/"+nfcRoot+"/"+nfc, f.absPath(nfd))
 }

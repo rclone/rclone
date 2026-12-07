@@ -43,6 +43,7 @@ import (
 	"github.com/rclone/rclone/lib/rest"
 
 	"golang.org/x/oauth2"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Global constants
@@ -324,7 +325,8 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	// Trailing slash signals us to optimize out one file check
 	rootIsDir := strings.HasSuffix(root, "/")
 	// However the f.root string should not have leading or trailing slashes
-	root = strings.Trim(root, "/")
+	// Mail.ru requires names in NFC form, so normalize the root too.
+	root = norm.NFC.String(strings.Trim(root, "/"))
 
 	ci := fs.GetConfig(ctx)
 	f := &Fs{
@@ -520,8 +522,11 @@ func (f *Fs) accessToken() (string, error) {
 }
 
 // absPath converts root-relative remote to absolute home path
+//
+// Mail.ru rejects names in NFD form, so normalize the whole path to NFC
+// before sending it to the server.
 func (f *Fs) absPath(remote string) string {
-	return path.Join("/", f.root, remote)
+	return norm.NFC.String(path.Join("/", f.root, remote))
 }
 
 // relPath converts absolute home path to root-relative remote
