@@ -9,10 +9,12 @@ import (
 	"math/rand"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/random"
 	"github.com/rclone/rclone/lib/ranges"
@@ -868,4 +870,826 @@ func TestItemHandleCachingStaleReopenReadsRemote(t *testing.T) {
 	n, err = item.ReadAt(buf, 0)
 	require.NoError(t, err)
 	assert.Equal(t, contents, string(buf[:n]))
+}
+
+type snapshotHashObject struct {
+	fs.Object
+	hashType  hash.Type
+	hashValue string
+}
+
+func (o *snapshotHashObject) Hash(ctx context.Context, ty hash.Type) (string, error) {
+	if ty == o.hashType && o.hashValue != "" {
+		return o.hashValue, nil
+	}
+	return o.Object.Hash(ctx, ty)
+}
+
+type hookUpdateObject struct {
+	fs.Object
+	beforeUpdate func(ctx context.Context)
+}
+
+func (o *hookUpdateObject) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
+	if o.beforeUpdate != nil {
+		o.beforeUpdate(ctx)
+	}
+	return o.Object.Update(ctx, in, src, options...)
+}
+
+type idObject struct {
+	fs.Object
+	id          string
+	removeCalls *atomic.Int32
+}
+
+func (o *idObject) ID() string {
+	return o.id
+}
+
+func (o *idObject) Remove(ctx context.Context) error {
+	if o.removeCalls != nil {
+		o.removeCalls.Add(1)
+	}
+	return o.Object.Remove(ctx)
+}
+
+type idRemoteFs struct {
+	fs.Fs
+	mu  sync.Mutex
+	ids map[string]string
+}
+
+func (f *idRemoteFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	o, err := f.Fs.NewObject(ctx, remote)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	id := f.ids[remote]
+	f.mu.Unlock()
+	return &idObject{Object: o, id: id}, nil
+}
+
+type hookRemoteFs struct {
+	fs.Fs
+	inplace     bool
+	slowModTime bool
+	fastHash    bool
+	beforePut   func(ctx context.Context, remote string)
+	afterPut    func(ctx context.Context, remote string)
+}
+
+func (h *hookRemoteFs) Features() *fs.Features {
+	f := *h.Fs.Features()
+	// Force manual Put so the hook runs even when remote supports server-side copy.
+	f.Copy = nil
+	if h.inplace {
+		f.PartialUploads = false
+	}
+	if h.slowModTime {
+		f.SlowModTime = true
+	}
+	if h.fastHash {
+		f.SlowHash = false
+	}
+	return &f
+}
+
+func (h *hookRemoteFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	if h.beforePut != nil {
+		h.beforePut(ctx, src.Remote())
+	}
+	o, err := h.Fs.Put(ctx, in, src, options...)
+	if err == nil && o != nil && h.fastHash {
+		if ht := h.Fs.Hashes().GetOne(); ht != hash.None {
+			if sum, hErr := o.Hash(ctx, ht); hErr == nil && sum != "" {
+				o = &snapshotHashObject{Object: o, hashType: ht, hashValue: sum}
+			}
+		}
+	}
+	if err == nil && h.afterPut != nil {
+		h.afterPut(ctx, src.Remote())
+	}
+	return o, err
+}
+
+func newHookItemTestCache(t *testing.T, ignoreChecksum bool, hook *hookRemoteFs) (*fstest.Run, *Cache) {
+	t.Helper()
+	r := fstest.NewRun(t)
+	hook.Fs = r.Fremote
+
+	ctx, cancel := context.WithCancel(context.Background())
+	if ignoreChecksum {
+		var ci *fs.ConfigInfo
+		ctx, ci = fs.AddConfig(ctx)
+		ci.IgnoreChecksum = true
+	}
+
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.WriteBack = 0
+	opt.HandleCaching = 0
+
+	avInfos = nil
+	c, err := New(ctx, hook, &opt, addVirtual)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		cancel()
+		err := c.CleanUp()
+		require.NoError(t, err)
+		assertPathNotExist(t, c.root)
+	})
+
+	return r, c
+}
+
+func TestItemRenameDuringStore(t *testing.T) {
+	for _, ignoreChecksum := range []bool{false, true} {
+		name := "Checksum"
+		if ignoreChecksum {
+			name = "IgnoreChecksum"
+		}
+		t.Run(name, func(t *testing.T) {
+			inPut := make(chan struct{})
+			resumePut := make(chan struct{})
+			var putCalls atomic.Int32
+
+			hook := &hookRemoteFs{
+				beforePut: func(ctx context.Context, remote string) {
+					if putCalls.Add(1) == 1 {
+						close(inPut)
+						<-resumePut
+					}
+				},
+			}
+			r, c := newHookItemTestCache(t, ignoreChecksum, hook)
+			ctx := context.Background()
+
+			// Seed an existing target file to model an atomic replace (write temp, close, rename over target).
+			r.WriteObject(ctx, "target", "old-contents", time.Now())
+
+			item := c.Item("tmp")
+			require.NoError(t, item.Open(nil))
+			_, err := item.WriteAt([]byte("new-contents"), 0)
+			require.NoError(t, err)
+
+			var (
+				storedMu  sync.Mutex
+				storedObj fs.Object
+			)
+			storeFn := func(o fs.Object) {
+				storedMu.Lock()
+				storedObj = o
+				storedMu.Unlock()
+			}
+
+			closeErrCh := make(chan error, 1)
+			go func() {
+				closeErrCh <- item.Close(storeFn)
+			}()
+
+			<-inPut
+			require.NoError(t, c.Rename("tmp", "target", nil))
+			close(resumePut)
+
+			require.NoError(t, <-closeErrCh)
+			assert.False(t, item.IsDirty())
+			assert.Equal(t, "target", item.GetName())
+
+			item.mu.Lock()
+			itemObj := item.o
+			item.mu.Unlock()
+			require.NotNil(t, itemObj)
+			assert.Equal(t, "target", itemObj.Remote())
+
+			storedMu.Lock()
+			gotStored := storedObj
+			storedMu.Unlock()
+			require.NotNil(t, gotStored)
+			assert.Equal(t, "target", gotStored.Remote())
+
+			checkObject(t, r, "target", "new-contents")
+			_, err = r.Fremote.NewObject(ctx, "tmp")
+			assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+		})
+	}
+}
+
+func TestItemRenameDuringStoreOldNameReused(t *testing.T) {
+	t.Run("ReusedInCache", func(t *testing.T) {
+		afterFirstPut := make(chan struct{})
+		resumeFirstPut := make(chan struct{})
+		var putCalls atomic.Int32
+
+		hook := &hookRemoteFs{
+			inplace: true,
+			afterPut: func(ctx context.Context, remote string) {
+				if putCalls.Add(1) == 1 {
+					close(afterFirstPut)
+					<-resumeFirstPut
+				}
+			},
+		}
+		r, c := newHookItemTestCache(t, true, hook)
+
+		item := c.Item("tmp")
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("from-renamed"), 0)
+		require.NoError(t, err)
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- item.Close(nil)
+		}()
+
+		<-afterFirstPut
+		require.NoError(t, c.Rename("tmp", "target", nil))
+
+		// Create a new file at the old name with the same byte length so protection
+		// relies on cache ownership rather than size differences.
+		reused := c.Item("tmp")
+		require.NoError(t, reused.Open(nil))
+		_, err = reused.WriteAt([]byte("brandnew-tmp"), 0)
+		require.NoError(t, err)
+		require.NoError(t, reused.Close(nil))
+
+		close(resumeFirstPut)
+
+		require.NoError(t, <-closeErrCh)
+		assert.False(t, item.IsDirty())
+		checkObject(t, r, "target", "from-renamed")
+		checkObject(t, r, "tmp", "brandnew-tmp")
+	})
+
+	t.Run("ReusedAfterCacheEviction", func(t *testing.T) {
+		afterFirstPut := make(chan struct{})
+		resumeFirstPut := make(chan struct{})
+		var putCalls atomic.Int32
+
+		hook := &hookRemoteFs{
+			inplace: true,
+			afterPut: func(ctx context.Context, remote string) {
+				if putCalls.Add(1) == 1 {
+					close(afterFirstPut)
+					<-resumeFirstPut
+				}
+			},
+		}
+		r, c := newHookItemTestCache(t, true, hook)
+
+		item := c.Item("tmp")
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("from-renamed"), 0)
+		require.NoError(t, err)
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- item.Close(nil)
+		}()
+
+		<-afterFirstPut
+		require.NoError(t, c.Rename("tmp", "target", nil))
+
+		reused := c.Item("tmp")
+		require.NoError(t, reused.Open(nil))
+		_, err = reused.WriteAt([]byte("brand-new-longer-tmp"), 0)
+		require.NoError(t, err)
+		require.NoError(t, reused.Close(nil))
+
+		// Evict the reused item from the cache map before the stale upload returns.
+		c.mu.Lock()
+		delete(c.item, "tmp")
+		c.mu.Unlock()
+
+		close(resumeFirstPut)
+
+		require.NoError(t, <-closeErrCh)
+		assert.False(t, item.IsDirty())
+		checkObject(t, r, "target", "from-renamed")
+		checkObject(t, r, "tmp", "brand-new-longer-tmp")
+	})
+
+	t.Run("ReusedAfterCacheEvictionSlowModTimeFastHash", func(t *testing.T) {
+		afterFirstPut := make(chan struct{})
+		resumeFirstPut := make(chan struct{})
+		var putCalls atomic.Int32
+
+		hook := &hookRemoteFs{
+			inplace:     true,
+			slowModTime: true,
+			fastHash:    true,
+			afterPut: func(ctx context.Context, remote string) {
+				if putCalls.Add(1) == 1 {
+					close(afterFirstPut)
+					<-resumeFirstPut
+				}
+			},
+		}
+		r, c := newHookItemTestCache(t, true, hook)
+		if r.Fremote.Hashes().GetOne() == hash.None {
+			t.Skip("remote does not support hashes")
+		}
+
+		item := c.Item("tmp")
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("from-renamed"), 0)
+		require.NoError(t, err)
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- item.Close(nil)
+		}()
+
+		<-afterFirstPut
+		require.NoError(t, c.Rename("tmp", "target", nil))
+
+		// Create a replacement with the exact same byte size (12 bytes) on a
+		// SlowModTime && !SlowHash remote (like S3), then evict it from the cache
+		// map so protection must come from fast hash comparison.
+		reused := c.Item("tmp")
+		require.NoError(t, reused.Open(nil))
+		_, err = reused.WriteAt([]byte("brandnew-tmp"), 0)
+		require.NoError(t, err)
+		require.NoError(t, reused.Close(nil))
+
+		c.mu.Lock()
+		delete(c.item, "tmp")
+		c.mu.Unlock()
+
+		close(resumeFirstPut)
+
+		require.NoError(t, <-closeErrCh)
+		assert.False(t, item.IsDirty())
+		checkObject(t, r, "target", "from-renamed")
+		checkObject(t, r, "tmp", "brandnew-tmp")
+	})
+}
+
+func TestItemRenameDuringStoreChainedAndLimit(t *testing.T) {
+	t.Run("Chained", func(t *testing.T) {
+		putEntered := make(chan int32)
+		resumePut := make(chan struct{})
+		var putCalls atomic.Int32
+
+		hook := &hookRemoteFs{
+			beforePut: func(ctx context.Context, remote string) {
+				call := putCalls.Add(1)
+				if call <= 2 {
+					putEntered <- call
+					<-resumePut
+				}
+			},
+		}
+		r, c := newHookItemTestCache(t, true, hook)
+		ctx := context.Background()
+
+		item := c.Item("step0")
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("chained-data"), 0)
+		require.NoError(t, err)
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- item.Close(nil)
+		}()
+
+		assert.Equal(t, int32(1), <-putEntered)
+		require.NoError(t, c.Rename("step0", "step1", nil))
+		resumePut <- struct{}{}
+
+		assert.Equal(t, int32(2), <-putEntered)
+		require.NoError(t, c.Rename("step1", "step2", nil))
+		resumePut <- struct{}{}
+
+		require.NoError(t, <-closeErrCh)
+		assert.False(t, item.IsDirty())
+		assert.Equal(t, "step2", item.GetName())
+		checkObject(t, r, "step2", "chained-data")
+
+		for _, old := range []string{"step0", "step1"} {
+			_, err = r.Fremote.NewObject(ctx, old)
+			assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+		}
+	})
+
+	t.Run("ABA", func(t *testing.T) {
+		inPut := make(chan struct{})
+		resumePut := make(chan struct{})
+		var putCalls atomic.Int32
+
+		hook := &hookRemoteFs{
+			beforePut: func(ctx context.Context, remote string) {
+				if putCalls.Add(1) == 1 {
+					close(inPut)
+					<-resumePut
+				}
+			},
+		}
+		r, c := newHookItemTestCache(t, false, hook)
+		ctx := context.Background()
+
+		item := c.Item("orig")
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("aba-data"), 0)
+		require.NoError(t, err)
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- item.Close(nil)
+		}()
+
+		<-inPut
+		require.NoError(t, c.Rename("orig", "mid", nil))
+		require.NoError(t, c.Rename("mid", "orig", nil))
+		close(resumePut)
+
+		require.NoError(t, <-closeErrCh)
+		assert.Equal(t, int32(2), putCalls.Load())
+		assert.False(t, item.IsDirty())
+		assert.Equal(t, "orig", item.GetName())
+		checkObject(t, r, "orig", "aba-data")
+		_, err = r.Fremote.NewObject(ctx, "mid")
+		assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	})
+
+	t.Run("RetryLimit", func(t *testing.T) {
+		putEntered := make(chan int32)
+		resumePut := make(chan struct{})
+		var putCalls atomic.Int32
+
+		hook := &hookRemoteFs{
+			beforePut: func(ctx context.Context, remote string) {
+				call := putCalls.Add(1)
+				putEntered <- call
+				<-resumePut
+			},
+		}
+		r, c := newHookItemTestCache(t, true, hook)
+		ctx := context.Background()
+
+		item := c.Item("name-0")
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("livelock-guard"), 0)
+		require.NoError(t, err)
+
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- item.Close(nil)
+		}()
+
+		for i := range maxStoreRenameRetries + 1 {
+			assert.Equal(t, int32(i+1), <-putEntered)
+			require.NoError(t, c.Rename(fmt.Sprintf("name-%d", i), fmt.Sprintf("name-%d", i+1), nil))
+			resumePut <- struct{}{}
+		}
+
+		err = <-closeErrCh
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "renamed")
+		assert.True(t, item.IsDirty())
+
+		for i := range maxStoreRenameRetries + 2 {
+			_, err = r.Fremote.NewObject(ctx, fmt.Sprintf("name-%d", i))
+			assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+		}
+	})
+}
+
+func TestItemRenameDuringStoreCancelled(t *testing.T) {
+	afterFirstPut := make(chan struct{})
+	resumeFirstPut := make(chan struct{})
+	var putCalls atomic.Int32
+
+	hook := &hookRemoteFs{
+		inplace: true,
+		afterPut: func(ctx context.Context, remote string) {
+			if putCalls.Add(1) == 1 {
+				close(afterFirstPut)
+				<-resumeFirstPut
+			}
+		},
+	}
+	r, c := newHookItemTestCache(t, true, hook)
+	ctx := context.Background()
+
+	item := c.Item("tmp")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("cancel-data"), 0)
+	require.NoError(t, err)
+
+	// Close the handle cleanly without running sync writeback so we can invoke
+	// item.store with a cancellable upload context (as async writeback does).
+	item.mu.Lock()
+	require.NoError(t, item.fd.Close())
+	item.fd = nil
+	item.opens = 0
+	require.NoError(t, item._save())
+	item.mu.Unlock()
+
+	uploadCtx, cancelUpload := context.WithCancel(ctx)
+	storeErrCh := make(chan error, 1)
+	go func() {
+		storeErrCh <- item.store(uploadCtx, nil)
+	}()
+
+	<-afterFirstPut
+	require.NoError(t, c.Rename("tmp", "target", nil))
+	cancelUpload()
+	close(resumeFirstPut)
+
+	err = <-storeErrCh
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.True(t, item.IsDirty())
+	_, err = r.Fremote.NewObject(ctx, "tmp")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+
+	// Subsequent upload with a live context persists the renamed item cleanly.
+	require.NoError(t, item.store(ctx, nil))
+	assert.False(t, item.IsDirty())
+	checkObject(t, r, "target", "cancel-data")
+}
+
+func TestItemRemoveDuringStore(t *testing.T) {
+	t.Run("NewFile", func(t *testing.T) {
+		inPut := make(chan struct{})
+		resumePut := make(chan struct{})
+		var putCalls atomic.Int32
+
+		hook := &hookRemoteFs{
+			beforePut: func(ctx context.Context, remote string) {
+				if putCalls.Add(1) == 1 {
+					close(inPut)
+					<-resumePut
+				}
+			},
+		}
+		r, c := newHookItemTestCache(t, true, hook)
+		ctx := context.Background()
+
+		item := c.Item("ephemeral")
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("temp-data"), 0)
+		require.NoError(t, err)
+
+		var storeFnCalled atomic.Bool
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- item.Close(func(o fs.Object) {
+				storeFnCalled.Store(true)
+			})
+		}()
+
+		<-inPut
+		c.Remove("ephemeral")
+		close(resumePut)
+
+		require.NoError(t, <-closeErrCh)
+		assert.False(t, item.IsDirty())
+		assert.False(t, storeFnCalled.Load())
+		assertPathNotExist(t, c.toOSPathMeta("ephemeral"))
+		_, err = r.Fremote.NewObject(ctx, "ephemeral")
+		assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	})
+
+	t.Run("ABAThenRemove", func(t *testing.T) {
+		inPut := make(chan struct{})
+		resumePut := make(chan struct{})
+		var putCalls atomic.Int32
+
+		hook := &hookRemoteFs{
+			beforePut: func(ctx context.Context, remote string) {
+				if putCalls.Add(1) == 1 {
+					close(inPut)
+					<-resumePut
+				}
+			},
+		}
+		r, c := newHookItemTestCache(t, true, hook)
+		ctx := context.Background()
+
+		item := c.Item("ephemeral")
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("aba-remove"), 0)
+		require.NoError(t, err)
+
+		var storeFnCalled atomic.Bool
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- item.Close(func(o fs.Object) {
+				storeFnCalled.Store(true)
+			})
+		}()
+
+		<-inPut
+		require.NoError(t, c.Rename("ephemeral", "mid", nil))
+		require.NoError(t, c.Rename("mid", "ephemeral", nil))
+		c.Remove("ephemeral")
+		close(resumePut)
+
+		require.NoError(t, <-closeErrCh)
+		assert.False(t, item.IsDirty())
+		assert.False(t, storeFnCalled.Load())
+		_, err = r.Fremote.NewObject(ctx, "ephemeral")
+		assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+		_, err = r.Fremote.NewObject(ctx, "mid")
+		assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	})
+
+	t.Run("ExistingFile", func(t *testing.T) {
+		inUpdate := make(chan struct{})
+		resumeUpdate := make(chan struct{})
+
+		hook := &hookRemoteFs{inplace: true}
+		r, c := newHookItemTestCache(t, true, hook)
+		ctx := context.Background()
+
+		r.WriteObject(ctx, "existing", "initial-data", time.Now())
+		obj, err := r.Fremote.NewObject(ctx, "existing")
+		require.NoError(t, err)
+
+		hookObj := &hookUpdateObject{
+			Object: obj,
+			beforeUpdate: func(ctx context.Context) {
+				close(inUpdate)
+				<-resumeUpdate
+			},
+		}
+
+		item := c.Item("existing")
+		require.NoError(t, item.Open(hookObj))
+		_, err = item.WriteAt([]byte("updated-data"), 0)
+		require.NoError(t, err)
+
+		var storeFnCalled atomic.Bool
+		closeErrCh := make(chan error, 1)
+		go func() {
+			closeErrCh <- item.Close(func(o fs.Object) {
+				storeFnCalled.Store(true)
+			})
+		}()
+
+		<-inUpdate
+		c.Remove("existing")
+		close(resumeUpdate)
+
+		require.NoError(t, <-closeErrCh)
+		assert.False(t, item.IsDirty())
+		assert.False(t, storeFnCalled.Load())
+		// Existing remote object is kept so File.Remove can delete f.o without ErrorObjectNotFound.
+		_, err = r.Fremote.NewObject(ctx, "existing")
+		assert.NoError(t, err)
+	})
+}
+
+func TestItemRenameDuringStoreIDer(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SameRemoteObject", func(t *testing.T) {
+		r := fstest.NewRun(t)
+		r.WriteObject(ctx, "a", "alpha", time.Now())
+		r.WriteObject(ctx, "b", "bravo", time.Now())
+		objA, err := r.Fremote.NewObject(ctx, "a")
+		require.NoError(t, err)
+		objB, err := r.Fremote.NewObject(ctx, "b")
+		require.NoError(t, err)
+
+		assert.False(t, sameRemoteObject(nil, objA))
+		assert.False(t, sameRemoteObject(objA, nil))
+
+		// Same non-empty ID with different remote paths -> same object (in-place move).
+		assert.True(t, sameRemoteObject(&idObject{Object: objA, id: "id-1"}, &idObject{Object: objB, id: "id-1"}))
+		// Different non-empty IDs with the same remote path -> distinct objects (duplicate-name remote).
+		assert.False(t, sameRemoteObject(&idObject{Object: objA, id: "id-1"}, &idObject{Object: objA, id: "id-2"}))
+		// Empty ID falls back to remote path comparison.
+		assert.True(t, sameRemoteObject(&idObject{Object: objA, id: ""}, &idObject{Object: objA, id: "id-2"}))
+		assert.False(t, sameRemoteObject(&idObject{Object: objA, id: ""}, &idObject{Object: objB, id: ""}))
+	})
+
+	t.Run("SameIDInPlaceMovePreserved", func(t *testing.T) {
+		r := fstest.NewRun(t)
+		r.WriteObject(ctx, "tmp", "moved-payload", time.Now())
+		r.WriteObject(ctx, "target", "moved-payload", time.Now())
+
+		idFs := &idRemoteFs{Fs: r.Fremote, ids: map[string]string{"tmp": "id-1", "target": "id-1"}}
+		opt := vfscommon.Opt
+		opt.CachePollInterval = 0
+		opt.WriteBack = 0
+		opt.HandleCaching = 0
+		c, err := New(ctx, idFs, &opt, addVirtual)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.CleanUp()) })
+
+		rawTmp, err := r.Fremote.NewObject(ctx, "tmp")
+		require.NoError(t, err)
+		rawTarget, err := r.Fremote.NewObject(ctx, "target")
+		require.NoError(t, err)
+
+		var removeCalls atomic.Int32
+		staleObj := &idObject{Object: rawTmp, id: "id-1", removeCalls: &removeCalls}
+		curObj := &idObject{Object: rawTarget, id: "id-1"}
+
+		item := c.Item("target")
+		item.removeStaleUpload(ctx, "tmp", staleObj, curObj)
+
+		assert.Equal(t, int32(0), removeCalls.Load())
+		checkObject(t, r, "tmp", "moved-payload")
+	})
+
+	t.Run("DifferentIDReplacementProtected", func(t *testing.T) {
+		r := fstest.NewRun(t)
+		r.WriteObject(ctx, "tmp", "same-size-val", time.Now())
+		r.WriteObject(ctx, "target", "target-data", time.Now())
+
+		// Remote reports a different ID at "tmp" even though size, modtime, and
+		// content match the stale upload, modeling a new object replacing the path.
+		idFs := &idRemoteFs{Fs: r.Fremote, ids: map[string]string{"tmp": "id-new"}}
+		opt := vfscommon.Opt
+		opt.CachePollInterval = 0
+		opt.WriteBack = 0
+		opt.HandleCaching = 0
+		c, err := New(ctx, idFs, &opt, addVirtual)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.CleanUp()) })
+
+		rawTmp, err := r.Fremote.NewObject(ctx, "tmp")
+		require.NoError(t, err)
+		rawTarget, err := r.Fremote.NewObject(ctx, "target")
+		require.NoError(t, err)
+
+		var removeCalls atomic.Int32
+		staleObj := &idObject{Object: rawTmp, id: "id-old", removeCalls: &removeCalls}
+		curObj := &idObject{Object: rawTarget, id: "id-target"}
+
+		item := c.Item("target")
+		item.removeStaleUpload(ctx, "tmp", staleObj, curObj)
+
+		assert.Equal(t, int32(0), removeCalls.Load())
+		checkObject(t, r, "tmp", "same-size-val")
+	})
+
+	t.Run("SameIDStaleRemoved", func(t *testing.T) {
+		r := fstest.NewRun(t)
+		r.WriteObject(ctx, "tmp", "stale-payload", time.Now())
+		r.WriteObject(ctx, "target", "target-data", time.Now())
+
+		idFs := &idRemoteFs{Fs: r.Fremote, ids: map[string]string{"tmp": "id-stale"}}
+		opt := vfscommon.Opt
+		opt.CachePollInterval = 0
+		opt.WriteBack = 0
+		opt.HandleCaching = 0
+		c, err := New(ctx, idFs, &opt, addVirtual)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, c.CleanUp()) })
+
+		rawTmp, err := r.Fremote.NewObject(ctx, "tmp")
+		require.NoError(t, err)
+		rawTarget, err := r.Fremote.NewObject(ctx, "target")
+		require.NoError(t, err)
+
+		var removeCalls atomic.Int32
+		staleObj := &idObject{Object: rawTmp, id: "id-stale", removeCalls: &removeCalls}
+		curObj := &idObject{Object: rawTarget, id: "id-target"}
+
+		item := c.Item("target")
+		item.removeStaleUpload(ctx, "tmp", staleObj, curObj)
+
+		assert.Equal(t, int32(1), removeCalls.Load())
+		_, err = r.Fremote.NewObject(ctx, "tmp")
+		assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	})
+}
+
+func TestItemRenameDuringStoreInStoreFn(t *testing.T) {
+	r, c := newItemTestCache(t)
+	ctx := context.Background()
+
+	item := c.Item("tmp")
+	require.NoError(t, item.Open(nil))
+	_, err := item.WriteAt([]byte("storefn-data"), 0)
+	require.NoError(t, err)
+
+	var (
+		calls     int
+		storedObj fs.Object
+	)
+	storeFn := func(o fs.Object) {
+		calls++
+		if calls == 1 {
+			require.NoError(t, c.Rename("tmp", "target", nil))
+		}
+		storedObj = o
+	}
+
+	require.NoError(t, item.Close(storeFn))
+	assert.Equal(t, 2, calls)
+	assert.False(t, item.IsDirty())
+	assert.Equal(t, "target", item.GetName())
+	require.NotNil(t, storedObj)
+	assert.Equal(t, "target", storedObj.Remote())
+
+	checkObject(t, r, "target", "storefn-data")
+	_, err = r.Fremote.NewObject(ctx, "tmp")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 }
