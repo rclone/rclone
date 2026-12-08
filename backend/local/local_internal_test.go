@@ -483,6 +483,60 @@ func TestSymlinkSkippedWriteThroughBlocked(t *testing.T) {
 	assert.Equal(t, "UPDATED", string(got))
 }
 
+// TestSymlinkSkippedReadBlocked checks that without -L or -l a symlink,
+// which is skipped when listing, can't be found by name or read through,
+// so its target outside the root can't be read or have its metadata set.
+func TestSymlinkSkippedReadBlocked(t *testing.T) {
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	require.NoError(t, os.WriteFile(secret, []byte("SECRET"), 0600))
+
+	r := fstest.NewRun(t)
+	f := r.Flocal.(*Fs)
+	defer func() {
+		f.opt.FollowSymlinks = false
+		f.opt.TranslateSymlinks = false
+		f.lstat = os.Lstat
+	}()
+	f.opt.FollowSymlinks = false
+	f.opt.TranslateSymlinks = false
+	f.lstat = os.Lstat
+
+	require.NoError(t, os.MkdirAll(f.root, 0777))
+	link := filepath.Join(f.root, "link.txt")
+	require.NoError(t, os.Symlink(secret, link))
+
+	_, err := f.NewObject(ctx, "link.txt")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+
+	// A file replaced with a symlink after it was found isn't read through
+	require.NoError(t, putFile(ctx, f, "swap.txt", "SWAP"))
+	o, err := f.NewObject(ctx, "swap.txt")
+	require.NoError(t, err)
+	swap := filepath.Join(f.root, "swap.txt")
+	require.NoError(t, os.Remove(swap))
+	require.NoError(t, os.Symlink(secret, swap))
+	_, err = o.Open(ctx)
+	assert.ErrorIs(t, err, errReadSymlink)
+	_, err = o.Hash(ctx, hash.MD5)
+	assert.ErrorIs(t, err, errReadSymlink)
+
+	// With -L the symlink is treated as the file it points to
+	f.opt.FollowSymlinks = true
+	f.lstat = os.Stat
+	o, err = f.NewObject(ctx, "link.txt")
+	require.NoError(t, err)
+	in, err := o.Open(ctx)
+	require.NoError(t, err)
+	got, err := io.ReadAll(in)
+	require.NoError(t, in.Close())
+	require.NoError(t, err)
+	assert.Equal(t, "SECRET", string(got))
+}
+
 // TestDirMetadataThroughPlantedSymlinkBlocked checks metadata +
 // symlinks can't write outside the root.
 func TestDirMetadataThroughPlantedSymlinkBlocked(t *testing.T) {
