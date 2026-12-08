@@ -1426,13 +1426,22 @@ func (o *Object) Remote() string {
 
 // Hash returns the SHA1 or MD5 of an object returning a lowercase hex string
 func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
-	if t == hash.MD5 && o.fs.hasOCMD5 {
-		return o.md5, nil
+	var sum string
+	switch {
+	case t == hash.MD5 && o.fs.hasOCMD5:
+		sum = o.md5
+	case t == hash.SHA1 && (o.fs.hasOCSHA1 || o.fs.hasMESHA1):
+		sum = o.sha1
+	default:
+		return "", hash.ErrUnsupported
 	}
-	if t == hash.SHA1 && (o.fs.hasOCSHA1 || o.fs.hasMESHA1) {
-		return o.sha1, nil
+	// OpenCloud stores no checksum for empty files, so report the
+	// empty file's hash instead of none.
+	if sum == "" && o.hasMetaData && o.size == 0 {
+		sums, err := hash.StreamTypes(bytes.NewReader(nil), hash.NewHashSet(t))
+		return sums[t], err
 	}
-	return "", hash.ErrUnsupported
+	return sum, nil
 }
 
 // Size returns the size of an object in bytes
@@ -1636,7 +1645,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return fmt.Errorf("Update mkParentDir failed: %w", err)
 	}
 
-	if o.fs.canTus && src.Size() != 0 { // supports the tus upload protocol, ie. OpenCloud and InfiniteScale
+	// tus only for files above one chunk or of unknown size;
+	// a single PUT is cheaper for the rest and carries X-OC-Mtime and OC-Checksum.
+	if o.fs.canTus && src.Size() != 0 && (src.Size() < 0 || src.Size() > int64(o.fs.opt.ChunkSize)) {
 		fs.Debugf(src, "Update will use the tus protocol to upload")
 		contentType := fs.MimeType(ctx, src)
 		err = o.updateViaTus(ctx, in, contentType, src, options...)
