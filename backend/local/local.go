@@ -456,6 +456,7 @@ var (
 	errLinkTargetTooLong = errors.New("symlink target is too long to be a path")
 	errLinkNameInvalid   = errors.New("translated link needs a file name before the \"" + fs.LinkSuffix + "\" suffix")
 	errWriteSymlink      = errors.New("can't write through symlink without -L/--copy-links")
+	errReadSymlink       = errors.New("can't read through symlink without -L/--copy-links")
 )
 
 // NewFs constructs an Fs from the path
@@ -632,8 +633,10 @@ func (f *Fs) newObjectWithInfo(remote string, info os.FileInfo) (fs.Object, erro
 			}
 			return nil, err
 		}
-		// Handle the odd case, that a symlink was specified by name without the link suffix
-		if o.fs.opt.TranslateSymlinks && o.mode&os.ModeSymlink != 0 && !o.translatedLink {
+		// A symlink named without the link suffix with -l/--links, or
+		// any symlink without -L/--copy-links (in which case it is
+		// skipped when listing), isn't an object.
+		if o.mode&os.ModeSymlink != 0 && !o.translatedLink {
 			return nil, fs.ErrorObjectNotFound
 		}
 
@@ -1384,7 +1387,7 @@ func (o *Object) Hash(ctx context.Context, r hash.Type) (string, error) {
 
 		if !o.translatedLink {
 			var fd *os.File
-			fd, err = o.fs.openRead(o.path)
+			fd, err = o.openRead()
 			if fd != nil {
 				in = fd
 			}
@@ -1553,6 +1556,27 @@ func (o *Object) openTranslatedLink(offset, limit int64) (lrc io.ReadCloser, err
 	return readers.NewLimitedReadCloser(io.NopCloser(strings.NewReader(linkdst[offset:])), limit), nil
 }
 
+// openRead opens the file at o.path for reading. Without -L/--copy-links it
+// returns errReadSymlink rather than following a symlink there, which the
+// file may have been replaced with since o was last stat-ed. With
+// -l/--links the read is confined to f.root.
+func (o *Object) openRead() (*os.File, error) {
+	if o.fs.opt.FollowSymlinks {
+		return file.Open(o.path)
+	}
+	o.fs.objectMetaMu.RLock()
+	mode := o.mode
+	o.fs.objectMetaMu.RUnlock()
+	if mode&os.ModeSymlink != 0 {
+		return nil, fserrors.NoRetryError(fmt.Errorf("%q: %w", o.path, errReadSymlink))
+	}
+	if o.fs.confineReads() {
+		return o.fs.openRead(o.path)
+	}
+	// oNoFollow closes the race between the stat and the open
+	return file.OpenFile(o.path, os.O_RDONLY|oNoFollow, 0)
+}
+
 // Open an object for read
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.ReadCloser, err error) {
 	var offset, limit int64 = 0, -1
@@ -1595,7 +1619,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		return o.openTranslatedLink(offset, limit)
 	}
 
-	fd, err := o.fs.openRead(o.path)
+	fd, err := o.openRead()
 	if err != nil {
 		return
 	}
