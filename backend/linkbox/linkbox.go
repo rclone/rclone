@@ -947,14 +947,18 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 		return nil, fmt.Errorf("getting quota failed: %w", err)
 	}
 	total, used := result.Data.SizeCap, result.Data.SizeCurr
-	if total <= 0 || used < 0 || used > total {
-		return nil, fmt.Errorf("unexpected quota: total=%d used=%d", total, used)
+	usage := &fs.Usage{}
+	if total > 0 {
+		usage.Total = fs.NewUsageValue(total)
 	}
-	return &fs.Usage{
-		Total: fs.NewUsageValue(total),
-		Used:  fs.NewUsageValue(used),
-		Free:  fs.NewUsageValue(total - used),
-	}, nil
+	// The API can return a negative size_curr, so leave out values which are nonsense
+	if used >= 0 {
+		usage.Used = fs.NewUsageValue(used)
+		if total > 0 && used <= total {
+			usage.Free = fs.NewUsageValue(total - used)
+		}
+	}
+	return usage, nil
 }
 
 // Features returns the optional features of this Fs
