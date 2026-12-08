@@ -103,7 +103,7 @@ type Fs struct {
 	pacer      *fs.Pacer
 	m          configmap.Mapper // config mapper for saving tokens
 	webToken   string           // token from web API login
-	webTokenMu sync.Mutex       // protects webToken
+	webTokenMu *sync.Mutex      // protects webToken
 }
 
 // Object is a remote object that has been stat'd (so it exists, but is not necessarily open for reading)
@@ -147,14 +147,15 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}
 
 	f := &Fs{
-		name:   name,
-		opt:    *opt,
-		root:   root,
-		ci:     ci,
-		srv:    rest.NewClient(fshttp.NewClient(ctx)),
-		cdnSrv: rest.NewClient(cdnClient),
-		pacer:  fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep))),
-		m:      m,
+		name:       name,
+		opt:        *opt,
+		root:       root,
+		ci:         ci,
+		srv:        rest.NewClient(fshttp.NewClient(ctx)),
+		cdnSrv:     rest.NewClient(cdnClient),
+		pacer:      fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep))),
+		m:          m,
+		webTokenMu: new(sync.Mutex),
 	}
 	f.dirCache = dircache.New(root, rootID, f)
 
@@ -183,7 +184,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		// Assume it is a file
 		newRoot, remote := dircache.SplitPath(root)
-		tempF := *f //nolint:govet // copying mutex is OK here as it is a new Fs
+		tempF := *f
 		tempF.dirCache = dircache.New(newRoot, rootID, &tempF)
 		tempF.root = newRoot
 		// Make new Fs which is the parent
