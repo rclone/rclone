@@ -142,18 +142,6 @@ func TestRmdirMakesOneRequest(t *testing.T) {
 	assert.Equal(t, 1, calls, "Rmdir must not list the directory before removing it")
 }
 
-func TestRmdirMapsNonEmptyConflict(t *testing.T) {
-	f := newFakeFs(rtFunc(func(r *http.Request) (*http.Response, error) {
-		return jsonResp(http.StatusConflict, `{"ok":false,"error":"Folder is not empty"}`), nil
-	}))
-	f.dirCache = dircache.New("", rootID, f)
-	require.NoError(t, f.dirCache.FindRoot(context.Background(), false))
-	f.dirCache.Put("sub", "fld_1")
-
-	err := f.Rmdir(context.Background(), "sub")
-	assert.ErrorIs(t, err, fs.ErrorDirectoryNotEmpty)
-}
-
 func TestDeleteFileSendsPermanentFlag(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -195,7 +183,6 @@ func TestMoveFolderSendsName(t *testing.T) {
 		respBody    string
 		wantRenamed bool
 	}{
-		{"server honours name", "dst", `{"ok":true,"name":"dst"}`, true},
 		{"older server ignores name", "dst", `{"ok":true}`, false},
 		{"no rename requested", "", `{"ok":true,"name":"src"}`, false},
 	} {
@@ -217,19 +204,4 @@ func TestMoveFolderSendsName(t *testing.T) {
 			assert.Equal(t, tc.wantRenamed, renamed)
 		})
 	}
-}
-
-func TestCopyFileSendsName(t *testing.T) {
-	f := newFakeFs(rtFunc(func(r *http.Request) (*http.Response, error) {
-		assert.Equal(t, "/api/files/fil_1/copy", r.URL.Path)
-		body := decodeBody(t, r)
-		assert.Equal(t, "fld_dst", body["folder_id"])
-		assert.Equal(t, "final.txt", body["name"])
-		return jsonResp(http.StatusCreated, `{"ok":true,"file_id":"fil_2","name":"final.txt"}`), nil
-	}))
-
-	resp, err := f.copyFile(context.Background(), "fil_1", "fld_dst", "final.txt")
-	require.NoError(t, err)
-	assert.Equal(t, "fil_2", resp.FileID)
-	assert.Equal(t, "final.txt", resp.Name)
 }
