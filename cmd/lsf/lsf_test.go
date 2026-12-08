@@ -43,6 +43,32 @@ func TestLsfWriteError(t *testing.T) {
 	require.ErrorIs(t, Lsf(context.Background(), f, w), io.ErrClosedPipe)
 }
 
+type failAfterFirstWrite struct {
+	output       bytes.Buffer
+	failedWrites int
+}
+
+// Write records the first listing line and rejects subsequent writes.
+func (w *failAfterFirstWrite) Write(p []byte) (int, error) {
+	if w.output.Len() != 0 {
+		w.failedWrites++
+		return 0, io.ErrClosedPipe
+	}
+	return w.output.Write(p)
+}
+
+func TestLsfWriteErrorMidListing(t *testing.T) {
+	fstest.Initialise()
+	f, err := fs.NewFs(context.Background(), "testfiles")
+	require.NoError(t, err)
+	w := new(failAfterFirstWrite)
+
+	err = Lsf(context.Background(), f, w)
+	assert.Equal(t, "file1\n", w.output.String())
+	assert.Equal(t, 1, w.failedWrites)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+}
+
 func TestRecurseFlag(t *testing.T) {
 	fstest.Initialise()
 	buf := new(bytes.Buffer)
