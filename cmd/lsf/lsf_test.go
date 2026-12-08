@@ -3,6 +3,7 @@ package lsf
 import (
 	"bytes"
 	"context"
+	"io"
 	"strings"
 	"testing"
 
@@ -29,6 +30,17 @@ file2
 file3
 subdir/
 `, buf.String())
+}
+
+func TestLsfWriteError(t *testing.T) {
+	fstest.Initialise()
+	f, err := fs.NewFs(context.Background(), "testfiles")
+	require.NoError(t, err)
+	r, w := io.Pipe()
+	require.NoError(t, r.Close())
+	defer w.Close()
+
+	require.ErrorIs(t, Lsf(context.Background(), f, w), io.ErrClosedPipe)
 }
 
 func TestRecurseFlag(t *testing.T) {
