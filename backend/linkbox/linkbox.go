@@ -103,7 +103,7 @@ type Fs struct {
 	pacer      *fs.Pacer
 	m          configmap.Mapper // config mapper for saving tokens
 	webToken   string           // token from web API login
-	webTokenMu sync.Mutex       // protects webToken
+	webTokenMu *sync.Mutex      // protects webToken
 }
 
 // Object is a remote object that has been stat'd (so it exists, but is not necessarily open for reading)
@@ -147,14 +147,15 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}
 
 	f := &Fs{
-		name:   name,
-		opt:    *opt,
-		root:   root,
-		ci:     ci,
-		srv:    rest.NewClient(fshttp.NewClient(ctx)),
-		cdnSrv: rest.NewClient(cdnClient),
-		pacer:  fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep))),
-		m:      m,
+		name:       name,
+		opt:        *opt,
+		root:       root,
+		ci:         ci,
+		srv:        rest.NewClient(fshttp.NewClient(ctx)),
+		cdnSrv:     rest.NewClient(cdnClient),
+		pacer:      fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep))),
+		m:          m,
+		webTokenMu: new(sync.Mutex),
 	}
 	f.dirCache = dircache.New(root, rootID, f)
 
@@ -183,7 +184,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		// Assume it is a file
 		newRoot, remote := dircache.SplitPath(root)
-		tempF := *f //nolint:govet // copying mutex is OK here as it is a new Fs
+		tempF := *f
 		tempF.dirCache = dircache.New(newRoot, rootID, &tempF)
 		tempF.root = newRoot
 		// Make new Fs which is the parent
@@ -947,14 +948,18 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 		return nil, fmt.Errorf("getting quota failed: %w", err)
 	}
 	total, used := result.Data.SizeCap, result.Data.SizeCurr
-	if total <= 0 || used < 0 || used > total {
-		return nil, fmt.Errorf("unexpected quota: total=%d used=%d", total, used)
+	usage := &fs.Usage{}
+	if total > 0 {
+		usage.Total = fs.NewUsageValue(total)
 	}
-	return &fs.Usage{
-		Total: fs.NewUsageValue(total),
-		Used:  fs.NewUsageValue(used),
-		Free:  fs.NewUsageValue(total - used),
-	}, nil
+	// The API can return a negative size_curr, so leave out values which are nonsense
+	if used >= 0 {
+		usage.Used = fs.NewUsageValue(used)
+		if total > 0 && used <= total {
+			usage.Free = fs.NewUsageValue(total - used)
+		}
+	}
+	return usage, nil
 }
 
 // Features returns the optional features of this Fs
