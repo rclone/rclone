@@ -455,6 +455,7 @@ var (
 	errSymlinkLoop       = errors.New("loop detected: points to a parent directory")
 	errLinkTargetTooLong = errors.New("symlink target is too long to be a path")
 	errLinkNameInvalid   = errors.New("translated link needs a file name before the \"" + fs.LinkSuffix + "\" suffix")
+	errWriteSymlink      = errors.New("can't write through symlink without -L/--copy-links")
 )
 
 // NewFs constructs an Fs from the path
@@ -1756,9 +1757,23 @@ func (f *Fs) checkSource(localPath string) error {
 // symlinks it goes through os.Root so a symlink planted at the path, or at any
 // parent, is never followed out of the destination. The returned file is
 // independent of the root, which is closed before returning.
+//
+// Without -L/--copy-links or -l/--links a symlink at localPath is skipped
+// when listing and reading, so it returns errWriteSymlink rather than
+// opening the file the symlink points to.
 func (f *Fs) openFile(localPath string, flags int, perm os.FileMode) (fi *os.File, err error) {
-	if !f.opt.TranslateSymlinks {
+	if f.opt.FollowSymlinks {
 		return file.OpenFile(localPath, flags, perm)
+	}
+	if !f.opt.TranslateSymlinks {
+		// Junctions (os.ModeIrregular on Windows) aren't checked as they
+		// are directories which can't be opened for writing, and other
+		// reparse points such as cloud placeholders are real files.
+		if fi, err := os.Lstat(localPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fserrors.NoRetryError(fmt.Errorf("%q: %w", localPath, errWriteSymlink))
+		}
+		// oNoFollow closes the race between the Lstat and the open
+		return file.OpenFile(localPath, flags|oNoFollow, perm)
 	}
 	root, rel, err := f.osRoot(localPath)
 	if err != nil {

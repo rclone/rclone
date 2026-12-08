@@ -434,6 +434,55 @@ func TestSymlinkInTreeWriteThroughWorks(t *testing.T) {
 	require.Equal(t, "world", string(got))
 }
 
+// TestSymlinkSkippedWriteThroughBlocked checks that without -L or -l a
+// symlink, which is skipped when listing and reading, isn't written
+// through either, so a write to its name can't land outside the root.
+func TestSymlinkSkippedWriteThroughBlocked(t *testing.T) {
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	require.NoError(t, os.WriteFile(secret, []byte("ORIGINAL"), 0666))
+	created := filepath.Join(outside, "created.txt")
+
+	r := fstest.NewRun(t)
+	f := r.Flocal.(*Fs)
+	defer func() {
+		f.opt.FollowSymlinks = false
+		f.opt.TranslateSymlinks = false
+		f.lstat = os.Lstat
+	}()
+	f.opt.FollowSymlinks = false
+	f.opt.TranslateSymlinks = false
+	f.lstat = os.Lstat
+
+	require.NoError(t, os.MkdirAll(f.root, 0777))
+	require.NoError(t, os.Symlink(secret, filepath.Join(f.root, "link.txt")))
+	require.NoError(t, os.Symlink(created, filepath.Join(f.root, "dangling.txt")))
+
+	err := putFile(ctx, f, "link.txt", "PWNED")
+	require.ErrorIs(t, err, errWriteSymlink)
+	_, err = f.OpenWriterAt(ctx, "link.txt", 5)
+	require.ErrorIs(t, err, errWriteSymlink)
+	got, err := os.ReadFile(secret)
+	require.NoError(t, err)
+	assert.Equal(t, "ORIGINAL", string(got))
+
+	err = putFile(ctx, f, "dangling.txt", "CREATED")
+	require.ErrorIs(t, err, errWriteSymlink)
+	_, err = os.Lstat(created)
+	assert.True(t, os.IsNotExist(err), "a file was created outside the root")
+
+	// With -L the symlink is treated as the file it points to
+	f.opt.FollowSymlinks = true
+	f.lstat = os.Stat
+	require.NoError(t, putFile(ctx, f, "link.txt", "UPDATED"))
+	got, err = os.ReadFile(secret)
+	require.NoError(t, err)
+	assert.Equal(t, "UPDATED", string(got))
+}
+
 // TestDirMetadataThroughPlantedSymlinkBlocked checks metadata +
 // symlinks can't write outside the root.
 func TestDirMetadataThroughPlantedSymlinkBlocked(t *testing.T) {
