@@ -438,6 +438,15 @@ func TestHTTP2HealthCheckConfig(t *testing.T) {
 	assert.Equal(t, 30*time.Second, enabled.SendPingTimeout)
 	assert.Equal(t, 15*time.Second, enabled.PingTimeout)
 
+	customTr := NewTransportCustom(ctx, func(tr *http.Transport) {
+		require.NotNil(t, tr.HTTP2)
+		tr.HTTP2.SendPingTimeout = 5 * time.Second
+		tr.HTTP2.PingTimeout = 2 * time.Second
+	})
+	require.NotNil(t, customTr.HTTP2)
+	assert.Equal(t, 5*time.Second, customTr.HTTP2.SendPingTimeout)
+	assert.Equal(t, 2*time.Second, customTr.HTTP2.PingTimeout)
+
 	ci.DisableHTTP2 = true
 	var disabled *http.HTTP2Config
 	NewTransportCustom(ctx, func(tr *http.Transport) {

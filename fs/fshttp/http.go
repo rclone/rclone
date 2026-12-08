@@ -290,11 +290,15 @@ func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *T
 	if ci.DisableHTTP2 {
 		t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 	} else {
-		// Ensure net/http configures a fresh HTTP/2 transport using t.HTTP2 below,
-		// even if http.DefaultTransport.TLSNextProto was already initialized.
+		// Reset the entire TLSNextProto map copied from http.DefaultTransport so
+		// net/http rebuilds it from t.HTTP2 instead of reusing any pre-registered
+		// protocol handlers.
 		t.TLSNextProto = nil
 		// Detect half-open HTTP/2 connections (e.g. after VPN route changes or suspend)
 		// instead of waiting for ResponseHeaderTimeout on a dead pooled socket.
+		// A 30s idle window before sending a PING avoids extra traffic on busy
+		// connections, and a 15s ACK timeout caps detection around 45s (a deliberate
+		// trade-off even when --timeout is set lower).
 		t.HTTP2 = &http.HTTP2Config{
 			SendPingTimeout: 30 * time.Second,
 			PingTimeout:     15 * time.Second,
