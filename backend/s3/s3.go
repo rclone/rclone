@@ -2239,6 +2239,7 @@ func (ls *v1List) List(ctx context.Context) (resp *s3.ListObjectsV2Output, versi
 		}
 		nextMarker = &decoded
 	}
+	// Reject an immediate repeat (matching AWS botocore); multi-page cycles are out of scope.
 	if deref(respv1.IsTruncated) && ls.req.Marker != nil && nextMarker != nil && *ls.req.Marker == *nextMarker {
 		return nil, nil, errors.New("s3 protocol error: received listing v1 with repeated Marker")
 	}
@@ -2285,6 +2286,7 @@ func (ls *v2List) List(ctx context.Context) (resp *s3.ListObjectsV2Output, versi
 		if resp.NextContinuationToken == nil || *resp.NextContinuationToken == "" {
 			return nil, nil, errors.New("s3 protocol error: received listing v2 with IsTruncated set and no NextContinuationToken. Should you be using `--s3-list-version 1`?")
 		}
+		// Reject an immediate repeat (matching AWS botocore); multi-page cycles are out of scope.
 		if ls.req.ContinuationToken != nil && *ls.req.ContinuationToken == *resp.NextContinuationToken {
 			return nil, nil, errors.New("s3 protocol error: received listing v2 with repeated NextContinuationToken")
 		}
@@ -2437,6 +2439,7 @@ func (ls *versionsList) List(ctx context.Context) (resp *s3.ListObjectsV2Output,
 		}
 		nextKeyMarker = &decoded
 	}
+	// Reject an immediate repeat (matching AWS botocore); multi-page cycles are out of scope.
 	if deref(respVersions.IsTruncated) && ls.req.KeyMarker != nil && nextKeyMarker != nil &&
 		*ls.req.KeyMarker == *nextKeyMarker && sameOptString(ls.req.VersionIdMarker, nextVersionIDMarker) {
 		return nil, nil, errors.New("s3 protocol error: received versions listing with repeated key and version ID markers")

@@ -881,4 +881,29 @@ func TestListRepeatedToken(t *testing.T) {
 		assert.Len(t, entries, 4)
 		assert.Equal(t, int32(4), requests.Load())
 	})
+
+	t.Run("VersionsTruncatedEmptyKeyMarker", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if n := requests.Add(1); n > 1 {
+				t.Errorf("unexpected request %d", n)
+				http.Error(w, "loop guard", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>bucket</Name><MaxKeys>1</MaxKeys>
+  <IsTruncated>true</IsTruncated><NextKeyMarker></NextKeyMarker>
+  <Version><Key>a</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag><Size>1</Size></Version>
+</ListVersionsResult>`))
+		}))
+		defer server.Close()
+
+		f := newTestFs(t, server.URL, ",versions")
+		_, err := f.List(ctx, "")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "with no NextKeyMarker")
+		assert.Equal(t, int32(1), requests.Load())
+	})
 }
