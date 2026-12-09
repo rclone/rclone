@@ -177,16 +177,18 @@ type FilesMap map[string]struct{}
 
 // Filter describes any filtering in operation
 type Filter struct {
-	Opt         Options
-	ModTimeFrom time.Time
-	ModTimeTo   time.Time
-	fileRules   rules
-	dirRules    rules
-	metaRules   rules
-	files       FilesMap // files if filesFrom
-	dirs        FilesMap // dirs from filesFrom
-	hashFilterN uint64   // if non 0 do hash filtering
-	hashFilterK uint64   // select partition K/N
+	Opt               Options
+	ModTimeFrom       time.Time
+	ModTimeTo         time.Time
+	fileRules         rules
+	dirRules          rules
+	listDirRules      rules
+	listDirHasInclude bool
+	metaRules         rules
+	files             FilesMap // files if filesFrom
+	dirs              FilesMap // dirs from filesFrom
+	hashFilterN       uint64   // if non 0 do hash filtering
+	hashFilterK       uint64   // select partition K/N
 }
 
 // NewFilter parses the command line options and creates a Filter
@@ -344,6 +346,12 @@ func (f *Filter) Add(Include bool, glob string) error {
 	if err != nil {
 		return err
 	}
+	if Include {
+		f.listDirHasInclude = true
+	}
+	if Include || glob != "/**" {
+		f.listDirRules.add(Include, re)
+	}
 	if isFileRule {
 		f.fileRules.add(Include, re)
 		// If include rule work out what directories are needed to scan
@@ -416,6 +424,8 @@ func (f *Filter) Files() FilesMap {
 func (f *Filter) Clear() {
 	f.fileRules.clear()
 	f.dirRules.clear()
+	f.listDirRules.clear()
+	f.listDirHasInclude = false
 	f.metaRules.clear()
 }
 
@@ -498,6 +508,28 @@ func (f *Filter) IncludeDirectory(ctx context.Context, fs fs.Fs) func(string) (b
 		remote += "/"
 		return f.dirRules.include(remote), nil
 	}
+}
+
+// IncludeDirectoryForListing reports whether a directory matches a filter rule
+// itself, rather than only being included to allow traversal.
+func (f *Filter) IncludeDirectoryForListing(ctx context.Context, fs fs.Fs, remote string) (include, excluded bool, err error) {
+	remote = strings.Trim(remote, "/")
+	excluded, err = f.DirContainsExcludeFile(ctx, fs, remote)
+	if err != nil || excluded {
+		return false, excluded, err
+	}
+	if f.files != nil {
+		_, include = f.dirs[remote]
+		return include, false, nil
+	}
+	for _, name := range []string{remote + "/", remote} {
+		for _, rule := range f.listDirRules.rules {
+			if rule.Match(name) {
+				return rule.Include, !rule.Include, nil
+			}
+		}
+	}
+	return !f.listDirHasInclude, false, nil
 }
 
 // DirContainsExcludeFile checks if exclude file is present in a
@@ -732,6 +764,8 @@ func AddConfig(ctx context.Context) (context.Context, *Filter) {
 	*cCopy = *c
 	cCopy.fileRules = c.fileRules.clone()
 	cCopy.dirRules = c.dirRules.clone()
+	cCopy.listDirRules = c.listDirRules.clone()
+	cCopy.listDirHasInclude = c.listDirHasInclude
 	cCopy.metaRules = c.metaRules.clone()
 	newCtx := context.WithValue(ctx, configContextKey, cCopy)
 	return newCtx, cCopy
