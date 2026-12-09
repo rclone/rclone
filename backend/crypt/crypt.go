@@ -532,6 +532,10 @@ func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options [
 		wrappedIn = wrap(wrappedIn)
 	}
 
+	if ht != hash.None {
+		options = append(options[:len(options):len(options)], &fs.HashesOption{Hashes: hash.NewHashSet(ht)})
+	}
+
 	// Transfer the data
 	o, err := put(ctx, wrappedIn, f.newObjectInfo(src, encrypter.nonce), options...)
 	if err != nil {
