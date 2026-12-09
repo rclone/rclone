@@ -308,6 +308,18 @@ type Fs struct {
 	quirks       quirks             // internal maintenance flags
 }
 
+// parseRoot returns the root path in the internal form: leading and trailing
+// slashes trimmed and names normalized to NFC, since Mail.ru rejects names in
+// NFD form (macOS Finder passes NFD). When the configured root names a file
+// (isFile), the parent directory is used instead, so it is NFC too.
+func parseRoot(root string, isFile bool) string {
+	root = norm.NFC.String(strings.Trim(root, "/"))
+	if isFile {
+		root = parentDir(root)
+	}
+	return root
+}
+
 // NewFs constructs an Fs from the path, container:path
 func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
 	// fs.Debugf(nil, ">>> NewFs %q %q", name, root)
@@ -326,7 +338,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	rootIsDir := strings.HasSuffix(root, "/")
 	// However the f.root string should not have leading or trailing slashes
 	// Mail.ru requires names in NFC form, so normalize the root too.
-	root = norm.NFC.String(strings.Trim(root, "/"))
+	root = parseRoot(root, false)
 
 	ci := fs.GetConfig(ctx)
 	f := &Fs{
@@ -381,11 +393,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		rootIsDir = (dirSize >= 0)
 		// Ignore non-existing item and other errors
 		if err == nil && !rootIsDir {
-			root = path.Dir(f.root)
-			if root == "." {
-				root = ""
-			}
-			f.root = root
+			// The root is a file, so point the Fs at its parent directory;
+			// it stays NFC because the file check above used the normalized root.
+			f.root = parseRoot(f.root, true)
 			// Return fs that points to the parent and signal rclone to do filtering
 			return f, fs.ErrorIsFile
 		}
@@ -532,7 +542,10 @@ func (f *Fs) absPath(remote string) string {
 // relPath converts absolute home path to root-relative remote
 // Note that f.root can not have leading and trailing slashes
 func (f *Fs) relPath(absPath string) (string, error) {
-	target := strings.Trim(absPath, "/")
+	// f.root is always normalized to NFC, so normalize the argument too to
+	// keep the two in the same form. Paths from server listings are NFC
+	// already, but locally built ones may be in NFD like on macOS.
+	target := norm.NFC.String(strings.Trim(absPath, "/"))
 	if f.root == "" {
 		return target, nil
 	}
