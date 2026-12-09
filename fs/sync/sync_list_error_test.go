@@ -10,6 +10,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/stretchr/testify/assert"
@@ -27,6 +28,32 @@ func (f *errorListFs) List(ctx context.Context, dir string) (fs.DirEntries, erro
 		return nil, fmt.Errorf("failed to open directory %q: permission denied", dir)
 	}
 	return f.Fs.List(ctx, dir)
+}
+
+// partialErrorListFs returns only file entries for dir, notes a listing
+// error with RecordListError, and returns a nil error so a partial
+// listing looks successful unless recorded errors are checked.
+type partialErrorListFs struct {
+	fs.Fs
+	dir string
+}
+
+func (f *partialErrorListFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	entries, err := f.Fs.List(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	if dir != f.dir {
+		return entries, nil
+	}
+	_ = accounting.RecordListError(ctx, fserrors.NoRetryError(fmt.Errorf("partial listing of %q failed", dir)))
+	var partial fs.DirEntries
+	for _, entry := range entries {
+		if _, ok := entry.(fs.Object); ok {
+			partial = append(partial, entry)
+		}
+	}
+	return partial, nil
 }
 
 // TestSyncUnlistableSrcDir checks that a source directory which cannot
@@ -158,4 +185,27 @@ func TestSyncDeleteDuringEmptySourceDir(t *testing.T) {
 	require.NoError(t, Sync(ctx, r.Fremote, r.Flocal, false))
 	assert.False(t, accounting.GlobalStats().Errored())
 	r.CheckRemoteItems(t, kept)
+}
+
+// TestSyncUnlistableSrcDirPartialListing checks that a recorded listing
+// error still protects destination-only entries when the source returned
+// some entries for that directory. Listed matches are still transferred.
+func TestSyncUnlistableSrcDirPartialListing(t *testing.T) {
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.DeleteMode = fs.DeleteModeDuring
+	r := fstest.NewRun(t)
+
+	fileOK := r.WriteFile("ok/a", "1", t1)
+	fileSrcZ := r.WriteFile("z/b", "2", t1)
+	fileSrcHidden := r.WriteFile("z/sub/hidden", "hidden", t1)
+	r.WriteObject(ctx, "z/b", "old", t1)
+	fileKeep := r.WriteObject(ctx, "z/sub/c", "keep", t1)
+
+	accounting.GlobalStats().ResetCounters()
+	fsrc := &partialErrorListFs{Fs: r.Flocal, dir: "z"}
+	require.NoError(t, Sync(ctx, r.Fremote, fsrc, false))
+	require.Error(t, accounting.GlobalStats().GetLastError())
+
+	r.CheckRemoteItems(t, fileOK, fileSrcZ, fileKeep)
+	r.CheckLocalItems(t, fileOK, fileSrcZ, fileSrcHidden)
 }

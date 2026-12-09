@@ -57,13 +57,20 @@ type March struct {
 type Marcher interface {
 	// SrcOnly is called for a DirEntry found only in the source
 	SrcOnly(src fs.DirEntry) (recurse bool)
-	// DstOnly is called for a DirEntry found only in the destination
+	// DstOnly is called for a DirEntry found only in the destination.
+	// When the Callback also implements SrcListErrorer and the source
+	// listing for that directory failed, DstOnly is not called for the
+	// held destination-only entries of that directory.
 	DstOnly(dst fs.DirEntry) (recurse bool)
 	// Match is called for a DirEntry found both in the source and destination
 	Match(ctx context.Context, dst, src fs.DirEntry) (recurse bool)
 }
 
 // SrcListErrorer is an optional extension of Marcher.
+//
+// Marchers that implement it opt into skipping DstOnly for a directory
+// whose source listing failed. Marchers that do not keep the previous
+// behaviour and still receive every destination-only entry.
 type SrcListErrorer interface {
 	// SrcListError is called with the source remote whose listing failed.
 	SrcListError(srcRemote string)
@@ -411,7 +418,6 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		srcChan                = make(chan fs.DirEntry, 100)
 		dstChan                = make(chan fs.DirEntry, 100)
 		srcListErr, dstListErr error
-		srcEntries             int
 		dstListCancelled       bool
 		wg                     sync.WaitGroup
 		ci                     = fs.GetConfig(m.Ctx)
@@ -427,7 +433,6 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		srcCtx, listFailed = accounting.WithListErrors(m.Ctx)
 		wg.Go(func() {
 			srcListErr = m.srcListDir(srcCtx, job.srcRemote, func(entries fs.DirEntries) error {
-				srcEntries += len(entries)
 				for _, entry := range entries {
 					srcChan <- entry
 				}
@@ -536,8 +541,9 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 	}
 
 	// Hold destination-only entries until the source listing has finished.
-	// If it failed, or reported an error and returned nothing, it is not
-	// an empty directory and those entries must not be reported as extra.
+	// That means deletes for a directory run after that directory's matches
+	// rather than interleaved as entries stream in, and the slice retains
+	// every destination-only entry until the listing finishes.
 	var dstOnly []fs.DirEntry
 	err := m.matchListings(srcChan, dstChan, dstCancel, func(src fs.DirEntry) {
 		recurse := m.Callback.SrcOnly(src)
@@ -568,11 +574,13 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 
 	// Wait for listings to complete and report errors
 	wg.Wait()
-	srcFailed := srcListErr != nil || (srcEntries == 0 && listFailed())
-	if srcFailed {
-		if le, ok := m.Callback.(SrcListErrorer); ok {
-			le.SrcListError(job.srcRemote)
-		}
+	// Any returned or recorded listing error means the directory was not
+	// listed completely, including a partial listing that still returned
+	// some entries through RecordListError.
+	srcFailed := srcListErr != nil || listFailed()
+	le, skipDstOnly := m.Callback.(SrcListErrorer)
+	if srcFailed && skipDstOnly {
+		le.SrcListError(job.srcRemote)
 	} else {
 		for _, dst := range dstOnly {
 			recurse := m.Callback.DstOnly(dst)

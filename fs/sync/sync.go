@@ -897,7 +897,10 @@ func (s *syncCopyMove) run() error {
 }
 
 // SrcListError records that listing the source directory dir failed.
-// The destination directory modtime is left unchanged.
+// When directory modtimes are applied after the sync, the failed
+// directory is removed from modifiedDirs so its destination modtime
+// is left unchanged. When they are applied during Match instead, that
+// path never records the directory here, so there is nothing to clear.
 func (s *syncCopyMove) SrcListError(dir string) {
 	if !s.setDirModTime || !s.setDirModTimeAfter {
 		return
