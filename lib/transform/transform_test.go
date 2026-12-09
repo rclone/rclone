@@ -3,9 +3,11 @@ package transform
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -236,4 +238,33 @@ func TestTitlecase(t *testing.T) {
 		got := Path(ctx, test.path, false)
 		assert.Equal(t, test.want, got)
 	}
+}
+
+// getOptions caches the parsed --name-transform flags in package level
+// variables. Transform.Path is called from concurrent walkers, so the cache
+// is read concurrently while it may be written for a different flag set.
+// Run with -race this fails if the read side is not synchronised.
+func TestOptionsCacheConcurrent(t *testing.T) {
+	ctxA, ciA := fs.AddConfig(context.Background())
+	ciA.NameTransform = []string{"all,prefix=aaa"}
+	ctxB, ciB := fs.AddConfig(context.Background())
+	ciB.NameTransform = []string{"all,prefix=bbb", "all,suffix=zzz"}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 100; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			opt, err := getOptions(ctxA)
+			assert.NoError(t, err)
+			assert.Len(t, opt, 1)
+		}()
+		go func() {
+			defer wg.Done()
+			opt, err := getOptions(ctxB)
+			assert.NoError(t, err)
+			assert.Len(t, opt, 2)
+		}()
+	}
+	wg.Wait()
 }
