@@ -609,6 +609,16 @@ process (on STDIN) would look similar to this:
 }
 ```
 
+If the user was authenticated by a client certificate (`--client-ca`)
+or by a trusted header (`--user-from-header`) with `rclone serve http`
+or `rclone serve webdav`, `user` is that user and `pass` is empty
+unless the client also used password authentication. Password
+authentication as any other user is refused, so a reverse proxy using
+`--user-from-header` should not pass on an `Authorization: Basic` header
+unless its user is exactly the one in the trusted header. Setting
+`--user` or `--htpasswd` makes no difference to this as they are not
+used with `--auth-proxy`.
+
 If public-key authentication was used by the client, input to the
 proxy process (on STDIN) would look similar to this:
 

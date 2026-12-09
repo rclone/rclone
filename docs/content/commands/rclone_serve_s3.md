@@ -613,9 +613,11 @@ username provided in the configured header with `--user-from-header`  (e.g., `--
 Ensure the proxy is trusted and headers cannot be spoofed, as misconfiguration
 may lead to unauthorized access.
 
-If either of the above authentication methods is not configured and client
+If none of the above authentication methods are configured and client
 certificates are required by the `--client-ca` flag passed to the server, the
-client certificate common name will be considered as the username.
+client certificate common name will be considered as the username. Only the
+client's own certificate is used for this and it is refused if it has no common
+name.
 
 Use `--htpasswd /path/to/htpasswd` to provide an htpasswd file.  This is
 in standard apache format and supports MD5, SHA1 and BCrypt for basic
@@ -656,6 +658,12 @@ IPs.  By default it only listens on localhost.  You can use port
 
 If you set `--addr` to listen on a public or LAN accessible IP address
 then using Authentication is advised - see the next section for info.
+
+Note that a server without authentication is not private just because
+it only listens on localhost. A web page open in a browser on the same
+machine can use DNS rebinding to point its own domain name at 127.0.0.1
+and then read from, and write to, the server. To prevent this use
+authentication or a unix socket.
 
 You can use a unix socket by setting the url to `unix:///path/to/socket`
 or just by using an absolute path name.
@@ -1268,6 +1276,16 @@ process (on STDIN) would look similar to this:
   "client_ip": "192.168.1.1"
 }
 ```
+
+If the user was authenticated by a client certificate (`--client-ca`)
+or by a trusted header (`--user-from-header`) with `rclone serve http`
+or `rclone serve webdav`, `user` is that user and `pass` is empty
+unless the client also used password authentication. Password
+authentication as any other user is refused, so a reverse proxy using
+`--user-from-header` should not pass on an `Authorization: Basic` header
+unless its user is exactly the one in the trusted header. Setting
+`--user` or `--htpasswd` makes no difference to this as they are not
+used with `--auth-proxy`.
 
 If public-key authentication was used by the client, input to the
 proxy process (on STDIN) would look similar to this:

@@ -28,6 +28,9 @@ require this add an extra parameter thus:
 rclone config update myremote env_auth=true config_refresh_token=false
 ```
 
+This is done for you when you pass a `token`, so the token you pass is
+the one that gets stored.
+
 Note that if the config process would normally ask a question the
 default is taken (unless `--non-interactive` is used).  Each time
 that happens rclone will print or DEBUG a message saying how to

@@ -68,6 +68,11 @@ users.
    be one configured in your rclone.conf file, which can be located with `rclone
    config file`.
 
+   The `rcloneremotename` is shared with every clone of the repo, so it must be
+   the name of a configured remote. [Connection strings](/docs/#connection-strings)
+   such as `:local:` or `SomeRcloneRemote,option=value:` are not accepted - put
+   the options in the rclone config of each machine instead.
+
    ```console
    git annex initremote MyRemote         \
        type=external                     \

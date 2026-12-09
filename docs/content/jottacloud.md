@@ -559,6 +559,32 @@ Properties:
 - Type:        Encoding
 - Default:     Slash,LtGt,DoubleQuote,Colon,Question,Asterisk,Pipe,Percent,Del,Ctl,InvalidUtf8,Dot
 
+#### --jottacloud-device
+
+Device to use.
+
+Leave blank to use the default device "Jotta".
+
+Properties:
+
+- Config:      device
+- Env Var:     RCLONE_JOTTACLOUD_DEVICE
+- Type:        string
+- Required:    false
+
+#### --jottacloud-mountpoint
+
+Mountpoint to use.
+
+Leave blank to use the default mountpoint "Archive".
+
+Properties:
+
+- Config:      mountpoint
+- Env Var:     RCLONE_JOTTACLOUD_MOUNTPOINT
+- Type:        string
+- Required:    false
+
 #### --jottacloud-description
 
 Description of the remote.

@@ -268,7 +268,7 @@ Here are the Standard options specific to google photos (Google Photos).
 OAuth Client Id.
 
 Creating your own is now strongly recommended.
-If you leave this blank rclone uses a shared client_id which is being retired and will stop working during 2026.
+If you leave this blank rclone uses a shared client_id which will be heavily rate limited from 1st April 2027.
 See https://rclone.org/googlephotos/#making-your-own-client-id for how to create your own.
 
 Properties:

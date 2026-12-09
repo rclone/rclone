@@ -231,12 +231,12 @@ rclone convmv "stories/The Quick Brown Fox!.txt" --name-transform "all,command=e
 
 ```console
 rclone convmv "stories/The Quick Brown Fox!" --name-transform "date=-{YYYYMMDD}"
-// Output: stories/The Quick Brown Fox!-20261106
+// Output: stories/The Quick Brown Fox!-20261209
 ```
 
 ```console
 rclone convmv "stories/The Quick Brown Fox!" --name-transform "date=-{macfriendlytime}"
-// Output: stories/The Quick Brown Fox!-2026-11-06 0220PM
+// Output: stories/The Quick Brown Fox!-2026-12-09 0446PM
 ```
 
 ```console
@@ -290,6 +290,8 @@ This will cause an error.
   - Each transformation will be run one path segment at a time.
   - If a transformation adds a `/` or ends up with an empty path segment then
     that will be an error.
+  - If a transformation makes a path segment of `.` or `..` then it is replaced
+    with `‛．` or `‛．‛．` so that it can't change which directory is written to.
 - It is up to the user to put the transformations in a sensible order.
   - Conflicting transformations, such as `prefix` followed by `trimprefix` or
     `nfc` followed by `nfd`, are possible.

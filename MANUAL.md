@@ -1,6 +1,6 @@
 % rclone(1) User Manual
 % Nick Craig-Wood
-% Nov 06, 2026
+% Dec 09, 2026
 
 # NAME
 
@@ -242,6 +242,7 @@ WebDAV or S3, that work out of the box.)
 - IONOS Cloud
 - kDrive
 - Koofr
+- Leviia Next
 - Leviia Object Storage
 - Liara Object Storage
 - Linkbox
@@ -293,6 +294,7 @@ WebDAV or S3, that work out of the box.)
 - SFTP
 - Shade
 - Sia
+- Siimply by Leviia
 - SMB / CIFS
 - Spectra Logic
 - Storj
@@ -2183,7 +2185,7 @@ sizes and hashes (MD5 or SHA1) and logs a report of files that don't
 match.  It doesn't alter the source or destination.
 
 For the [crypt](https://rclone.org/crypt/) remote there is a dedicated command,
-[cryptcheck](https://rclone.org/commands/rclone_cryptcheck/), that are able to check
+[cryptcheck](https://rclone.org/commands/rclone_cryptcheck/), that is able to check
 the checksums of the encrypted files.
 
 If you supply the `--size-only` flag, it will only compare the sizes not
@@ -5121,6 +5123,9 @@ require this add an extra parameter thus:
 rclone config update myremote env_auth=true config_refresh_token=false
 ```
 
+This is done for you when you pass a `token`, so the token you pass is
+the one that gets stored.
+
 Note that if the config process would normally ask a question the
 default is taken (unless `--non-interactive` is used).  Each time
 that happens rclone will print or DEBUG a message saying how to
@@ -5499,12 +5504,12 @@ rclone convmv "stories/The Quick Brown Fox!.txt" --name-transform "all,command=e
 
 ```console
 rclone convmv "stories/The Quick Brown Fox!" --name-transform "date=-{YYYYMMDD}"
-// Output: stories/The Quick Brown Fox!-20261106
+// Output: stories/The Quick Brown Fox!-20261209
 ```
 
 ```console
 rclone convmv "stories/The Quick Brown Fox!" --name-transform "date=-{macfriendlytime}"
-// Output: stories/The Quick Brown Fox!-2026-11-06 0220PM
+// Output: stories/The Quick Brown Fox!-2026-12-09 0446PM
 ```
 
 ```console
@@ -5558,6 +5563,8 @@ This will cause an error.
   - Each transformation will be run one path segment at a time.
   - If a transformation adds a `/` or ends up with an empty path segment then
     that will be an error.
+  - If a transformation makes a path segment of `.` or `..` then it is replaced
+    with `‛．` or `‛．‛．` so that it can't change which directory is written to.
 - It is up to the user to put the transformations in a sensible order.
   - Conflicting transformations, such as `prefix` followed by `trimprefix` or
     `nfc` followed by `nfd`, are possible.
@@ -6351,6 +6358,11 @@ users.
    be one configured in your rclone.conf file, which can be located with `rclone
    config file`.
 
+   The `rcloneremotename` is shared with every clone of the repo, so it must be
+   the name of a configured remote. [Connection strings](https://rclone.org/docs/#connection-strings)
+   such as `:local:` or `SomeRcloneRemote,option=value:` are not accepted - put
+   the options in the rclone config of each machine instead.
+
    ```console
    git annex initremote MyRemote         \
        type=external                     \
@@ -6436,6 +6448,10 @@ Use --no-auth to disable authentication entirely:
 
     rclone gui --no-auth
 
+Note that with --no-auth every user and every program on the machine
+can control rclone through the RC API, which is equivalent to shell
+access as the user running rclone.
+
 For more help see [the GUI docs](https://rclone.org/gui/).
 
 
@@ -6466,6 +6482,7 @@ Flags to control the Remote Control API
 ```text
       --rc                                 Enable the remote control server
       --rc-addr stringArray                IPaddress:Port or :Port to bind server to (default localhost:5572)
+      --rc-allow-host stringArray          Extra host name accepted in the Host header of unauthenticated requests over loopback
       --rc-allow-origin string             Origin which cross-domain request (CORS) can be executed from
       --rc-baseurl string                  Prefix for URLs - leave blank for root
       --rc-cert string                     TLS PEM key (concatenation of certificate and CA certificate)
@@ -10230,7 +10247,7 @@ Run a command against a running rclone.
 ## Synopsis
 
 This runs a command against a running rclone.  Use the `--url` flag to
-specify an non default URL to connect on.  This can be either a
+specify a non-default URL to connect on.  This can be either a
 ":port" which is taken to mean <http://localhost:port> or a
 "host:port" which is taken to mean <http://host:port>.
 
@@ -10425,6 +10442,12 @@ IPs.  By default it only listens on localhost.  You can use port
 If you set `--rc-addr` to listen on a public or LAN accessible IP address
 then using Authentication is advised - see the next section for info.
 
+Note that a server without authentication is not private just because
+it only listens on localhost. A web page open in a browser on the same
+machine can use DNS rebinding to point its own domain name at 127.0.0.1
+and then read from, and write to, the server. To prevent this use
+authentication or a unix socket.
+
 You can use a unix socket by setting the url to `unix:///path/to/socket`
 or just by using an absolute path name.
 
@@ -10559,9 +10582,11 @@ username provided in the configured header with `--user-from-header`  (e.g., `--
 Ensure the proxy is trusted and headers cannot be spoofed, as misconfiguration
 may lead to unauthorized access.
 
-If either of the above authentication methods is not configured and client
-certificates are required by the `--client-ca` flag passed to the server, the
-client certificate common name will be considered as the username.
+If none of the above authentication methods are configured and client
+certificates are required by the `--rc-client-ca` flag passed to the server, the
+client certificate common name will be considered as the username. Only the
+client's own certificate is used for this and it is refused if it has no common
+name.
 
 Use `--rc-htpasswd /path/to/htpasswd` to provide an htpasswd file.  This is
 in standard apache format and supports MD5, SHA1 and BCrypt for basic
@@ -10613,6 +10638,7 @@ Flags to control the Remote Control API
 ```text
       --rc                                 Enable the remote control server
       --rc-addr stringArray                IPaddress:Port or :Port to bind server to (default localhost:5572)
+      --rc-allow-host stringArray          Extra host name accepted in the Host header of unauthenticated requests over loopback
       --rc-allow-origin string             Origin which cross-domain request (CORS) can be executed from
       --rc-baseurl string                  Prefix for URLs - leave blank for root
       --rc-cert string                     TLS PEM key (concatenation of certificate and CA certificate)
@@ -12716,6 +12742,16 @@ process (on STDIN) would look similar to this:
 }
 ```
 
+If the user was authenticated by a client certificate (`--client-ca`)
+or by a trusted header (`--user-from-header`) with `rclone serve http`
+or `rclone serve webdav`, `user` is that user and `pass` is empty
+unless the client also used password authentication. Password
+authentication as any other user is refused, so a reverse proxy using
+`--user-from-header` should not pass on an `Authorization: Basic` header
+unless its user is exactly the one in the trusted header. Setting
+`--user` or `--htpasswd` makes no difference to this as they are not
+used with `--auth-proxy`.
+
 If public-key authentication was used by the client, input to the
 proxy process (on STDIN) would look similar to this:
 
@@ -12926,6 +12962,12 @@ IPs.  By default it only listens on localhost.  You can use port
 If you set `--addr` to listen on a public or LAN accessible IP address
 then using Authentication is advised - see the next section for info.
 
+Note that a server without authentication is not private just because
+it only listens on localhost. A web page open in a browser on the same
+machine can use DNS rebinding to point its own domain name at 127.0.0.1
+and then read from, and write to, the server. To prevent this use
+authentication or a unix socket.
+
 You can use a unix socket by setting the url to `unix:///path/to/socket`
 or just by using an absolute path name.
 
@@ -13060,9 +13102,11 @@ username provided in the configured header with `--user-from-header`  (e.g., `--
 Ensure the proxy is trusted and headers cannot be spoofed, as misconfiguration
 may lead to unauthorized access.
 
-If either of the above authentication methods is not configured and client
+If none of the above authentication methods are configured and client
 certificates are required by the `--client-ca` flag passed to the server, the
-client certificate common name will be considered as the username.
+client certificate common name will be considered as the username. Only the
+client's own certificate is used for this and it is refused if it has no common
+name.
 
 Use `--htpasswd /path/to/htpasswd` to provide an htpasswd file.  This is
 in standard apache format and supports MD5, SHA1 and BCrypt for basic
@@ -13625,6 +13669,16 @@ process (on STDIN) would look similar to this:
   "client_ip": "192.168.1.1"
 }
 ```
+
+If the user was authenticated by a client certificate (`--client-ca`)
+or by a trusted header (`--user-from-header`) with `rclone serve http`
+or `rclone serve webdav`, `user` is that user and `pass` is empty
+unless the client also used password authentication. Password
+authentication as any other user is refused, so a reverse proxy using
+`--user-from-header` should not pass on an `Authorization: Basic` header
+unless its user is exactly the one in the trusted header. Setting
+`--user` or `--htpasswd` makes no difference to this as they are not
+used with `--auth-proxy`.
 
 If public-key authentication was used by the client, input to the
 proxy process (on STDIN) would look similar to this:
@@ -14606,6 +14660,12 @@ IPs.  By default it only listens on localhost.  You can use port
 If you set `--addr` to listen on a public or LAN accessible IP address
 then using Authentication is advised - see the next section for info.
 
+Note that a server without authentication is not private just because
+it only listens on localhost. A web page open in a browser on the same
+machine can use DNS rebinding to point its own domain name at 127.0.0.1
+and then read from, and write to, the server. To prevent this use
+authentication or a unix socket.
+
 You can use a unix socket by setting the url to `unix:///path/to/socket`
 or just by using an absolute path name.
 
@@ -14698,9 +14758,11 @@ username provided in the configured header with `--user-from-header`  (e.g., `--
 Ensure the proxy is trusted and headers cannot be spoofed, as misconfiguration
 may lead to unauthorized access.
 
-If either of the above authentication methods is not configured and client
+If none of the above authentication methods are configured and client
 certificates are required by the `--client-ca` flag passed to the server, the
-client certificate common name will be considered as the username.
+client certificate common name will be considered as the username. Only the
+client's own certificate is used for this and it is refused if it has no common
+name.
 
 Use `--htpasswd /path/to/htpasswd` to provide an htpasswd file.  This is
 in standard apache format and supports MD5, SHA1 and BCrypt for basic
@@ -15383,9 +15445,11 @@ username provided in the configured header with `--user-from-header`  (e.g., `--
 Ensure the proxy is trusted and headers cannot be spoofed, as misconfiguration
 may lead to unauthorized access.
 
-If either of the above authentication methods is not configured and client
+If none of the above authentication methods are configured and client
 certificates are required by the `--client-ca` flag passed to the server, the
-client certificate common name will be considered as the username.
+client certificate common name will be considered as the username. Only the
+client's own certificate is used for this and it is refused if it has no common
+name.
 
 Use `--htpasswd /path/to/htpasswd` to provide an htpasswd file.  This is
 in standard apache format and supports MD5, SHA1 and BCrypt for basic
@@ -15426,6 +15490,12 @@ IPs.  By default it only listens on localhost.  You can use port
 
 If you set `--addr` to listen on a public or LAN accessible IP address
 then using Authentication is advised - see the next section for info.
+
+Note that a server without authentication is not private just because
+it only listens on localhost. A web page open in a browser on the same
+machine can use DNS rebinding to point its own domain name at 127.0.0.1
+and then read from, and write to, the server. To prevent this use
+authentication or a unix socket.
 
 You can use a unix socket by setting the url to `unix:///path/to/socket`
 or just by using an absolute path name.
@@ -16038,6 +16108,16 @@ process (on STDIN) would look similar to this:
   "client_ip": "192.168.1.1"
 }
 ```
+
+If the user was authenticated by a client certificate (`--client-ca`)
+or by a trusted header (`--user-from-header`) with `rclone serve http`
+or `rclone serve webdav`, `user` is that user and `pass` is empty
+unless the client also used password authentication. Password
+authentication as any other user is refused, so a reverse proxy using
+`--user-from-header` should not pass on an `Authorization: Basic` header
+unless its user is exactly the one in the trusted header. Setting
+`--user` or `--htpasswd` makes no difference to this as they are not
+used with `--auth-proxy`.
 
 If public-key authentication was used by the client, input to the
 proxy process (on STDIN) would look similar to this:
@@ -16847,6 +16927,16 @@ process (on STDIN) would look similar to this:
 }
 ```
 
+If the user was authenticated by a client certificate (`--client-ca`)
+or by a trusted header (`--user-from-header`) with `rclone serve http`
+or `rclone serve webdav`, `user` is that user and `pass` is empty
+unless the client also used password authentication. Password
+authentication as any other user is refused, so a reverse proxy using
+`--user-from-header` should not pass on an `Authorization: Basic` header
+unless its user is exactly the one in the trusted header. Setting
+`--user` or `--htpasswd` makes no difference to this as they are not
+used with `--auth-proxy`.
+
 If public-key authentication was used by the client, input to the
 proxy process (on STDIN) would look similar to this:
 
@@ -17134,6 +17224,12 @@ IPs.  By default it only listens on localhost.  You can use port
 If you set `--addr` to listen on a public or LAN accessible IP address
 then using Authentication is advised - see the next section for info.
 
+Note that a server without authentication is not private just because
+it only listens on localhost. A web page open in a browser on the same
+machine can use DNS rebinding to point its own domain name at 127.0.0.1
+and then read from, and write to, the server. To prevent this use
+authentication or a unix socket.
+
 You can use a unix socket by setting the url to `unix:///path/to/socket`
 or just by using an absolute path name.
 
@@ -17268,9 +17364,11 @@ username provided in the configured header with `--user-from-header`  (e.g., `--
 Ensure the proxy is trusted and headers cannot be spoofed, as misconfiguration
 may lead to unauthorized access.
 
-If either of the above authentication methods is not configured and client
+If none of the above authentication methods are configured and client
 certificates are required by the `--client-ca` flag passed to the server, the
-client certificate common name will be considered as the username.
+client certificate common name will be considered as the username. Only the
+client's own certificate is used for this and it is refused if it has no common
+name.
 
 Use `--htpasswd /path/to/htpasswd` to provide an htpasswd file.  This is
 in standard apache format and supports MD5, SHA1 and BCrypt for basic
@@ -17833,6 +17931,16 @@ process (on STDIN) would look similar to this:
   "client_ip": "192.168.1.1"
 }
 ```
+
+If the user was authenticated by a client certificate (`--client-ca`)
+or by a trusted header (`--user-from-header`) with `rclone serve http`
+or `rclone serve webdav`, `user` is that user and `pass` is empty
+unless the client also used password authentication. Password
+authentication as any other user is refused, so a reverse proxy using
+`--user-from-header` should not pass on an `Authorization: Basic` header
+unless its user is exactly the one in the trusted header. Setting
+`--user` or `--htpasswd` makes no difference to this as they are not
+used with `--auth-proxy`.
 
 If public-key authentication was used by the client, input to the
 proxy process (on STDIN) would look similar to this:
@@ -18673,7 +18781,7 @@ the config file (configured with `rclone config`).
 
 ### remote:/path/to/dir
 
-On most backends this is refers to the same directory as
+On most backends this refers to the same directory as
 `remote:path/to/dir` and that format should be preferred.  On a very
 small number of remotes (FTP, SFTP, Dropbox for business) this will
 refer to a different directory.  On these, paths without a leading `/`
@@ -19587,7 +19695,7 @@ to use half of it - 5 Mbit/s. This is 5/8 = 0.625 MiB/s so you would
 use a `--bwlimit 0.625M` parameter for rclone.
 
 On Unix systems (Linux, macOS, …) the bandwidth limiter can be toggled by
-sending a `SIGUSR2` signal to rclone. This allows to remove the limitations
+sending a `SIGUSR2` signal to rclone. This allows you to remove the limitations
 of a long running rclone transfer and to restore it back to the value specified
 with `--bwlimit` quickly when needed. Assuming there is only one rclone instance
 running, you can toggle the limiter like this:
@@ -20553,7 +20661,7 @@ If set, don't allocate more than given amount of memory as buffers. If
 not set or set to `0` or `off` this will not limit the amount of memory
 in use.
 
-This includes memory used by buffers created by the `--buffer` flag
+This includes memory used by buffers created by the `--buffer-size` flag
 and buffers used by multi-thread transfers.
 
 Most multi-thread transfers do not take additional memory, but some do
@@ -20573,7 +20681,7 @@ in use and the use of HTTP1 vs HTTP2.
 
 When downloading files, backends only limit the initial opening of the
 stream. The bulk data download is not counted as a connection. This
-means that the `--max--connections` flag won't limit the total number
+means that the `--max-connections` flag won't limit the total number
 of downloads.
 
 Note that it is possible to cause deadlocks with this setting so it
@@ -20855,7 +20963,7 @@ Most multi-thread transfers do not take additional memory, but some do
 (for example uploading to s3). In the worst case memory usage can be
 at maximum `--transfers` \* `--multi-thread-chunk-size` \*
 `--multi-thread-streams` or specifically for the s3 backend
-`--transfers` \* `--s3-chunk-size` \* `--s3-concurrency`. However you
+`--transfers` \* `--s3-chunk-size` \* `--s3-upload-concurrency`. However you
 can use the [--max-buffer-memory](https://rclone.org/docs/#max-buffer-memory) flag
 to control the maximum memory used here.
 
@@ -21353,7 +21461,7 @@ See also `--tpslimit-burst`.
 Max burst of transactions for `--tpslimit` (default `1`).
 
 Normally `--tpslimit` will do exactly the number of transaction per
-second specified.  However if you supply `--tps-burst` then rclone can
+second specified.  However if you supply `--tpslimit-burst` then rclone can
 save up some transactions from when it was idle giving a burst of up
 to the parameter supplied.
 
@@ -21826,13 +21934,13 @@ at rest or transfer. Detailed instructions for popular OSes:
 - Generate and store a password
 
   ```powershell
-  New-Object -TypeName PSCredential -ArgumentList "rclone", (ConvertTo-SecureString -String ([System.Web.Security.Membership]::GeneratePassword(40, 10)) -AsPlainText -Force) | Export-Clixml -Path "rclone-credential.xml"
+  Add-Type -AssemblyName System.Web; New-Object -TypeName PSCredential -ArgumentList "rclone", (ConvertTo-SecureString -String ([System.Web.Security.Membership]::GeneratePassword(40, 10)) -AsPlainText -Force) | Export-Clixml -Path "$env:USERPROFILE\rclone-credential.xml"
   ```
 
 - Add the password retrieval instruction
 
   ```powershell
-  [Environment]::SetEnvironmentVariable("RCLONE_PASSWORD_COMMAND", "[System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR((Import-Clixml -Path "rclone-credential.xml").Password))")
+  [Environment]::SetEnvironmentVariable("RCLONE_PASSWORD_COMMAND", "powershell [System.Runtime.InteropServices.Marshal]::PtrToStringAuto([System.Runtime.InteropServices.Marshal]::SecureStringToBSTR((Import-Clixml -Path '$env:USERPROFILE\rclone-credential.xml').Password))")
   ```
 
 #### Encrypt the config file (all systems)
@@ -22468,7 +22576,7 @@ filter will prevent rclone from using [directory filter rules](#directory_filter
 as it will instead check every path against
 the supplied regular expression(s).
 
-Here is how the `{{regexp}}` is transformed into an full regular
+Here is how the `{{regexp}}` is transformed into a full regular
 expression to match the entire path:
 
 ```text
@@ -22531,7 +22639,7 @@ them into regular expressions.
 |             |         | `/dir/file.345` | `/dir/file.def` |
 | Regexp      | `*.{{jpe?g}}` | `/file.jpeg`     | `/file.png`    |
 |             |         | `/dir/file.jpg` | `/dir/file.jpeeg` |
-| Rooted Regexp | `/{{.*\.jpe?g}}` | `/file.jpeg`  | `/file.png`    |
+| Rooted Regexp | `/{{[^/]*\.jpe?g}}` | `/file.jpeg`  | `/file.png`    |
 |             |                  | `/file.jpg`   | `/dir/file.jpg` |
 
 ## How filter rules are applied to files {#how-filter-rules-work}
@@ -23480,6 +23588,9 @@ Consequently:
 - **Do not use `--rc-no-auth` on a non-loopback bind.** It disables
   authentication on the endpoints that access remotes — see
   [`--rc-no-auth`](#rc-no-auth).
+- **A loopback bind is not private.** Without authentication every user and
+  every program on the machine can use the rc, so prefer authentication to
+  `--rc-no-auth` even on `localhost`.
 - **Use authentication and TLS** (`--rc-user`/`--rc-pass` or `--rc-htpasswd`,
   plus `--rc-cert`/`--rc-key`) whenever the port is reachable by anyone you do
   not fully trust, and raise `--rc-min-tls-version`.
@@ -23547,12 +23658,17 @@ so you can browse to `http://127.0.0.1:5572/` or `http://127.0.0.1:5572/*`
 to see a listing of the remotes.  Objects may be requested from
 remotes using this syntax `http://127.0.0.1:5572/[remote:path]/path/to/object`
 
-Unless the rc server has authentication configured (`--rc-user`/`--rc-pass`
-or `--rc-htpasswd`) or the `--rc-no-auth` flag is set, only remotes already
-present in the config file may be served this way. Inline remotes (e.g.
-`[:webdav,url=...:]`), connection string parameters and bare local paths are
-rejected, since instantiating them from an unauthenticated request could run
-commands or read arbitrary local files.
+Only remotes already present in the config file, and local paths (e.g.
+`[/path/to/dir]`), may be served this way. Inline remotes (e.g.
+`[:webdav,url=...:]`) and connection string parameters are always
+rejected, since instantiating them could run commands, and a web page
+can make a browser send requests like these to any rc server the
+browser can reach. The exception is `[:local:/path/to/dir]` without
+parameters, which is treated as a local path.
+
+Local paths are only served if the rc server has authentication
+configured (`--rc-user`/`--rc-pass` or `--rc-htpasswd`) or the
+`--rc-no-auth` flag is set.
 
 Default Off.
 
@@ -23619,7 +23735,51 @@ is served from if it is not set explicitly.
 Setting this to `*` allows any origin which is a security risk on an
 authenticated server.
 
+POST requests which a browser marks as coming from a different origin
+(with the `Sec-Fetch-Site` or `Origin` headers) are refused unless the
+origin is the one set here. This stops web pages driving the rc from
+the user's browser. Clients which aren't browsers, such as `rclone rc`
+and `curl`, don't send these headers and aren't affected. Nor are
+requests with `Content-Type: application/json` as browsers won't send
+those from a different origin unless it is the one set here, or
+requests with no `Sec-Fetch-Site` header whose `Origin` isn't `http` or
+`https` (for example `tauri://localhost`) as those come from desktop
+apps rather than web pages. Setting this to `*` disables the check.
+
+GET requests marked in the same way can only use
+[`--rc-serve`](#rc-serve) on remotes in the config file, as if the
+server had no authentication.
+
+A reverse proxy which changes the `Host` header can make requests from
+pages served through it look like they come from a different origin. If
+so set this flag to the origin the browser uses.
+
 Default is off (no CORS).
+
+### --rc-allow-host=NAME
+
+When the rc has no authentication (no `--rc-user`, `--rc-htpasswd`
+etc, including when `--rc-no-auth` is in use) plain HTTP requests
+arriving on a loopback address are refused unless the `Host` header is
+an IP address, `localhost` or a subdomain of `localhost`. This stops
+DNS rebinding attacks, where a web page points its own domain at
+127.0.0.1 so it can read the rc's responses.
+
+Use this flag (which may be repeated) to accept another name, for
+example one set in `/etc/hosts` or passed on by a reverse proxy on the
+same machine. Use `--rc-allow-host "*"` to accept any name.
+
+Alternatively a reverse proxy can be configured to send a `Host`
+header of `localhost`, or the address it connects to rclone on, in
+which case this flag isn't needed. If browsers use the rc through the
+proxy then see [`--rc-allow-origin`](#rc-allow-origin).
+
+Requests over TLS, unix sockets or to non-loopback addresses are not
+checked.
+
+Nor are requests when `--rc-user-from-header` is in use. Rclone then
+trusts anything which can connect to it and set that header, so make
+sure only the reverse proxy can, for example by using a unix socket.
 
 ### --rc-web-fetch-url
 
@@ -23664,8 +23824,29 @@ If this is set then no authorisation will be required on the server to
 use these methods.  The alternative is to use `--rc-user` and
 `--rc-pass` and use these credentials in the request.
 
+**Warning:** with this flag anything which can connect to the rc port
+can use the whole API, which is equivalent to shell access as the user
+running rclone - see [Security](#security). On the default
+`localhost` bind that means every user and every program on the
+machine, not just you. Never use it on an address reachable from the
+network.
+
+Rclone refuses requests which it can tell come from web pages open in
+a browser on the machine (see [`--rc-allow-origin`](#rc-allow-origin)
+and [`--rc-allow-host`](#rc-allow-host-name)) but it can't tell other
+local callers apart. If you don't want to manage a password then a
+unix socket in a directory only you can access (e.g.
+`--rc-addr unix:///run/user/1000/rclone.sock`) is a safer alternative.
+
+The DNS rebinding protection of `--rc-allow-host` only applies to
+connections arriving on a loopback address. It does not protect rclone
+running in a container with a published port (e.g.
+`docker run -p 127.0.0.1:5572:5572`) as those connections arrive on the
+container's own address, so always use authentication there.
+
 Without authorisation or this flag, POST request bodies are limited to
-64 KiB.
+64 KiB and [config](#setting-config-flags-with-_config) and
+[filter](#setting-filter-flags-with-_filter) options are ignored.
 
 Default Off.
 
@@ -24077,23 +24258,26 @@ These consist of arrays of `Option` blocks. These have the following
 format. Each block describes a single option.
 
 | Field | Type | Optional | Description |
-|-------|------|----------|-------------|
-| Name       | string     | N | name of the option in snake_case |
-| FieldName  | string     | N | name of the field used in the rc - if blank use Name. May contain "." for nested fields. |
-| Help       | string     | N | help, started with a single sentence on a single line |
-| Groups     | string     | Y | groups this option belongs to - comma separated string for options classification |
-| Provider   | string     | Y | set to filter on provider |
-| Default    | any        | N | default value, if set (and not to nil or "") then Required does nothing |
-| Value      | any        | N | value to be set by flags |
-| Examples   | Examples   | Y | predefined values that can be selected from list (multiple-choice option) |
-| ShortOpt   | string     | Y | the short command line option for this |
-| Hide       | Visibility | N | if non zero, this option is hidden from the configurator or the command line |
-| Required   | bool       | N | this option is required, meaning value cannot be empty unless there is a default |
-| IsPassword | bool       | N | set if the option is a password |
-| NoPrefix   | bool       | N | set if the option for this should not use the backend prefix |
-| Advanced   | bool       | N | set if this is an advanced config option |
-| Exclusive  | bool       | N | set if the answer can only be one of the examples (empty string allowed unless Required or Default is set) |
-| Sensitive  | bool       | N | set if this option should be redacted when using `rclone config redacted` |
+| --- | --- | --- | --- |
+| Name | string | N | name of the option in snake_case |
+| FieldName | string | N | name of the field used in the rc - if blank use Name. May contain "." for nested fields. |
+| Help | string | N | help, started with a single sentence on a single line |
+| Groups | string | Y | groups this option belongs to - comma separated string for options classification |
+| Provider | string | Y | set to filter on provider |
+| Default | any | N | default value, if set (and not to nil or "") then Required does nothing |
+| Value | any | N | value to be set by flags |
+| Examples | [Examples](#option-examples) | Y | predefined values that can be selected from list (multiple-choice option) |
+| ShortOpt | string | Y | the short command line option for this |
+| Hide | [Visibility](#option-visibility) | N | if non zero, this option is hidden from the configurator or the command line |
+| Required | bool | N | this option is required, meaning value cannot be empty unless there is a default |
+| IsPassword | bool | N | set if the option is a password |
+| NoPrefix | bool | N | set if the option for this should not use the backend prefix |
+| Advanced | bool | N | set if this is an advanced config option |
+| Exclusive | bool | N | set if the answer can only be one of the examples (empty string allowed unless Required or Default is set) |
+| Sensitive | bool | N | set if this option should be redacted when using `rclone config redacted` |
+| DefaultStr | string | N | Default rendered as a string for display, eg "NOTICE" when Default is 5 for `log_level` - sizes may be rounded so don't use this to set the option |
+| ValueStr | string | N | Value, or Default if Value isn't set, rendered as a string which can be used to set the option |
+| Type | string | N | name of the type of the option, eg "string", "bool", "Duration", "SizeSuffix" or "stringArray" |
 
 An example of this might be the `--log-level` flag. Note that the
 `Name` of the option becomes the command line flag with `_` replaced
@@ -24135,6 +24319,31 @@ Note that the `Help` may be multiple lines separated by `\n`. The
 first line will always be a short sentence and this is the sentence
 shown when running `rclone help flags`.
 
+#### Examples {#option-examples}
+
+`Examples` is an array of objects with these fields:
+
+| Field | Type | Optional | Description |
+| ----- | ---- | --- | --- |
+| Value | string | N | the value to set the option to |
+| Help | string | N | help for this value, may be blank |
+| Provider | string | Y | set to filter on provider in the same way as the `Provider` field of the option |
+
+A `Provider` filter is a comma separated list of providers the item
+applies to, or if it starts with `!` a list of providers it doesn't
+apply to. If it is blank it applies to all providers.
+
+#### Visibility {#option-visibility}
+
+`Hide` is a `Visibility` which is an integer bit mask:
+
+| Value | Meaning |
+| --- | --- |
+| 0 | shown everywhere |
+| 1 | hidden from the command line |
+| 2 | hidden from the configurator |
+| 3 | hidden from both |
+
 ## Specifying remotes to work on
 
 Remotes are specified with the `fs=`, `srcFs=`, `dstFs=`
@@ -24144,7 +24353,7 @@ The parameters can be a string as per the rest of rclone, eg
 `s3:bucket/path` or `:sftp:/my/dir`. They can also be specified as
 JSON blobs.
 
-If specifying a JSON blob it should be a object mapping strings to
+If specifying a JSON blob it should be an object mapping strings to
 strings. These values will be used to configure the remote. There are
 3 special values which may be set:
 
@@ -24381,7 +24590,16 @@ See the [config paths](https://rclone.org/commands/rclone_config_paths/) command
 ### config/providers: Shows how providers are configured in the config file. {#config-providers}
 
 Returns a JSON object:
-- providers - array of objects
+- providers - array of objects, one for each backend, with these keys
+    - Name - name of the backend, used as the type in the config file
+    - Description - description of the backend
+    - Prefix - prefix for the backend's command line flags
+    - Options - array of Option blocks for the backend's config
+    - CommandHelp - array of backend commands, each with Name, Short, Long and Opts
+    - Aliases - other names this backend is known by
+    - Hide - set if this backend shouldn't be shown in the configurator
+    - MetadataInfo - help about the metadata this backend supports, with System and Help keys, or null
+    - Overview - object describing the backend, e.g. its Tier, Features and Hashes
 
 See the [config providers](https://rclone.org/commands/rclone_config_providers/) command
 for more information on the above.
@@ -24858,7 +25076,7 @@ Returns
 This takes the following parameters:
 
 - concurrency - int - do this many commands concurrently. Defaults to `--transfers` if not set.
-- inputs - an list of inputs to the commands with an extra `_path` parameter
+- inputs - a list of inputs to the commands with an extra `_path` parameter
 
 ```json
 {
@@ -25611,7 +25829,7 @@ Useful for testing error handling.
 
 **Authentication is not required for this call.**
 
-### rc/fatal: This returns an fatal error {#rc-fatal}
+### rc/fatal: This returns a fatal error {#rc-fatal}
 
 This returns an error with the input as part of its error string.
 Useful for testing error handling.
@@ -26284,10 +26502,16 @@ profiling tools on the same port.
 The profiling endpoints follow the same authentication rules as the
 rest of the rc: they are only served if authentication has been set up
 (`--rc-user`/`--rc-pass` or `--rc-htpasswd`) or the
-[`--rc-no-auth`](#rc-no-auth) flag is in use. For debugging on the
-default localhost port the easiest thing is to use `--rc --rc-no-auth`
-(but see the warning about using `--rc-no-auth` on a non-loopback
-bind).
+[`--rc-no-auth`](#rc-no-auth) flag is in use.
+
+The safest way is to set `--rc-user` and `--rc-pass` and put them in
+the URLs below, e.g.
+`go tool pprof -web http://user:pass@localhost:5572/debug/pprof/heap`.
+
+For a short debugging session on the default localhost port
+`--rc --rc-no-auth` is easier, but read the warning under
+[`--rc-no-auth`](#rc-no-auth) first: while rclone is running every
+user and every program on the machine can control it.
 
 To use these, first [install go](https://golang.org/doc/install).
 
@@ -27022,7 +27246,7 @@ Flags for general networking and HTTP stuff.
       --tpslimit float                     Limit HTTP transactions per second to this
       --tpslimit-burst int                 Max burst of transactions for --tpslimit (default 1)
       --use-cookies                        Enable session cookiejar
-      --user-agent string                  Set the user-agent to a specified string (default "rclone/v1.76.0")
+      --user-agent string                  Set the user-agent to a specified string (default "rclone/v1.76.1-beta.10876.4df1c4741.v1.76-stable")
 ```
 
 
@@ -27179,6 +27403,7 @@ Flags to control the Remote Control API.
 ```
       --rc                                 Enable the remote control server
       --rc-addr stringArray                IPaddress:Port or :Port to bind server to (default localhost:5572)
+      --rc-allow-host stringArray          Extra host name accepted in the Host header of unauthenticated requests over loopback
       --rc-allow-origin string             Origin which cross-domain request (CORS) can be executed from
       --rc-baseurl string                  Prefix for URLs - leave blank for root
       --rc-cert string                     TLS PEM key (concatenation of certificate and CA certificate)
@@ -27391,7 +27616,7 @@ Backend-only flags (these can be set in the config file also).
       --combine-description string                          Description of the remote
       --combine-upstreams SpaceSepList                      Upstreams for combining
       --compress-description string                         Description of the remote
-      --compress-level string                               GZIP (levels -2 to 9):
+      --compress-level int                                  GZIP (levels -2 to 9): (default -1)
       --compress-mode string                                Compression mode (default "gzip")
       --compress-ram-cache-limit SizeSuffix                 Some remotes don't allow the upload of files with unknown size (default 20Mi)
       --compress-remote string                              Remote to compress
@@ -27563,6 +27788,7 @@ Backend-only flags (these can be set in the config file also).
       --ftp-socks-proxy string                              Socks 5 proxy host
       --ftp-tls                                             Use Implicit FTPS (FTP over TLS)
       --ftp-tls-cache-size int                              Size of TLS session cache for all control and data connections (default 32)
+      --ftp-trust-pasv-ip                                   Trust the IP address in the server's PASV reply
       --ftp-user string                                     FTP username (default "$USER")
       --ftp-writing-mdtm                                    Use MDTM to set modification time (VsFtpd quirk)
       --gcs-access-token string                             Short-lived access token
@@ -27694,9 +27920,11 @@ Backend-only flags (these can be set in the config file also).
       --jottacloud-client-id string                         OAuth Client Id
       --jottacloud-client-secret string                     OAuth Client Secret
       --jottacloud-description string                       Description of the remote
+      --jottacloud-device string                            Device to use
       --jottacloud-encoding Encoding                        The encoding for the backend (default Slash,LtGt,DoubleQuote,Colon,Question,Asterisk,Pipe,Percent,Del,Ctl,InvalidUtf8,Dot)
       --jottacloud-hard-delete                              Delete files permanently rather than putting them into the trash
       --jottacloud-md5-memory-limit SizeSuffix              Files bigger than this will be cached on disk to calculate the MD5 if required (default 10Mi)
+      --jottacloud-mountpoint string                        Mountpoint to use
       --jottacloud-no-versions                              Avoid server side versioning by deleting files and recreating files instead of overwriting them
       --jottacloud-token string                             OAuth Access Token as a JSON blob
       --jottacloud-token-url string                         Token server url
@@ -27808,7 +28036,7 @@ Backend-only flags (these can be set in the config file also).
       --oos-compartment string                              Specify compartment OCID, if you need to list buckets
       --oos-config-file string                              Path to OCI config file (default "~/.oci/config")
       --oos-config-profile string                           Profile name inside the oci config file (default "Default")
-      --oos-copy-cutoff SizeSuffix                          Cutoff for switching to multipart copy (default 4.656Gi)
+      --oos-copy-cutoff SizeSuffix                          Cutoff for switching to multipart copy (default 4999610368B)
       --oos-copy-timeout Duration                           Timeout for copy (default 1m0s)
       --oos-decompress                                      If set this will decompress gzip encoded objects
       --oos-description string                              Description of the remote
@@ -27909,8 +28137,8 @@ Backend-only flags (these can be set in the config file also).
       --quatrix-encoding Encoding                           The encoding for the backend (default Slash,BackSlash,Del,Ctl,InvalidUtf8,Dot)
       --quatrix-hard-delete                                 Delete files permanently rather than putting them into the trash
       --quatrix-host string                                 Host name of Quatrix account
-      --quatrix-maximal-summary-chunk-size SizeSuffix       The maximal summary for all chunks. It should not be less than 'transfers'*'minimal_chunk_size' (default 95.367Mi)
-      --quatrix-minimal-chunk-size SizeSuffix               The minimal size for one chunk (default 9.537Mi)
+      --quatrix-maximal-summary-chunk-size SizeSuffix       The maximal summary for all chunks. It should not be less than 'transfers'*'minimal_chunk_size' (default 100000000B)
+      --quatrix-minimal-chunk-size SizeSuffix               The minimal size for one chunk (default 10000000B)
       --quatrix-skip-project-folders                        Skip project folders in operations
       --s3-access-key-id string                             AWS Access Key ID
       --s3-acl string                                       Canned ACL used when creating buckets and storing or copying objects
@@ -27918,7 +28146,7 @@ Backend-only flags (these can be set in the config file also).
       --s3-bucket-object-lock-enabled                       Enable Object Lock when creating new buckets
       --s3-bypass-governance-retention                      Allow deleting or modifying objects locked with GOVERNANCE mode
       --s3-chunk-size SizeSuffix                            Chunk size to use for uploading (default 5Mi)
-      --s3-copy-cutoff SizeSuffix                           Cutoff for switching to multipart copy (default 4.656Gi)
+      --s3-copy-cutoff SizeSuffix                           Cutoff for switching to multipart copy (default 4999610368B)
       --s3-decompress                                       If set this will decompress gzip encoded objects
       --s3-description string                               Description of the remote
       --s3-directory-bucket                                 Set to use AWS Directory Buckets
@@ -28306,7 +28534,7 @@ will look like this:
 [gdrive]
 type = drive
 scope = drive
-drive_id = 1234567...
+team_drive = 1234567...
 root_folder_id = 0Abcd...
 token = {"access_token":...}
 ```
@@ -28437,7 +28665,7 @@ This option defaults to the first found method, which is usually `mount`
 so you generally won't need it.
 
 `persist` is a reserved boolean (true/false) option.
-In future it will allow to persist on-the-fly remotes in the plugin
+In future it will allow you to persist on-the-fly remotes in the plugin
 `rclone.conf` file.
 
 ## Connection Strings
@@ -28462,7 +28690,7 @@ with equivalent connection string:
 
 This difference exists because flag options `-o key=val` include not only
 backend parameters but also mount/VFS flags and possibly other settings.
-Also it allows to discriminate the `remote` option from the `crypt-remote`
+Also it allows you to discriminate the `remote` option from the `crypt-remote`
 (or similarly named backend parameters) and arguably simplifies scripting
 due to clearer value substitution.
 
@@ -29472,7 +29700,7 @@ separators.) To address this particular issue, an additional `{MacFriendlyTime}`
 (or just `{mac}`) option is supported, which results in `2006-01-02 0304PM`.
 
 Note that `--conflict-suffix` is entirely separate from rclone's main
-[`--sufix`](https://rclone.org/docs/#suffix-string) flag. This is intentional, as users may wish
+[`--suffix`](https://rclone.org/docs/#suffix-string) flag. This is intentional, as users may wish
 to use both flags simultaneously, if also using
 [`--backup-dir`](#backup-dir1-and-backup-dir2).
 
@@ -29868,23 +30096,21 @@ encodings.)
 The following backends have known issues that need more investigation:
 
 <!--- start list_failures - DO NOT EDIT THIS SECTION - use make commanddocs --->
+- `TestGoFile` (`gofile`)
+  - [`TestBisyncRemoteLocal/backupdir`](https://pub.rclone.org/integration-tests/current/gofile-cmd.bisync-TestGoFile-1.txt)
+  - [`TestBisyncRemoteLocal/conflict_window_size`](https://pub.rclone.org/integration-tests/current/gofile-cmd.bisync-TestGoFile-1.txt)
+  - [`TestBisyncRemoteLocal/createemptysrcdirs`](https://pub.rclone.org/integration-tests/current/gofile-cmd.bisync-TestGoFile-1.txt)
+  - [`TestBisyncRemoteLocal/dry_run`](https://pub.rclone.org/integration-tests/current/gofile-cmd.bisync-TestGoFile-1.txt)
+  - [`TestBisyncRemoteLocal/ext_paths`](https://pub.rclone.org/integration-tests/current/gofile-cmd.bisync-TestGoFile-1.txt)
+  - [14 more](https://pub.rclone.org/integration-tests/current/)
 - `TestHuaweiDrive` (`huaweidrive`)
   - [`TestBisyncRemoteLocal/ext_paths`](https://pub.rclone.org/integration-tests/current/huaweidrive-cmd.bisync-TestHuaweiDrive-1.txt)
   - [`TestBisyncRemoteLocal/extended_filenames`](https://pub.rclone.org/integration-tests/current/huaweidrive-cmd.bisync-TestHuaweiDrive-1.txt)
+  - [`TestBisyncRemoteLocal/normalization`](https://pub.rclone.org/integration-tests/current/huaweidrive-cmd.bisync-TestHuaweiDrive-1.txt)
   - [`TestBisyncLocalRemote/ext_paths`](https://pub.rclone.org/integration-tests/current/huaweidrive-cmd.bisync-TestHuaweiDrive-1.txt)
   - [`TestBisyncLocalRemote/extended_filenames`](https://pub.rclone.org/integration-tests/current/huaweidrive-cmd.bisync-TestHuaweiDrive-1.txt)
-  - [`TestBisyncLocalRemote/normalization`](https://pub.rclone.org/integration-tests/current/huaweidrive-cmd.bisync-TestHuaweiDrive-1.txt)
-  - [3 more](https://pub.rclone.org/integration-tests/current/)
-- `TestPcloud` (`pcloud`)
-  - [`TestBisyncRemoteRemote/extended_filenames`](https://pub.rclone.org/integration-tests/current/pcloud-cmd.bisync-TestPcloud-1.txt)
-- `TestYandex` (`yandex`)
-  - [`TestBisyncRemoteLocal/all_changed`](https://pub.rclone.org/integration-tests/current/yandex-cmd.bisync-TestYandex-1.txt)
-  - [`TestBisyncRemoteLocal/backupdir`](https://pub.rclone.org/integration-tests/current/yandex-cmd.bisync-TestYandex-1.txt)
-  - [`TestBisyncRemoteLocal/basic`](https://pub.rclone.org/integration-tests/current/yandex-cmd.bisync-TestYandex-1.txt)
-  - [`TestBisyncRemoteLocal/changes`](https://pub.rclone.org/integration-tests/current/yandex-cmd.bisync-TestYandex-1.txt)
-  - [`TestBisyncRemoteLocal/check_access`](https://pub.rclone.org/integration-tests/current/yandex-cmd.bisync-TestYandex-1.txt)
-  - [94 more](https://pub.rclone.org/integration-tests/current/)
-- Updated: 2026-11-06-010024
+  - [4 more](https://pub.rclone.org/integration-tests/current/)
+- Updated: 2026-12-09-010013
 <!--- end list_failures - DO NOT EDIT THIS SECTION - use make commanddocs --->
 
 The following backends either have not been tested recently or have known issues
@@ -30405,7 +30631,7 @@ personal files between one's home network, one's personal notebook when on the
 road, and with one's work computer. The routine data is not sensitive.
 For the sensitive data, configure an rclone [crypt remote](https://rclone.org/crypt/) to point to
 a subdirectory within the local disk tree that is bisync'd to Dropbox,
-and then set up an bisync for this local crypt directory to a directory
+and then set up a bisync for this local crypt directory to a directory
 outside of the main sync tree.
 
 ### Linux server setup
@@ -32025,7 +32251,7 @@ With `env_auth = true` rclone (which uses the SDK for Go v2) should support
 [all authentication methods](https://docs.aws.amazon.com/sdkref/latest/guide/standardized-credentials.html)
 that the `aws` CLI tool does and the other AWS SDKs.
 
-If none of these option actually end up providing `rclone` with AWS
+If none of these options actually end up providing `rclone` with AWS
 credentials then S3 interaction will be non-authenticated (see the
 [anonymous access](#anonymous-access) section for more info).
 
@@ -33626,9 +33852,11 @@ Properties:
   - "s3.us-central-1.ionoscloud.com"
     - Lenexa, USA
     - Provider: IONOS
-  - "s3.leviia.com"
-    - The default endpoint
-    - Leviia
+  - "s3.eu-west.leviia.com"
+    - Lyon, France
+    - Provider: Leviia
+  - "s3.eu-south.leviia.com"
+    - Marseille, France
     - Provider: Leviia
   - "storage.iran.liara.space"
     - The default endpoint
@@ -35311,7 +35539,7 @@ It reads the following items from the response for a single part PUT:
 
 For multipart uploads these items aren't read.
 
-If an source object of unknown length is uploaded then rclone **will** do a
+If a source object of unknown length is uploaded then rclone **will** do a
 HEAD request.
 
 Setting this flag increases the chance for undetected upload failures,
@@ -38893,7 +39121,24 @@ Done! Now you can try some commands (for macOS, use `./rclone` instead of `rclon
 ### Leviia Cloud Object Storage {#leviia}
 
 [Leviia Object Storage](https://www.leviia.com/object-storage/), backup and secure
-your data in a 100% French cloud, independent of GAFAM..
+your data in a 100% French cloud, independent of GAFAM.
+
+Leviia has two regions, each with its own endpoint:
+
+- Lyon: `s3.eu-west.leviia.com`
+- Marseille: `s3.eu-south.leviia.com`
+
+Use the endpoint of the region your buckets were created in. Your access key,
+secret key and endpoint are shown in the [Leviia dashboard](https://dashboard.leviia.com/).
+The old endpoint `s3.leviia.com` no longer works: update existing remotes to
+use one of the regional endpoints.
+
+Leviia rejects presigned URLs unless public distribution has been enabled
+for the bucket by Leviia support, so `rclone link` and
+`--s3-use-presigned-request` won't work by default.
+
+For file storage with Leviia Next or Siimply by Leviia, use the
+[WebDAV backend](https://rclone.org/webdav/#leviia-next-and-siimply) instead.
 
 To configure access to Leviia, follow the steps below:
 
@@ -38963,10 +39208,15 @@ To configure access to Leviia, follow the steps below:
 6. Select endpoint for Leviia.
 
    ```text
-      / The default endpoint
-    1 | Leviia.
-      \ (s3.leviia.com)
-   [snip]
+   Option endpoint.
+   Endpoint for S3 API.
+   Required when using an S3 clone.
+   Choose a number from below, or type in your own value.
+   Press Enter to leave empty.
+    1 / Lyon, France
+      \ (s3.eu-west.leviia.com)
+    2 / Marseille, France
+      \ (s3.eu-south.leviia.com)
    endpoint> 1
    ```
 
@@ -38996,7 +39246,7 @@ To configure access to Leviia, follow the steps below:
    - provider: Leviia
    - access_key_id: ZnIx.xxxxxxx
    - secret_access_key: xxxxxxxx
-   - endpoint: s3.leviia.com
+   - endpoint: s3.eu-west.leviia.com
    - acl: private
    --------------------
    y) Yes this is OK (default)
@@ -41733,7 +41983,7 @@ grant](https://docs.storj.io/dcs/api-reference/s3-compatible-gateway#usage).
 
 #### Backend quirks
 
-- `--chunk-size` is forced to be 64 MiB or greater. This will use more
+- `--s3-chunk-size` is forced to be 64 MiB or greater. This will use more
   memory than the default of 5 MiB.
 - Server side copy is disabled as it isn't currently supported in the
   gateway.
@@ -43965,7 +44215,7 @@ List all the files in your Box
 rclone ls remote:
 ```
 
-To copy a local directory to an Box directory called backup
+To copy a local directory to a Box directory called backup
 
 ```console
 rclone copy /home/source remote:backup
@@ -43979,7 +44229,7 @@ be done at your Enterprise Box account by going to Settings, "Account"
 Tab, and then set the password in the "Authentication" field.
 
 Once you have done this, you can setup your Enterprise Box account
-using the same procedure detailed above in the, using the password you
+using the same procedure detailed above, using the password you
 have just set.
 
 ### Invalid refresh token
@@ -47113,26 +47363,6 @@ Press Enter for the default (gzip).
    \ (zstd)
 mode> gzip
 
-Option level.
-GZIP (levels -2 to 9):
-- -2 — Huffman encoding only. Only use if you know what you're doing.
-- -1 (default) — recommended; equivalent to level 5.
-- 0 — turns off compression.
-- 1–9 — increase compression at the cost of speed. Going past 6 generally offers very little return.
- 
-ZSTD (levels 0 to 4):
-- 0 — turns off compression entirely.
-- 1 — fastest compression with the lowest ratio.
-- 2 (default) — good balance of speed and compression.
-- 3 — better compression, but uses about 2–3x more CPU than the default.
-- 4 — best possible compression ratio (highest CPU cost).
- 
-Notes:
-- Choose GZIP for wide compatibility; ZSTD for better speed/ratio tradeoffs.
-- Negative gzip levels: -2 = Huffman-only, -1 = default (≈ level 5).
-Enter a value.
-level> -1
-
 Edit advanced config?
 y) Yes
 n) No (default)
@@ -47143,7 +47373,6 @@ Options:
 - type: compress
 - remote: remote_to_press:subdir
 - mode: gzip
-- level: -1
 Keep this "compress" remote?
 y) Yes this is OK (default)
 e) Edit this remote
@@ -47155,7 +47384,10 @@ y/e/d> y
 
 - **GZIP** – a well-established and widely adopted algorithm that strikes a solid balance between compression speed and ratio. It supports compression levels from -2 to 9, with the default -1 (roughly equivalent to level 5) offering an effective middle ground for most scenarios.
 
-- **Zstandard (zstd)** – a modern, high-performance algorithm that offers precise control over the trade-off between speed and compression efficiency. Compression levels range from 0 (no compression) to 4 (maximum compression).
+- **Zstandard (zstd)** – a modern, high-performance algorithm that offers precise control over the trade-off between speed and compression efficiency. Compression levels range from 0 (no compression) to 4 (maximum compression), with level 2 as the default.
+
+The compression level of both algorithms can be set with the advanced `level`
+option.
 
 ### File types
 
@@ -47205,6 +47437,10 @@ Properties:
   - "zstd"
     - Zstandard compression — fast modern algorithm offering adjustable speed-to-compression tradeoffs.
 
+### Advanced options
+
+Here are the Advanced options specific to compress (Compress a remote).
+
 #### --compress-level
 
 GZIP (levels -2 to 9):
@@ -47223,17 +47459,15 @@ ZSTD (levels 0 to 4):
 Notes:
 - Choose GZIP for wide compatibility; ZSTD for better speed/ratio tradeoffs.
 - Negative gzip levels: -2 = Huffman-only, -1 = default (≈ level 5).
+- The default level is -1 which selects the default level of the
+  compression mode, equivalent to level 5 for gzip and level 2 for zstd.
 
 Properties:
 
 - Config:      level
 - Env Var:     RCLONE_COMPRESS_LEVEL
-- Type:        string
-- Required:    true
-
-### Advanced options
-
-Here are the Advanced options specific to compress (Compress a remote).
+- Type:        int
+- Default:     -1
 
 #### --compress-ram-cache-limit
 
@@ -48444,7 +48678,7 @@ documents. These files need to be converted to another format in
 order to be downloaded. Often multiple formats are available for
 conversion.
 
-When rclone downloads a exportable file, it chooses the format to
+When rclone downloads an exportable file, it chooses the format to
 download based on the `--dropbox-export-formats` setting. By
 default, the export formats are `html,md`, which are sensible
 defaults for Dropbox Paper.
@@ -50362,6 +50596,31 @@ Properties:
 - Type:        bool
 - Default:     false
 
+#### --ftp-trust-pasv-ip
+
+Trust the IP address in the server's PASV reply.
+
+By default rclone ignores the IP address in the PASV reply and
+makes the data connection to the same host as the control
+connection. Enable this option to trust the IP address in the
+PASV reply instead, which is needed for servers whose PASV reply
+legitimately points at a different host than the control
+connection.
+
+The default is false to prevent a malicious server making direct
+connections to other hosts on your network.
+
+Try this option if transfers hang or fail with connection-refused
+errors after upgrading to >= v1.76.0.
+
+
+Properties:
+
+- Config:      trust_pasv_ip
+- Env Var:     RCLONE_FTP_TRUST_PASV_IP
+- Type:        bool
+- Default:     false
+
 #### --ftp-idle-timeout
 
 Max time before closing idle connections.
@@ -50673,7 +50932,7 @@ List directories and files in the top level of your Gofile
 rclone lsf remote:
 ```
 
-To copy a local directory to an Gofile directory called backup
+To copy a local directory to a Gofile directory called backup
 
 ```console
 rclone copy /home/source remote:backup
@@ -51719,48 +51978,70 @@ This will guide you through an interactive setup process:
 ```text
 No remotes found, make a new one?
 n) New remote
-r) Rename remote
-c) Copy remote
 s) Set configuration password
 q) Quit config
-n/r/c/s/q> n
+n/s/q> n
+
+Enter name for new remote.
 name> remote
+
+Option Storage.
 Type of storage to configure.
-Choose a number from below, or type in your own value
+Choose a number from below, or type in your own value.
 [snip]
 XX / Google Drive
-   \ "drive"
+   \ (drive)
 [snip]
 Storage> drive
+
+Option client_id.
 Google Application Client Id
 Leave blank to use rclone's shared client_id, or if you are using a service account.
 The shared client_id is being retired and will stop working during 2026, so creating your own is now strongly recommended.
 See https://rclone.org/drive/#making-your-own-client-id for how to create your own.
+Enter a value. Press Enter to leave empty.
 client_id>
+
+Option client_secret.
 Google Application Client Secret
 Leave blank to use rclone's shared client_id, or if you are using a service account.
 If you created your own client_id then enter its client secret here.
+Enter a value. Press Enter to leave empty.
 client_secret>
-Scope that rclone should use when requesting access from drive.
-Choose a number from below, or type in your own value
+
+Option scope.
+Comma separated list of scopes that rclone should use when requesting access from drive.
+Choose a number from below, or type in your own value.
+Press Enter to leave empty.
  1 / Full access all files, excluding Application Data Folder.
-   \ "drive"
+   \ (drive)
  2 / Read-only access to file metadata and file contents.
-   \ "drive.readonly"
+   \ (drive.readonly)
    / Access to files created by rclone only.
  3 | These are visible in the drive website.
    | File authorization is revoked when the user deauthorizes the app.
-   \ "drive.file"
+   \ (drive.file)
    / Allows read and write access to the Application Data folder.
  4 | This is not visible in the drive website.
-   \ "drive.appfolder"
+   \ (drive.appfolder)
    / Allows read-only access to file metadata but
  5 | does not allow any access to read or download file content.
-   \ "drive.metadata.readonly"
+   \ (drive.metadata.readonly)
 scope> 1
-Service Account Credentials JSON file path - needed only if you want use SA instead of interactive login.
+
+Option service_account_file.
+Service Account Credentials JSON file path.
+Leave blank normally.
+Needed only if you want use SA instead of interactive login.
+Leading `~` will be expanded in the file name as will environment variables such as `${RCLONE_CONFIG_DIR}`.
+Enter a value. Press Enter to leave empty.
 service_account_file>
-Remote config
+
+Edit advanced config?
+y) Yes
+n) No (default)
+y/n> n
+
 rclone's shared Google Drive client_id is being retired and will stop working during 2026.
 Create your own to avoid interruption: https://rclone.org/drive/#making-your-own-client-id
 
@@ -51768,36 +52049,47 @@ Continue using the shared client_id anyway?
 y) Yes
 n) No (default)
 y/n> n
+
+Option client_id.
 Google Application Client Id
+Enter a value.
 client_id> 1234567890-abcdefghijklmnop.apps.googleusercontent.com
+
+Option client_secret.
 Google Application Client Secret
+Enter a value.
 client_secret> GOCSPX-your-client-secret
+
 Use web browser to automatically authenticate rclone with remote?
  * Say Y if the machine running rclone has a web browser you can use
  * Say N if running rclone on a (remote) machine without web browser access
 If not sure try Y. If Y failed, try N.
-y) Yes
+
+y) Yes (default)
 n) No
 y/n> y
+
 If your browser doesn't open automatically go to the following link: http://127.0.0.1:53682/auth
 Log in and authorize rclone for access
 Waiting for code...
 Got code
+
 Configure this as a Shared Drive (Team Drive)?
+
 y) Yes
-n) No
+n) No (default)
 y/n> n
+
 Configuration complete.
 Options:
-type: drive
+- type: drive
+- scope: drive
 - client_id: 1234567890-abcdefghijklmnop.apps.googleusercontent.com
 - client_secret: GOCSPX-your-client-secret
-- scope: drive
-- root_folder_id:
-- service_account_file:
 - token: {"access_token":"XXX","token_type":"Bearer","refresh_token":"XXX","expiry":"2014-03-16T13:57:58.955387075Z"}
+- team_drive:
 Keep this "remote" remote?
-y) Yes this is OK
+y) Yes this is OK (default)
 e) Edit this remote
 d) Delete this remote
 y/e/d> y
@@ -51865,16 +52157,27 @@ folders it creates.
 So if you uploaded files to drive via the web interface (or any other
 means) they will not be visible to rclone.
 
-This can be useful if you are using rclone to backup data and you want
-to be sure confidential data on your drive is not visible to rclone.
-
 Files created with this scope are visible in the web interface.
+
+Access is tied to the client_id used to create the files, not to your
+account. If you deauthorize the app or its client_id is revoked,
+rclone loses access to these files. If you change client_id, for
+example when [making your own client_id](#making-your-own-client-id),
+rclone will not see the files created with the previous one, although
+they remain visible in the web interface. A sync may then upload them
+again as duplicates. If you later switch to the `drive` scope, you can
+remove these with `rclone dedupe`.
 
 #### drive.appfolder
 
 This gives rclone its own private area to store files.  Rclone will
 not be able to see any other files on your drive and you won't be able
 to see rclone's files from the web interface either.
+
+As with `drive.file`, these files are tied to the client_id. If it is
+revoked, rclone can no longer access them, and as they aren't shown in
+the web interface they cannot be reached any other way. If you change
+it, switch back to the original client_id to regain access.
 
 #### drive.metadata.readonly
 
@@ -53422,6 +53725,10 @@ It copies the drive file with ID given to the path (an rclone path which
 will be passed internally to rclone copyto). The ID and path pairs can be
 repeated.
 
+A path without a remote name, such as dir/file.txt, is a local path, so the
+file is copied to the local disk. To copy within the drive, include the
+remote, as in drive:dir/file.txt.
+
 The path should end with a / to indicate copy the file as named to
 this directory. If it doesn't end with a / then the last path
 component will be used as the file name.
@@ -53451,6 +53758,10 @@ rclone backend moveid drive: ID1 path1 ID2 path2
 
 It moves the drive file with ID given to the path (an rclone path which
 will be passed internally to rclone moveto).
+
+A path without a remote name, such as dir/file.txt, is a local path, so the
+file is moved to the local disk and removed from the drive. To move within
+the drive, include the remote, as in drive:dir/file.txt.
 
 The path should end with a / to indicate move the file as named to
 this directory. If it doesn't end with a / then the last path
@@ -53654,6 +53965,16 @@ users.
 client_id, so creating one is now required rather than merely
 recommended.  New remotes created with `rclone config` will warn you if
 you leave the client_id blank.
+
+If your remote uses the `drive.file` [scope](#scopes), files created
+with your previous client_id will not be visible after you switch. To
+access them, set your new client_id with the `drive` scope and keep
+using that scope (note this gives rclone access to all your files).
+This also re-authorizes rclone:
+
+```console
+rclone config update remote client_id YOUR_ID client_secret YOUR_SECRET scope drive
+```
 
 Using your own client_id has other benefits too. There is a global
 rate limit on the number of queries per second that each client_id can
@@ -54038,7 +54359,7 @@ Here are the Standard options specific to google photos (Google Photos).
 OAuth Client Id.
 
 Creating your own is now strongly recommended.
-If you leave this blank rclone uses a shared client_id which is being retired and will stop working during 2026.
+If you leave this blank rclone uses a shared client_id which will be heavily rate limited from 1st April 2027.
 See https://rclone.org/googlephotos/#making-your-own-client-id for how to create your own.
 
 Properties:
@@ -54497,7 +54818,7 @@ Enter a string value. Press Enter for the default ("").
 remote> myRemote:path
 Comma separated list of supported checksum types.
 Enter a string value. Press Enter for the default ("md5,sha1").
-hashsums> md5
+hashes> md5
 Maximum time to keep checksums in cache. 0 = no cache, off = cache forever.
 max_age> off
 Edit advanced config? (y/n)
@@ -54509,7 +54830,7 @@ Remote config
 [Hasher1]
 type = hasher
 remote = myRemote:path
-hashsums = md5
+hashes = md5
 max_age = off
 --------------------
 y) Yes this is OK
@@ -57041,7 +57362,7 @@ Make a new item
 rclone mkdir remote:item
 ```
 
-List the contents of a item
+List the contents of an item
 
 ```console
 rclone ls remote:item
@@ -57059,8 +57380,8 @@ rclone sync --interactive /home/local/directory remote:item
 Because of Internet Archive's architecture, it enqueues write operations (and
 extra post-processings) in a per-item queue. You can check item's queue at
 <https://catalogd.archive.org/history/item-name-here>. Because of that, all
-uploads/deletes will not show up immediately and takes some time to be available.
-The per-item queue is enqueued to an another queue, Item Deriver Queue.
+uploads/deletes will not show up immediately and take some time to be available.
+The per-item queue is enqueued to another queue, Item Deriver Queue.
 [You can check the status of Item Deriver Queue here.](https://catalogd.archive.org/catalog.php?whereami=1)
 This queue has a limit, and it may block you from uploading, or even deleting.
 You should avoid uploading a lot of small files for better behavior.
@@ -57637,7 +57958,7 @@ also refresh token, and invalidates the existing refresh token, the one that
 was supplied. It keeps track of the history of refresh tokens, sometimes
 referred to as a token family, descending from the original refresh token that
 was issued after the initial authentication. This is used to detect any
-attempts at reusing old refresh tokens, and trigger an immedate invalidation of
+attempts at reusing old refresh tokens, and trigger an immediate invalidation of
 the current refresh token, and effectively the entire refresh token family.
 
 When the current refresh token has been invalidated, next time rclone tries to
@@ -57876,7 +58197,7 @@ List all the files in your Jottacloud
 rclone ls remote:
 ```
 
-To copy a local directory to an Jottacloud directory called backup
+To copy a local directory to a Jottacloud directory called backup
 
 ```console
 rclone copy /home/source remote:backup
@@ -58140,6 +58461,32 @@ Properties:
 - Env Var:     RCLONE_JOTTACLOUD_ENCODING
 - Type:        Encoding
 - Default:     Slash,LtGt,DoubleQuote,Colon,Question,Asterisk,Pipe,Percent,Del,Ctl,InvalidUtf8,Dot
+
+#### --jottacloud-device
+
+Device to use.
+
+Leave blank to use the default device "Jotta".
+
+Properties:
+
+- Config:      device
+- Env Var:     RCLONE_JOTTACLOUD_DEVICE
+- Type:        string
+- Required:    false
+
+#### --jottacloud-mountpoint
+
+Mountpoint to use.
+
+Leave blank to use the default mountpoint "Archive".
+
+Properties:
+
+- Config:      mountpoint
+- Env Var:     RCLONE_JOTTACLOUD_MOUNTPOINT
+- Type:        string
+- Required:    false
 
 #### --jottacloud-description
 
@@ -58611,7 +58958,7 @@ List all the files in your Koofr
 rclone ls koofr:
 ```
 
-To copy a local directory to an Koofr directory called backup
+To copy a local directory to a Koofr directory called backup
 
 ```console
 rclone copy /home/source koofr:backup
@@ -59567,7 +59914,7 @@ List all the files in your Mega
 rclone ls remote:
 ```
 
-To copy a local directory to an Mega directory called backup
+To copy a local directory to a Mega directory called backup
 
 ```console
 rclone copy /home/source remote:backup
@@ -60424,7 +60771,7 @@ Blob tags (`x-ms-tags` metadata) aren't supported on these accounts.
 When uploading large files, increasing the value of
 `--azureblob-upload-concurrency` will increase performance at the cost
 of using more memory. The default of 16 is set quite conservatively to
-use less memory. It maybe be necessary raise it to 64 or higher to
+use less memory. It may be necessary to raise it to 64 or higher to
 fully utilize a 1 GBit/s link with a single file transfer.
 
 ### Restricted filename characters
@@ -61633,7 +61980,7 @@ files. It has a precision of 100 ns.
 When uploading large files, increasing the value of
 `--azurefiles-upload-concurrency` will increase performance at the cost
 of using more memory. The default of 16 is set quite conservatively to
-use less memory. It maybe be necessary raise it to 64 or higher to
+use less memory. It may be necessary to raise it to 64 or higher to
 fully utilize a 1 GBit/s link with a single file transfer.
 
 ### Restricted filename characters
@@ -63701,7 +64048,7 @@ Shared with me files is not supported by rclone
 [currently](https://github.com/rclone/rclone/issues/4062), but there is a workaround:
 
 1. Visit [https://onedrive.live.com](https://onedrive.live.com/)
-2. Right click a item in `Shared`, then click `Add shortcut to My files` in the context
+2. Right click an item in `Shared`, then click `Add shortcut to My files` in the context
     ![make_shortcut](https://user-images.githubusercontent.com/60313789/206118040-7e762b3b-aa61-41a1-8649-cc18889f3572.png "Screenshot (Shared with me)")
 3. The shortcut will appear in `My files`, you can access it with rclone, it
    behaves like a normal folder/file.
@@ -63773,7 +64120,7 @@ error something like this:
 ERROR : 20230203_123826234_iOS.heic: ReadFileHandle.Read error: low level retry 1/10: unexpected EOF
 ```
 
-or like this when using `--cache-mode=full`:
+or like this when using `--vfs-cache-mode=full`:
 
 ```text
 INFO  : 20230203_123826234_iOS.heic: vfs cache: downloader: error count now 1: vfs reader: failed to write to cache file: 416 Requested Range Not Satisfiable:
@@ -64814,7 +65161,7 @@ change the name of an object.
 rclone backend rename remote: [options] [<arguments>+]
 ```
 
-This command can be used to rename a object.
+This command can be used to rename an object.
 
 Usage example:
 
@@ -65352,7 +65699,7 @@ List all the files in your Quatrix
 rclone ls remote:
 ```
 
-To copy a local directory to an Quatrix directory called backup
+To copy a local directory to a Quatrix directory called backup
 
 ```console
 rclone copy /home/source remote:backup
@@ -66492,6 +66839,12 @@ The Swift API doesn't return a correct MD5SUM for segmented files
 (Dynamic or Static Large Objects) so rclone won't check or use the
 MD5SUM for these.
 
+Some providers (eg Blomp) don't allow the account to be listed and
+give each user one container named after their login. If listing the
+account is forbidden then rclone shows the container named after
+`user` as the only container in the root of the remote, so commands
+like `rclone lsd remote:` and `rclone about remote:` work.
+
 ## Troubleshooting
 
 ### Rclone gives Failed to create file system for "remote:": Bad Request
@@ -67535,7 +67888,7 @@ List all the files in your premiumize.me
 rclone ls remote:
 ```
 
-To copy a local directory to an premiumize.me directory called backup
+To copy a local directory to a premiumize.me directory called backup
 
 ```console
 rclone copy /home/source remote:backup
@@ -67777,7 +68130,7 @@ List all the files in your Proton Drive
 rclone ls remote:
 ```
 
-To copy a local directory to an Proton Drive directory called backup
+To copy a local directory to a Proton Drive directory called backup
 
 ```console
 rclone copy /home/source remote:backup
@@ -68366,7 +68719,7 @@ List all the files in your Proton Drive
 rclone ls remote:
 ```
 
-To copy a local directory to an Proton Drive directory called backup
+To copy a local directory to a Proton Drive directory called backup
 
 ```console
 rclone copy /home/source remote:backup
@@ -68627,7 +68980,7 @@ documentation available.
 This is a backend for the [Seafile](https://www.seafile.com/) storage service:
 
 - It works with both the free community edition or the professional edition.
-- Seafile versions 6.x, 7.x, 8.x and 9.x are all supported.
+- Seafile versions 6.x and later are supported (tested up to 13.x).
 - Encrypted libraries are also supported.
 - It supports 2FA enabled users
 - Using a Library API Token is **not** supported
@@ -68856,6 +69209,20 @@ excess files in the library.
 rclone sync --interactive /home/local/directory seafile:
 ```
 
+### Shared libraries and folders
+
+Libraries that other users share with you show up next to your own
+libraries, so in root mode you can use them as `remote:library` as usual.
+
+If another user shares a folder inside one of their libraries with you,
+Seafile shows that folder to you as a library of its own, named after the
+folder. Use it as `remote:folder`, not as `remote:library/folder`: the
+library of the other user is not visible to you. In library mode, set
+`library` to the name of the shared folder.
+
+A folder or library shared read-only can be read, but uploads to it fail
+with `permission denied`.
+
 ### --fast-list
 
 Seafile version 7+ supports `--fast-list` which allows you to use fewer
@@ -68913,12 +69280,14 @@ of these versions:
 - 7.0.5 community edition
 - 7.1.3 community edition
 - 9.0.10 community edition
+- 13.0 community edition
 
 Versions below 6.0 are not supported.
 Versions between 6.0 and 6.3 haven't been tested and might not work properly.
 
-Each new version of `rclone` is automatically tested against the [latest docker image](https://hub.docker.com/r/seafileltd/seafile-mc/)
-of the seafile community server.
+Each new version of `rclone` is automatically tested against a recent
+[docker image](https://hub.docker.com/r/seafileltd/seafile-mc/) of the
+seafile community server.
 
 <!-- autogenerated options start - DO NOT EDIT - instead edit fs.RegInfo in backend/seafile/seafile.go and run make backenddocs to verify --> <!-- markdownlint-disable-line line-length -->
 ### Standard options
@@ -72918,6 +73287,38 @@ ownCloud did, but [this](https://github.com/nextcloud-snap/nextcloud-snap/issues
 seems to be fixed as of 2020-11-27 (tested with rclone v1.53.1 and Nextcloud
 Server v19).
 
+### Leviia Next and Siimply
+
+[Leviia Next](https://www.leviia.com/) and [Siimply by Leviia](https://www.siimply.cloud/)
+are French cloud storage services based on Nextcloud, so choose the
+`nextcloud` vendor.
+
+Use one of these URLs, replacing `USERNAME` with your Leviia username:
+
+- Leviia Next: `https://cloud.leviia.com/remote.php/dav/files/USERNAME/`
+- Siimply: `https://drive.siimply.cloud/remote.php/dav/files/USERNAME/`
+
+The exact URL is shown in the web interface under **Files settings**,
+in the **WebDAV** section.
+
+Sign-in to the web interface goes through single sign-on, so your account
+password can't be used by rclone. Create an app password under
+**Settings > Security** and use it as the password.
+
+The resulting configuration looks like this:
+
+```ini
+[leviia]
+type = webdav
+url = https://cloud.leviia.com/remote.php/dav/files/USERNAME/
+vendor = nextcloud
+user = USERNAME
+pass = *** ENCRYPTED ***
+```
+
+Leviia also offers S3 compatible object storage, see the
+[S3 documentation](https://rclone.org/s3/#leviia).
+
 ### ownCloud Infinite Scale
 
 The WebDAV URL for Infinite Scale can be found in the details panel of
@@ -74696,6 +75097,193 @@ Options:
 
 # Changelog
 
+## v1.76.1 - 2026-12-09
+
+[See commits](https://github.com/rclone/rclone/compare/v1.76.0...v1.76.1)
+
+- Changes to be aware of
+  - rc: With no authentication, plain HTTP requests on a loopback address are refused unless the Host is an IP, `localhost` or `*.localhost` to stop DNS rebinding (Nick Craig-Wood)
+    - Use `--rc-allow-host NAME` (or `--rc-allow-host "*"`) to allow other names.
+    - This is needed for a reverse proxy on the same machine which passes the original Host to an rc with no authentication.
+    - It is also needed for a name in `/etc/hosts` pointing at 127.0.0.1, or for an rc listening on all addresses (eg `--rc-addr :5572`) which is called by the machine's own hostname.
+  - rc: Browser POST requests from another origin are refused unless `--rc-allow-origin` matches (Nick Craig-Wood)
+    - Requests with `Content-Type: application/json` are allowed, as are requests with a non-http(s) Origin and no `Sec-Fetch-Site` (eg `tauri://localhost`).
+  - rc: `--rc-serve` URLs always refuse inline remotes and connection string parameters, with or without authentication (Nick Craig-Wood)
+    - Remotes in the config file can still be served, as can bare local paths and `[:local:/path]` without parameters if authentication is configured or `--rc-no-auth` is in use.
+    - This replaces the rule from CVE-2026-49980 where authentication or `--rc-no-auth` allowed anything on the serve path.
+  - gitannex: `rcloneremotename` must be the name of a remote in the config file (Nick Craig-Wood)
+    - On the fly backends (eg `:local:`) and remotes with options (eg `remote,opt=value:`) are refused on every transfer, not just `initremote`, so existing special remotes using them will stop working.
+    - Put the options in a remote in the config file on each machine and use its name instead. Remotes defined by environment variables still work.
+  - ftp: Add `--ftp-trust-pasv-ip` for servers whose PASV reply points at a different data host (Navid Khan (Ali), Nick Craig-Wood)
+    - Since v1.76.0 rclone ignores the IP address in the server's PASV reply and connects the data connection to the control connection's host to fix the SSRF in GHSA-gg5p-4pp8-7j5x. This was missed from the v1.76.0 changelog.
+    - This breaks servers such as Online net/Scaleway Dedibackup where the data host is different, causing "connection refused" errors or hangs.
+    - Set `--ftp-trust-pasv-ip` (`trust_pasv_ip = true`) to use the IP in the PASV reply. It is off by default for security. rclone now suggests it when the data connection fails this way.
+- Security
+  - build
+    - Fix multiple CVEs by upgrading to go1.27.5 (Nick Craig-Wood)
+      - CVE-2026-97053: net/http: HTTPS proxy HTTP/2 connection pooled under target authority
+      - CVE-2026-97044: net/http: excessive CPU consumption in IDNA processing
+      - CVE-2026-97050: encoding/json: excessive memory consumption from unused JSON errors in decoding
+      - CVE-2026-97049: mime/multipart: small field names can pin large Content-Disposition headers in memory
+      - CVE-2026-97048: net/http, net/http/httputil, mime/multipart: excessive allocations in media type parsing
+      - CVE-2026-97047: net/http/httputil: excessive CPU usage in ReverseProxy when forwarding many trailers
+    - Fix multiple CVEs by upgrading to go1.27.4 (Nick Craig-Wood)
+      - CVE-2026-97054: net/http: HTTP/1 server crash due to MaxBytesReader header race
+      - CVE-2026-97033: cmd/go: unexpected code execution via --sysroot, -target, -isysroot, -Wl,-syslibroot, and -x cgo flags
+      - CVE-2026-97034: cmd/go: arbitrary command execution via GCC spec files in cgo linker search directories
+      - CVE-2026-97035: cmd/go: unexpected code execution and arbitrary file write via Clang -gen-\* and GCC -gnat\* flags in cgo
+      - CVE-2026-97036: cmd/go: arbitrary code execution during build on darwin via "-l to_library" in cgo
+      - CVE-2026-97037: cmd/go: linker script injection via split -Wl, flags and Darwin or symbol linker flags in cgo
+      - CVE-2026-97038: cmd/go: arbitrary code execution via crafted .syso files and cgo linker input files
+      - CVE-2026-97039: cmd/go: flag sanitization bypass via "#cgo pkg-config:" directives
+      - CVE-2026-97040: cmd/go, cmd/link: cgo directive injection via .syso files disguised as Go object files
+      - CVE-2026-97041: cmd/compile, cmd/link: host linker flag injection via //go:cgo_* directives
+      - CVE-2026-97042: cmd/cgo, cmd/compile, cmd/link: linker flag injection via cgo_import_dynamic and PE DLL names
+      - CVE-2026-97043: cmd/go, cmd/compile: unexpected code execution via escaped quotes in //go:cgo_ldflag
+    - Update `github.com/pkg/sftp` to v1.13.13 to fix GHSA-2cq8-f6vp-3rjq (Soheil Fakour)
+    - Update `github.com/willscott/go-nfs` to v0.1.0 to fix a denial of service in `serve nfs` GHSA-j2j9-wf64-fw9p (Nick Craig-Wood)
+    - Update `go.opentelemetry.io/otel/trace` to v1.47.0 to fix a security advisory (dependabot[bot])
+  - cache
+    - Make cache data private GHSA-v5v6-qgjq-r9hx CVE-PENDING (Nick Craig-Wood)
+    - Fix deleting directories outside the cache data directory GHSA-5f2f-778v-7g74 CVE-PENDING (Nick Craig-Wood)
+    - Fix panic on names from the remote which escape the root GHSA-5f2f-778v-7g74 CVE-PENDING (Nick Craig-Wood)
+  - config
+    - Stop newlines in saved values adding keys and remotes to the config file GHSA-3q5q-6wjr-539h CVE-PENDING (Nick Craig-Wood)
+    - Stop saved values breaking the config file or reading other keys GHSA-3q5q-6wjr-539h CVE-PENDING (Nick Craig-Wood)
+  - gitannex: Fix command execution from shared git-annex config GHSA-vmj2-h639-gg4g CVE-PENDING (Nick Craig-Wood)
+  - lib/http
+    - Fix client certificate user being read from an unverified certificate GHSA-hr55-97hj-34hr CVE-PENDING (Nick Craig-Wood)
+    - Fix client certificate users being able to log in as other users with `--auth-proxy` GHSA-hr55-97hj-34hr CVE-PENDING (Nick Craig-Wood)
+  - lib/transform: Stop `--name-transform` making path segments of `.` or `..` (Nick Craig-Wood)
+  - local
+    - Fix `--links` Move escaping the destination via a swapped symlink GHSA-g3mf-7mc3-g25h CVE-PENDING (Nick Craig-Wood)
+    - Fix `--links` DirMove escaping the destination via a swapped symlink GHSA-g3mf-7mc3-g25h CVE-PENDING (Nick Craig-Wood)
+    - Fix `--links` server-side copy on macOS escaping the destination GHSA-g3mf-7mc3-g25h CVE-PENDING (Nick Craig-Wood)
+    - Fix `--links` reading outside the root through a planted symlink GHSA-5wv3-crj9-jw4r CVE-PENDING (Nick Craig-Wood)
+    - Fix `--links` moves taking files from outside the root GHSA-5wv3-crj9-jw4r CVE-PENDING (Nick Craig-Wood)
+    - Fix writes following a skipped symlink out of the root GHSA-m37p-m8f8-xmgf CVE-PENDING (Nick Craig-Wood)
+    - Fix reads following a skipped symlink out of the root GHSA-m37p-m8f8-xmgf CVE-PENDING (Nick Craig-Wood)
+  - rc
+    - Refuse cross-origin POST requests from browsers GHSA-2cg3-8p9w-22jx CVE-PENDING (Nick Craig-Wood)
+    - Refuse unknown Host names on loopback to stop DNS rebinding GHSA-2cg3-8p9w-22jx CVE-PENDING (Nick Craig-Wood)
+    - Refuse inline remotes and connection string parameters in `--rc-serve` URLs (Nick Craig-Wood)
+    - Warn that `--rc-no-auth` on localhost lets any local user or program control rclone GHSA-2cg3-8p9w-22jx (Nick Craig-Wood)
+    - Fix unauthenticated calls reading local files with filter options GHSA-5vmm-fpmj-hqm4 CVE-PENDING (Nick Craig-Wood)
+    - Fix options set for a single call changing the global options GHSA-78p8-rcgv-5g28 CVE-PENDING (Nick Craig-Wood)
+  - serve restic: Fix `--private-repos` bypass by uploading a symlink with `--links` GHSA-5wv3-crj9-jw4r CVE-PENDING (Nick Craig-Wood)
+  - serve s3: Fix copy from an empty source bucket reading files in the serve root GHSA-4676-56q3-3xcf CVE-PENDING (Nick Craig-Wood)
+  - serve webdav: Keep WebDAV locks separate with `--auth-proxy` GHSA-gfgg-6j9x-grfq CVE-PENDING (Nick Craig-Wood)
+- Bug Fixes
+  - accounting: Fix data race in StatsInfo.RemoteStats (Navid Khan (Ali))
+  - archive create, extract: Fix the data being counted twice in the stats (b84330808)
+  - archive extract: Fix failures not being recorded on the transfer (Nick Craig-Wood)
+  - archive list: Fix errors being counted twice or not recorded on the transfer (Nick Craig-Wood)
+  - bisync: Treat an empty lock file as expired when `--max-lock` is set (Navid Khan (Ali))
+  - config
+    - Fix tokens and api keys shown in clear by `rclone config redacted` (FTCHD)
+    - Mark tokens, client secrets and 2fa codes asked during setup as sensitive (FTCHD)
+    - Keep a token passed to `config create`/`config update` (berce)
+    - Fix data race when concurrent calls first load the config (Mohammed Numaan)
+  - doc fixes (armadavalor, Dani, FTCHD, highcloudwind, Nick Craig-Wood, Roshan Ramani, sohailshk)
+  - fs
+    - Fix wrapping backends allowing multi-thread downloads the backend forbids (Nick Craig-Wood)
+    - Fix wrapping backends doing an extra transaction per file on s3, swift and ftp (Nick Craig-Wood)
+      - This changes the fast fingerprint of these remotes when wrapped, so a VFS cache using `--vfs-fast-fingerprint` will treat its cached files as changed once after upgrading.
+    - Fix secrets appearing in the debug log (FTCHD)
+    - Make SizeSuffix serialisation round-trip exactly (Navid Khan (Ali))
+  - gui: Update embedded release to 1.2.3 (Nick Craig-Wood)
+  - lib/http: Warn when `--user` is set with an empty `--pass` (Nick Craig-Wood)
+  - lib/rest: Fix ranged downloads when the server omits Content-Range (fixfon)
+  - lib/transform: Fix `--name-transform` failure on a top-level file (小卡塔克)
+  - lib/version: Fix current files with a version-like name being treated as old versions (kevin9327)
+  - ncdu: Fix deleting after Esc closes the confirm box (Dani)
+  - operations
+    - Fix dropping objects without an ID in dedupe (Huang-404-Q)
+    - Fix `--name-transform` applied twice on update (Mradul Singh)
+    - Fix `--name-transform` applying to backups (bardrop)
+    - Fix errors hashing downloaded files not being counted (Nick Craig-Wood)
+  - rc: Document the missing fields returned by config/providers and options/info (gomitrah)
+  - serve: Fix passwords and keys shown in clear by `rclone config redacted` and debug logs (FTCHD)
+  - serve dlna: Fix SSDP discovery not working (Nick Craig-Wood)
+  - serve http: Fix zip download putting the full path on subdirectories (Nick Craig-Wood)
+  - serve s3
+    - Fix CompleteMultipartUpload failing with InvalidPart while parts are being sent (Anubhav Lal)
+    - Return errors reading the remote instead of NoSuchBucket/NoSuchKey (Soujas Kudchadkar)
+  - sync: Fix move ignoring `--name-transform` on server-side directory move (luis)
+  - test info: Report errors closing the JSON file (Nick Craig-Wood)
+- Mount
+  - Fix trace log of Readlink not showing the link path (Nick Craig-Wood)
+- VFS
+  - Fix free space underflow when used exceeds `--vfs-disk-space-total-size` (Navid Khan (Ali))
+  - Fix data race on Dir.modTime when re-reading a parent's entries (Mitrahsoft)
+  - Fix failed symlink creation being reported as successful (Nick Craig-Wood)
+- Archive
+  - Fix slow multi-thread downloads from zip files (Nick Craig-Wood)
+- Chunker
+  - Fix server-side copy onto a case variant deleting chunks (Tejesh)
+- Compress
+  - Fix default level hanging zstd and disabling gzip compression (Asuka)
+- Drive
+  - Say that copyid and moveid paths without a remote are local (berce)
+  - Explain drive.file and drive.appfolder are tied to the client_id (gomitrah)
+  - Update config walkthrough to match current prompts (preservedpie)
+  - Update client_id retirement text (Nick Craig-Wood)
+- Filelu
+  - Fix multi-thread downloads re-downloading the whole file (Lajpat Bishnoi)
+- Filen
+  - Fix corrupted files when a chunk upload is retried (Enduriel)
+  - Fix large files not appearing in public links (Enduriel)
+  - Mark backend as case insensitive (Enduriel)
+- Google Photos
+  - Update client_id retirement text (Nick Craig-Wood)
+- HTTP
+  - Fix custom headers being shown in redacted config and debug log (Nick Craig-Wood)
+- Iclouddrive
+  - Fix `rclone config redacted` showing the in-progress auth session (Nick Craig-Wood)
+- Imagekit
+  - Fix downloads returning HTTP error pages as file data (Soujas K)
+- Internetarchive
+  - Fix missing metadata options during server-side copy (David Castro)
+- Internxt
+  - Fix overwriting files above `--multi-thread-cutoff` (Jean-Philippe Menil)
+  - Fix `rclone config redacted` showing the 2FA code (Nick Craig-Wood)
+- Jottacloud
+  - Fix public links pointing at the old web host (Kim)
+  - Fix `rclone config redacted` showing setup password and username (Nick Craig-Wood)
+- Mailru
+  - Fix incorrect file count in large directories (wjc)
+- Mega
+  - Fix `rclone config redacted` showing the 2fa code (FTCHD)
+- Oracleobjectstorage
+  - Fix parallel downloads failing with Invalid Range errors (David Castro)
+- Pikpak
+  - Fix a mount hanging after the captcha token expires (Yihang "Corvo" Liu)
+- Protondrive
+  - Fix `rclone config redacted` showing the 2fa code (FTCHD)
+- S3
+  - Fix US3 provider being run as Other (Greelan)
+  - Fix bucket creation and remove dead endpoint for Leviia (Benjamin B)
+  - Add Lyon and Marseille endpoints for Leviia (Benjamin B)
+- Seafile
+  - Fix 2FA config discarding the password if the server returns an invalid token GHSA-3q5q-6wjr-539h CVE-PENDING (Nick Craig-Wood)
+  - Fix slow multi-thread downloads from encrypted libraries (Nick Craig-Wood)
+  - Speed up small file uploads by reducing the pacer minimum sleep from 100ms to 10ms (Daniel Brunthaler)
+  - Explain shared folders in the docs (Daniel Brunthaler)
+- SFTP
+  - Fix broken connections being reused after a failed remote command (Nick Craig-Wood)
+- Smb
+  - Fix broken connections being reused after a failed operation (Nick Craig-Wood)
+- Storj
+  - Fix debug log always reporting a successful connection (Nick Craig-Wood)
+- Sugarsync
+  - Fix `rclone config redacted` showing the setup username (Nick Craig-Wood)
+- Swift
+  - Fix deleting large objects on servers without bulk delete (Junker der Provinz)
+  - Use the user's container when listing the account is forbidden (Deepak Jain)
+- WebDAV
+  - Fix custom headers being shown in redacted config and debug log (Nick Craig-Wood)
+  - Add Leviia Next and Siimply by Leviia to the providers (Benjamin B)
+
 ## v1.76.0 - 2026-11-06
 
 [See commits](https://github.com/rclone/rclone/compare/v1.75.0...v1.76.0)
@@ -74717,26 +75305,26 @@ Options:
     - Fix multiple CVEs including CVE-2026-111943 by upgrading to go1.27.3 (Nick Craig-Wood)
     - Update `golang.org/x/net` to v0.62.0 to fix multiple CVEs (Nick Craig-Wood)
     - Update `github.com/andybalholm/brotli` to v1.2.7 to fix CVE-2026-111497 (Nick Craig-Wood)
-  - fshttp: Refuse HTTPS to HTTP redirects unless `--allow-https-downgrade` GHSA-m97j-7x65-wh93 CVE-PENDING (Nick Craig-Wood)
-  - lib/http: Stop `--htpasswd` and `--user` revealing which usernames exist through timing GHSA-hwj7-wp9g-wrv9 CVE-PENDING (Nick Craig-Wood)
+  - fshttp: Refuse HTTPS to HTTP redirects unless `--allow-https-downgrade` GHSA-m97j-7x65-wh93 CVE-2026-134353 (Nick Craig-Wood)
+  - lib/http: Stop `--htpasswd` and `--user` revealing which usernames exist through timing GHSA-hwj7-wp9g-wrv9 CVE-2026-134348 (Nick Craig-Wood)
   - local
-    - Fix user metadata escaping the root through a planted symlink GHSA-r5wv-vqqh-2r9c CVE-PENDING (Nick Craig-Wood)
+    - Fix user metadata escaping the root through a planted symlink GHSA-r5wv-vqqh-2r9c CVE-2026-134354 (Nick Craig-Wood)
     - Fix MkdirMetadata finding directories outside the root through a planted symlink (Nick Craig-Wood)
     - Fix Remove and Rmdir deleting outside the root through a planted symlink (Nick Craig-Wood)
     - Fix DirMove creating the destination parent through a planted symlink (Nick Craig-Wood)
-  - netstorage: Fix API auth headers leaking to other hosts on redirect GHSA-m97j-7x65-wh93 CVE-PENDING (Nick Craig-Wood)
+  - netstorage: Fix API auth headers leaking to other hosts on redirect GHSA-m97j-7x65-wh93 CVE-2026-134353 (Nick Craig-Wood)
   - rc
-    - Limit request size when the rc server has no authentication GHSA-f8p4-8g4j-q3m2 CVE-PENDING (Nick Craig-Wood)
-    - Reject unauthorised and unknown calls before reading the request GHSA-f8p4-8g4j-q3m2 CVE-PENDING (Nick Craig-Wood)
-  - seafile: Fix HTTPS to HTTP redirects leaking credentials GHSA-m97j-7x65-wh93 CVE-PENDING (Nick Craig-Wood)
-  - serve: Make auth proxy revocation take effect within 5 minutes GHSA-vmgx-g9c5-669p CVE-PENDING (Nick Craig-Wood)
+    - Limit request size when the rc server has no authentication GHSA-f8p4-8g4j-q3m2 CVE-2026-134349 (Nick Craig-Wood)
+    - Reject unauthorised and unknown calls before reading the request GHSA-f8p4-8g4j-q3m2 CVE-2026-134349 (Nick Craig-Wood)
+  - seafile: Fix HTTPS to HTTP redirects leaking credentials GHSA-m97j-7x65-wh93 CVE-2026-134353 (Nick Craig-Wood)
+  - serve: Make auth proxy revocation take effect within 5 minutes GHSA-vmgx-g9c5-669p CVE-2026-134351 (Nick Craig-Wood)
   - serve sftp
-    - Fix auth proxy letting a public key be used as a password GHSA-66qv-66mg-9h74 CVE-PENDING (Nick Craig-Wood)
-    - Fix auth proxy running for public keys the client can't use GHSA-66qv-66mg-9h74 CVE-PENDING (Nick Craig-Wood)
+    - Fix auth proxy letting a public key be used as a password GHSA-66qv-66mg-9h74 CVE-2026-134352 (Nick Craig-Wood)
+    - Fix auth proxy running for public keys the client can't use GHSA-66qv-66mg-9h74 CVE-2026-134352 (Nick Craig-Wood)
   - swift
-    - Fix auth token leaking to other hosts or over plaintext on redirect GHSA-m97j-7x65-wh93 CVE-PENDING (Nick Craig-Wood)
-    - Fix password being resent to another host on auth redirect GHSA-m97j-7x65-wh93 CVE-PENDING (Nick Craig-Wood)
-  - ulozto: Fix auth tokens leaking on redirects from download links GHSA-3xpx-hjg2-vrjh CVE-PENDING (Nick Craig-Wood)
+    - Fix auth token leaking to other hosts or over plaintext on redirect GHSA-m97j-7x65-wh93 CVE-2026-134353 (Nick Craig-Wood)
+    - Fix password being resent to another host on auth redirect GHSA-m97j-7x65-wh93 CVE-2026-134353 (Nick Craig-Wood)
+  - ulozto: Fix auth tokens leaking on redirects from download links GHSA-3xpx-hjg2-vrjh CVE-2026-134350 (Nick Craig-Wood)
 - New Features
   - accounting
     - Stop `--max-transfer` overshooting the limit (Nick Craig-Wood)

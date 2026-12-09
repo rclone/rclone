@@ -1050,7 +1050,16 @@ See the [config paths](/commands/rclone_config_paths/) command for more informat
 ### config/providers: Shows how providers are configured in the config file. {#config-providers}
 
 Returns a JSON object:
-- providers - array of objects
+- providers - array of objects, one for each backend, with these keys
+    - Name - name of the backend, used as the type in the config file
+    - Description - description of the backend
+    - Prefix - prefix for the backend's command line flags
+    - Options - array of Option blocks for the backend's config
+    - CommandHelp - array of backend commands, each with Name, Short, Long and Opts
+    - Aliases - other names this backend is known by
+    - Hide - set if this backend shouldn't be shown in the configurator
+    - MetadataInfo - help about the metadata this backend supports, with System and Help keys, or null
+    - Overview - object describing the backend, e.g. its Tier, Features and Hashes
 
 See the [config providers](/commands/rclone_config_providers/) command
 for more information on the above.
@@ -1527,7 +1536,7 @@ Returns
 This takes the following parameters:
 
 - concurrency - int - do this many commands concurrently. Defaults to `--transfers` if not set.
-- inputs - an list of inputs to the commands with an extra `_path` parameter
+- inputs - a list of inputs to the commands with an extra `_path` parameter
 
 ```json
 {
@@ -2280,7 +2289,7 @@ Useful for testing error handling.
 
 **Authentication is not required for this call.**
 
-### rc/fatal: This returns an fatal error {#rc-fatal}
+### rc/fatal: This returns a fatal error {#rc-fatal}
 
 This returns an error with the input as part of its error string.
 Useful for testing error handling.

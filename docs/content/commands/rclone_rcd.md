@@ -30,6 +30,12 @@ IPs.  By default it only listens on localhost.  You can use port
 If you set `--rc-addr` to listen on a public or LAN accessible IP address
 then using Authentication is advised - see the next section for info.
 
+Note that a server without authentication is not private just because
+it only listens on localhost. A web page open in a browser on the same
+machine can use DNS rebinding to point its own domain name at 127.0.0.1
+and then read from, and write to, the server. To prevent this use
+authentication or a unix socket.
+
 You can use a unix socket by setting the url to `unix:///path/to/socket`
 or just by using an absolute path name.
 
@@ -164,9 +170,11 @@ username provided in the configured header with `--user-from-header`  (e.g., `--
 Ensure the proxy is trusted and headers cannot be spoofed, as misconfiguration
 may lead to unauthorized access.
 
-If either of the above authentication methods is not configured and client
-certificates are required by the `--client-ca` flag passed to the server, the
-client certificate common name will be considered as the username.
+If none of the above authentication methods are configured and client
+certificates are required by the `--rc-client-ca` flag passed to the server, the
+client certificate common name will be considered as the username. Only the
+client's own certificate is used for this and it is refused if it has no common
+name.
 
 Use `--rc-htpasswd /path/to/htpasswd` to provide an htpasswd file.  This is
 in standard apache format and supports MD5, SHA1 and BCrypt for basic
@@ -218,6 +226,7 @@ Flags to control the Remote Control API
 ```text
       --rc                                 Enable the remote control server
       --rc-addr stringArray                IPaddress:Port or :Port to bind server to (default localhost:5572)
+      --rc-allow-host stringArray          Extra host name accepted in the Host header of unauthenticated requests over loopback
       --rc-allow-origin string             Origin which cross-domain request (CORS) can be executed from
       --rc-baseurl string                  Prefix for URLs - leave blank for root
       --rc-cert string                     TLS PEM key (concatenation of certificate and CA certificate)

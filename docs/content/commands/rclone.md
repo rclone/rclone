@@ -193,7 +193,7 @@ rclone [flags]
       --combine-upstreams SpaceSepList                      Upstreams for combining
       --compare-dest stringArray                            Include additional server-side paths during comparison
       --compress-description string                         Description of the remote
-      --compress-level string                               GZIP (levels -2 to 9):
+      --compress-level int                                  GZIP (levels -2 to 9): (default -1)
       --compress-mode string                                Compression mode (default "gzip")
       --compress-ram-cache-limit SizeSuffix                 Some remotes don't allow the upload of files with unknown size (default 20Mi)
       --compress-remote string                              Remote to compress
@@ -397,6 +397,7 @@ rclone [flags]
       --ftp-socks-proxy string                              Socks 5 proxy host
       --ftp-tls                                             Use Implicit FTPS (FTP over TLS)
       --ftp-tls-cache-size int                              Size of TLS session cache for all control and data connections (default 32)
+      --ftp-trust-pasv-ip                                   Trust the IP address in the server's PASV reply
       --ftp-user string                                     FTP username (default "$USER")
       --ftp-writing-mdtm                                    Use MDTM to set modification time (VsFtpd quirk)
       --gcs-access-token string                             Short-lived access token
@@ -547,9 +548,11 @@ rclone [flags]
       --jottacloud-client-id string                         OAuth Client Id
       --jottacloud-client-secret string                     OAuth Client Secret
       --jottacloud-description string                       Description of the remote
+      --jottacloud-device string                            Device to use
       --jottacloud-encoding Encoding                        The encoding for the backend (default Slash,LtGt,DoubleQuote,Colon,Question,Asterisk,Pipe,Percent,Del,Ctl,InvalidUtf8,Dot)
       --jottacloud-hard-delete                              Delete files permanently rather than putting them into the trash
       --jottacloud-md5-memory-limit SizeSuffix              Files bigger than this will be cached on disk to calculate the MD5 if required (default 10Mi)
+      --jottacloud-mountpoint string                        Mountpoint to use
       --jottacloud-no-versions                              Avoid server side versioning by deleting files and recreating files instead of overwriting them
       --jottacloud-token string                             OAuth Access Token as a JSON blob
       --jottacloud-token-url string                         Token server url
@@ -728,7 +731,7 @@ rclone [flags]
       --oos-compartment string                              Specify compartment OCID, if you need to list buckets
       --oos-config-file string                              Path to OCI config file (default "~/.oci/config")
       --oos-config-profile string                           Profile name inside the oci config file (default "Default")
-      --oos-copy-cutoff SizeSuffix                          Cutoff for switching to multipart copy (default 4.656Gi)
+      --oos-copy-cutoff SizeSuffix                          Cutoff for switching to multipart copy (default 4999610368B)
       --oos-copy-timeout Duration                           Timeout for copy (default 1m0s)
       --oos-decompress                                      If set this will decompress gzip encoded objects
       --oos-description string                              Description of the remote
@@ -834,12 +837,13 @@ rclone [flags]
       --quatrix-encoding Encoding                           The encoding for the backend (default Slash,BackSlash,Del,Ctl,InvalidUtf8,Dot)
       --quatrix-hard-delete                                 Delete files permanently rather than putting them into the trash
       --quatrix-host string                                 Host name of Quatrix account
-      --quatrix-maximal-summary-chunk-size SizeSuffix       The maximal summary for all chunks. It should not be less than 'transfers'*'minimal_chunk_size' (default 95.367Mi)
-      --quatrix-minimal-chunk-size SizeSuffix               The minimal size for one chunk (default 9.537Mi)
+      --quatrix-maximal-summary-chunk-size SizeSuffix       The maximal summary for all chunks. It should not be less than 'transfers'*'minimal_chunk_size' (default 100000000B)
+      --quatrix-minimal-chunk-size SizeSuffix               The minimal size for one chunk (default 10000000B)
       --quatrix-skip-project-folders                        Skip project folders in operations
   -q, --quiet                                               Print as little stuff as possible
       --rc                                                  Enable the remote control server
       --rc-addr stringArray                                 IPaddress:Port or :Port to bind server to (default localhost:5572)
+      --rc-allow-host stringArray                           Extra host name accepted in the Host header of unauthenticated requests over loopback
       --rc-allow-origin string                              Origin which cross-domain request (CORS) can be executed from
       --rc-baseurl string                                   Prefix for URLs - leave blank for root
       --rc-cert string                                      TLS PEM key (concatenation of certificate and CA certificate)
@@ -873,7 +877,7 @@ rclone [flags]
       --s3-bucket-object-lock-enabled                       Enable Object Lock when creating new buckets
       --s3-bypass-governance-retention                      Allow deleting or modifying objects locked with GOVERNANCE mode
       --s3-chunk-size SizeSuffix                            Chunk size to use for uploading (default 5Mi)
-      --s3-copy-cutoff SizeSuffix                           Cutoff for switching to multipart copy (default 4.656Gi)
+      --s3-copy-cutoff SizeSuffix                           Cutoff for switching to multipart copy (default 4999610368B)
       --s3-decompress                                       If set this will decompress gzip encoded objects
       --s3-description string                               Description of the remote
       --s3-directory-bucket                                 Set to use AWS Directory Buckets
@@ -1128,7 +1132,7 @@ rclone [flags]
       --use-json-log                                        Use json log format
       --use-mmap                                            Use mmap allocator (see docs)
       --use-server-modtime                                  Use server modified time instead of object metadata
-      --user-agent string                                   Set the user-agent to a specified string (default "rclone/v1.76.0")
+      --user-agent string                                   Set the user-agent to a specified string (default "rclone/v1.76.1-beta.10876.4df1c4741.v1.76-stable")
   -v, --verbose count                                       Print lots more stuff (repeat for more)
   -V, --version                                             Print the version number
       --webdav-auth-redirect                                Preserve authentication on redirect
