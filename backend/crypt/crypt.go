@@ -533,7 +533,19 @@ func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options [
 	}
 
 	if ht != hash.None {
-		options = append(options[:len(options):len(options)], &fs.HashesOption{Hashes: hash.NewHashSet(ht)})
+		// Let the underlying backend hash while writing, merging in any
+		// HashesOption the caller already supplied, as backends use the last
+		// one they see. The copy keeps the caller's backing array untouched.
+		hashes := hash.NewHashSet(ht)
+		merged := make([]fs.OpenOption, 0, len(options)+1)
+		for _, option := range options {
+			if ho, ok := option.(*fs.HashesOption); ok {
+				hashes |= ho.Hashes
+				continue
+			}
+			merged = append(merged, option)
+		}
+		options = append(merged, &fs.HashesOption{Hashes: hashes})
 	}
 
 	// Transfer the data
