@@ -150,7 +150,7 @@ func parseDoi(doi string) string {
 		return doi
 	}
 	if doiURL.Scheme == "doi" {
-		return strings.TrimLeft(strings.TrimPrefix(doi, "doi:"), "/")
+		return strings.TrimLeft(doi[len("doi:"):], "/")
 	}
 	if strings.HasSuffix(doiURL.Hostname(), "doi.org") {
 		return strings.TrimLeft(doiURL.Path, "/")
