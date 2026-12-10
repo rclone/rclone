@@ -96,8 +96,9 @@ This will generate the single line correctly:
 If specified, it will override the key_file parameter.`,
 			Sensitive: true,
 		}, {
-			Name: "key_file",
-			Help: "Path to PEM-encoded private key file.\n\nLeave blank or set key-use-agent to use ssh-agent." + env.ShellExpandHelp,
+			Name:   "key_file",
+			Help:   "Path to PEM-encoded private key file.\n\nLeave blank or set key-use-agent to use ssh-agent." + env.ShellExpandHelp,
+			IsPath: true,
 		}, {
 			Name: "key_file_pass",
 			Help: `The passphrase to decrypt the PEM-encoded private key file.
@@ -116,6 +117,7 @@ If specified will override pubkey_file.`,
 			Help: `Optional path to public key file.
 
 Set this if you have a signed certificate you want to use for authentication.` + env.ShellExpandHelp,
+			IsPath: true,
 		}, {
 			Name: "known_hosts_file",
 			Help: `Optional path to known_hosts file.
@@ -126,6 +128,7 @@ Set this value to enable server host key validation. Set to ` + "`none`" + ` to 
 				Value: "~/.ssh/known_hosts",
 				Help:  "Use OpenSSH's known_hosts file.",
 			}},
+			IsPath: true,
 		}, {
 			Name:    "pin_host_key",
 			Default: false,

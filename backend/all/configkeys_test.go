@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	_ "github.com/rclone/rclone/backend/all"
+	_ "github.com/rclone/rclone/cmd/all"
 	"github.com/rclone/rclone/fs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -186,11 +187,9 @@ func checkConfigKeys(t *testing.T, pkg *packages.Package, decl ast.Decl, options
 // "global block.option", whose names look like a secret but which
 // aren't one.
 var notSecretOptions = map[string]bool{
-	"main.client_key": true, // path to the key file
-	"rc.metrics_key":  true, // path to the key file
-	"rc.rc_key":       true, // path to the key file
-	"sftp.pubkey":     true, // public key
-	"swift.auth":      true, // URL of the auth server
+	"ftp.passive_port": true, // range of ports
+	"sftp.pubkey":      true, // public key
+	"swift.auth":       true, // URL of the auth server
 }
 
 // notSecretSuffix matches option names which look like a secret but
@@ -205,11 +204,13 @@ func TestSecretOptionsAreSensitive(t *testing.T) {
 	used := map[string]bool{}
 	check := func(block string, options fs.Options) {
 		for _, opt := range options {
-			// Only a string can hold a secret
-			if _, isString := opt.Default.(string); !isString {
-				continue
+			switch opt.Default.(type) {
+			case string, []string:
+			default:
+				continue // only a string or list can hold a secret
 			}
-			if opt.IsPassword || opt.Sensitive || !secretName.MatchString(opt.Name) || notSecretSuffix.MatchString(opt.Name) {
+			// A path or a program isn't the secret itself
+			if opt.IsPassword || opt.Sensitive || opt.IsPath || opt.Exec || !secretName.MatchString(opt.Name) || notSecretSuffix.MatchString(opt.Name) {
 				continue
 			}
 			name := block + "." + opt.Name
@@ -228,5 +229,51 @@ func TestSecretOptionsAreSensitive(t *testing.T) {
 	}
 	for name := range notSecretOptions {
 		assert.True(t, used[name], "%s in notSecretOptions isn't needed - remove it", name)
+	}
+}
+
+// notPathOptions lists the options, as "backend.option" or
+// "global block.option", whose names look like a local path but which
+// aren't one.
+var notPathOptions = map[string]bool{
+	"main.backup_dir": true, // remote path
+	"sftp.pubkey":     true, // public key
+}
+
+// pathName matches option names which look like a local path.
+var pathName = regexp.MustCompile(`(?:_file|_path|_dir|cert|_ca|key|_from|htpasswd|template|socket|ccache)$`)
+
+// TestPathOptionsAreIsPath checks that options whose names look like a
+// local path are marked IsPath, so a program using rclone can tell
+// which options read or write files on this machine.
+func TestPathOptionsAreIsPath(t *testing.T) {
+	used := map[string]bool{}
+	check := func(block string, options fs.Options) {
+		for _, opt := range options {
+			switch opt.Default.(type) {
+			case string, []string:
+			default:
+				continue // only a string or list can hold a path
+			}
+			// A secret isn't a path
+			if opt.IsPath || opt.Exec || opt.IsPassword || opt.Sensitive || !pathName.MatchString(opt.Name) {
+				continue
+			}
+			name := block + "." + opt.Name
+			if notPathOptions[name] {
+				used[name] = true
+				continue
+			}
+			assert.Fail(t, "option looks like a local path but isn't marked IsPath", "%s - mark it IsPath or add it to notPathOptions", name)
+		}
+	}
+	for _, ri := range fs.Registry {
+		check(ri.Name, ri.Options)
+	}
+	for _, oi := range fs.OptionsRegistry {
+		check(oi.Name, oi.Options)
+	}
+	for name := range notPathOptions {
+		assert.True(t, used[name], "%s in notPathOptions isn't needed - remove it", name)
 	}
 }

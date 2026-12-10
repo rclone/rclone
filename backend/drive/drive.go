@@ -350,6 +350,7 @@ a non root folder as its starting point.
 			Name:    "service_account_file",
 			Help:    "Service Account Credentials JSON file path.\n\nLeave blank normally.\nNeeded only if you want use SA instead of interactive login." + env.ShellExpandHelp,
 			Written: true,
+			IsPath:  true,
 		}, {
 			Name:      "service_account_credentials",
 			Help:      "Service Account Credentials JSON blob.\n\nLeave blank normally.\nNeeded only if you want use SA instead of interactive login.",

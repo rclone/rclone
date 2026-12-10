@@ -339,6 +339,7 @@ it will default to the current user's home directory.
     Windows:   "%USERPROFILE%\.aws\credentials"
 `,
 			Advanced: true,
+			IsPath:   true,
 		}, {
 			Name: "profile",
 			Help: `Profile to use in the shared credentials file.

@@ -53,6 +53,7 @@ var (
 		Help:     "Path to a unix domain socket to dial to, instead of opening a TCP connection directly",
 		Advanced: true,
 		Default:  "",
+		IsPath:   true,
 	}
 )
 

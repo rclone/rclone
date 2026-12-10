@@ -150,6 +150,7 @@ oldest chunks until it goes under this value.`,
 			Default:  filepath.Join(config.GetCacheDir(), "cache-backend"),
 			Help:     "Directory to store file structure metadata DB.\n\nThe remote name is used as the DB file name.",
 			Advanced: true,
+			IsPath:   true,
 		}, {
 			Name:    "chunk_path",
 			Default: filepath.Join(config.GetCacheDir(), "cache-backend"),
@@ -162,6 +163,7 @@ This config follows the "--cache-db-path". If you specify a custom
 location for "--cache-db-path" and don't specify one for "--cache-chunk-path"
 then "--cache-chunk-path" will use the same path as "--cache-db-path".`,
 			Advanced: true,
+			IsPath:   true,
 		}, {
 			Name:     "db_purge",
 			Default:  false,
@@ -265,6 +267,7 @@ Specifying a value will enable this feature. Without it, it is
 completely disabled and files will be uploaded directly to the cloud
 provider`,
 			Advanced: true,
+			IsPath:   true,
 		}, {
 			Name:    "tmp_wait_time",
 			Default: DefCacheTmpWaitTime,

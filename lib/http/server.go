@@ -170,14 +170,17 @@ var ConfigInfo = fs.Options{{
 	Name:    "cert",
 	Default: "",
 	Help:    "TLS PEM key (concatenation of certificate and CA certificate)",
+	IsPath:  true,
 }, {
 	Name:    "key",
 	Default: "",
 	Help:    "TLS PEM Private key",
+	IsPath:  true,
 }, {
 	Name:    "client_ca",
 	Default: "",
 	Help:    "Client certificate authority to verify clients with",
+	IsPath:  true,
 }, {
 	Name:    "baseurl",
 	Default: "",

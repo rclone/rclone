@@ -460,16 +460,19 @@ var ConfigOptionsInfo = Options{{
 	Default: []string{},
 	Help:    "CA certificate used to verify servers",
 	Groups:  "Networking",
+	IsPath:  true,
 }, {
 	Name:    "client_cert",
 	Default: "",
 	Help:    "Client SSL certificate (PEM) for mutual TLS auth",
 	Groups:  "Networking",
+	IsPath:  true,
 }, {
 	Name:    "client_key",
 	Default: "",
 	Help:    "Client SSL private key (PEM) for mutual TLS auth",
 	Groups:  "Networking",
+	IsPath:  true,
 }, {
 	Name:       "client_pass",
 	Default:    "",

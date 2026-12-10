@@ -42,6 +42,7 @@ var OptionsInfo = fs.Options{{
 	Name:    "nfs_cache_dir",
 	Default: "",
 	Help:    "The directory the NFS handle cache will use if set",
+	IsPath:  true,
 }}
 
 func init() {
