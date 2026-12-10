@@ -735,6 +735,10 @@ format. Each block describes a single option.
 | Advanced | bool | N | set if this is an advanced config option |
 | Exclusive | bool | N | set if the answer can only be one of the examples (empty string allowed unless Required or Default is set) |
 | Sensitive | bool | N | set if this option should be redacted when using `rclone config redacted` |
+| Global | bool | Y | set if only the global value is used, so the option must be set with [options/set](#options-set) and not per call |
+| Exec | bool | Y | set if the value is a program which rclone runs on this machine |
+| IsPath | bool | Y | set if the value is a path on this machine which rclone reads or writes |
+| Written | bool | Y | set if the backend may write a new value to the config while it runs, e.g. a refreshed token |
 | DefaultStr | string | N | Default rendered as a string for display, eg "NOTICE" when Default is 5 for `log_level` - sizes may be rounded so don't use this to set the option |
 | ValueStr | string | N | Value, or Default if Value isn't set, rendered as a string which can be used to set the option |
 | Type | string | N | name of the type of the option, eg "string", "bool", "Duration", "SizeSuffix" or "stringArray" |
