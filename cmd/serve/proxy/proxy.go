@@ -178,6 +178,7 @@ var OptionsInfo = fs.Options{{
 	Name:    "auth_proxy",
 	Default: "",
 	Help:    "A program to use to create the backend from the auth",
+	Exec:    true,
 }}
 
 // Options is options for creating the proxy

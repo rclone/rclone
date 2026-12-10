@@ -162,6 +162,7 @@ var ConfigOptionsInfo = Options{{
 	Default: SpaceSepList{},
 	Help:    "Command for supplying password for encrypted configuration",
 	Groups:  "Config",
+	Exec:    true,
 }, {
 	Name:    "max_delete",
 	Default: int64(-1),
@@ -578,6 +579,7 @@ var ConfigOptionsInfo = Options{{
 	Default: SpaceSepList{},
 	Help:    "Program to run to transforming metadata before upload",
 	Groups:  "Metadata",
+	Exec:    true,
 }, {
 	Name:    "partial_suffix",
 	Default: ".partial",

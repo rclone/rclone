@@ -592,6 +592,7 @@ An example setting might be:
 Note that when using an external ssh binary rclone makes a new ssh
 connection for every hash it calculates.
 `,
+			Exec: true,
 		}, {
 			Name:    "socks_proxy",
 			Default: "",
