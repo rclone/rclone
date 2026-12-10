@@ -133,12 +133,12 @@ func (conf *Config) MakeOauth2Config() *oauth2.Config {
 // MakeClientCredentialsConfig makes a clientcredentials.Config from our config
 func (conf *Config) MakeClientCredentialsConfig() *clientcredentials.Config {
 	return &clientcredentials.Config{
-		ClientID:     conf.ClientID,
-		ClientSecret: conf.ClientSecret,
-		Scopes:       conf.Scopes,
-		TokenURL:     conf.TokenURL,
-		AuthStyle:    conf.AuthStyle,
-		// EndpointParams url.Values
+		ClientID:       conf.ClientID,
+		ClientSecret:   conf.ClientSecret,
+		Scopes:         conf.Scopes,
+		TokenURL:       conf.TokenURL,
+		AuthStyle:      conf.AuthStyle,
+		EndpointParams: conf.EndpointParams,
 	}
 }
 
