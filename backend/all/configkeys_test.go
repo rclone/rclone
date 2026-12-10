@@ -18,13 +18,23 @@ import (
 )
 
 // dynamicConfigKeys lists the config keys which are computed at
-// runtime so can't be checked statically, by package and expression.
+// runtime so can't be checked statically, by package and expression,
+// with the keys the expression can produce.
 //
 // These are still checked at runtime by the config file setter.
-var dynamicConfigKeys = map[string]map[string]bool{
+var dynamicConfigKeys = map[string]map[string][]string{
 	"github.com/rclone/rclone/backend/sftp": {
-		`fmt.Sprintf("%vsum_command", hashType)`: true,
+		`fmt.Sprintf("%vsum_command", hashType)`: {"md5sum_command", "sha1sum_command", "crc32sum_command", "sha256sum_command", "blake3sum_command", "xxh3sum_command", "xxh128sum_command"},
 	},
+}
+
+// isConfigWizard returns true if the function named fn only runs
+// while the remote is being configured, so the config keys it saves
+// don't need to be marked Written.
+//
+// The Config callbacks are written as closures in init.
+func isConfigWizard(fn string) bool {
+	return fn == "Config" || fn == "init"
 }
 
 // backendPackage returns the import path of the package which
@@ -55,7 +65,11 @@ func isConfigmapSetter(t types.Type) bool {
 
 // configKeyArg returns the argument holding the config key if call
 // saves config, or nil if it doesn't.
-func configKeyArg(info *types.Info, call *ast.CallExpr) (keyArg ast.Expr, isPutToken bool) {
+//
+// isToken is set if the call saves the OAuth token, either directly
+// or from the token source of the client it makes when the token is
+// refreshed.
+func configKeyArg(info *types.Info, call *ast.CallExpr) (keyArg ast.Expr, isToken bool) {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
 		return nil, false
@@ -65,7 +79,7 @@ func configKeyArg(info *types.Info, call *ast.CallExpr) (keyArg ast.Expr, isPutT
 		if tv, ok := info.Types[sel.X]; ok && len(call.Args) == 2 && isConfigmapSetter(tv.Type) {
 			return call.Args[0], false
 		}
-	case "PutToken":
+	case "PutToken", "NewClient", "NewClientWithBaseClient", "NewClientCredentialsClient":
 		if obj := info.Uses[sel.Sel]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "github.com/rclone/rclone/lib/oauthutil" {
 			return nil, true
 		}
@@ -78,7 +92,8 @@ func configKeyArg(info *types.Info, call *ast.CallExpr) (keyArg ast.Expr, isPutT
 }
 
 // TestConfigKeysHaveOptions checks that every config key a backend
-// saves is one of its config options.
+// saves is one of its config options, and that the options for the
+// keys it saves while running are marked Written.
 //
 // Keys with no option aren't redacted by "rclone config redacted" and
 // can't be set with flags or environment variables.
@@ -87,15 +102,15 @@ func TestConfigKeysHaveOptions(t *testing.T) {
 		t.Skip("skipping in short mode as it type checks all the backends")
 	}
 
-	// Find the option names for each backend package
-	options := map[string]map[string]bool{}
+	// Find the options for each backend package
+	options := map[string]map[string]*fs.Option{}
 	for _, ri := range fs.Registry {
 		pkg := backendPackage(ri)
 		if options[pkg] == nil {
-			options[pkg] = map[string]bool{}
+			options[pkg] = map[string]*fs.Option{}
 		}
-		for _, opt := range ri.Options {
-			options[pkg][opt.Name] = true
+		for i := range ri.Options {
+			options[pkg][ri.Options[i].Name] = &ri.Options[i]
 		}
 	}
 
@@ -113,35 +128,58 @@ func TestConfigKeysHaveOptions(t *testing.T) {
 			t.Errorf("%s: %v", pkg.PkgPath, e)
 		}
 		for _, file := range pkg.Syntax {
-			ast.Inspect(file, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				keyArg, isPutToken := configKeyArg(pkg.TypesInfo, call)
-				var key string
-				switch {
-				case isPutToken:
-					key = "token"
-				case keyArg == nil:
-					return true
-				default:
-					tv := pkg.TypesInfo.Types[keyArg]
-					if tv.Value == nil || tv.Value.Kind() != constant.String {
-						expr := types.ExprString(keyArg)
-						assert.True(t, dynamicConfigKeys[pkg.PkgPath][expr], "%v: config key %s isn't a constant - add it to dynamicConfigKeys if this is intended", pkg.Fset.Position(call.Pos()), expr)
-						return true
-					}
-					key = constant.StringVal(tv.Value)
-				}
-				checked++
-				assert.True(t, options[pkg.PkgPath][key], "%v: config key %q has no config option in %s", pkg.Fset.Position(call.Pos()), key, pkg.PkgPath)
-				return true
-			})
+			for _, decl := range file.Decls {
+				checked += checkConfigKeys(t, pkg, decl, options[pkg.PkgPath])
+			}
 		}
 	}
 	// Make sure the search is finding things
 	assert.Greater(t, checked, 50)
+}
+
+// checkConfigKeys checks the config keys saved in decl have options
+// and that those saved while running are marked Written, returning
+// the number of keys checked.
+func checkConfigKeys(t *testing.T, pkg *packages.Package, decl ast.Decl, options map[string]*fs.Option) (checked int) {
+	fn := "" // name of the enclosing top level function
+	if fd, ok := decl.(*ast.FuncDecl); ok {
+		fn = fd.Name.Name
+	}
+	ast.Inspect(decl, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		keyArg, isToken := configKeyArg(pkg.TypesInfo, call)
+		var keys []string
+		switch {
+		case isToken:
+			keys = []string{"token"}
+		case keyArg == nil:
+			return true
+		default:
+			tv := pkg.TypesInfo.Types[keyArg]
+			if tv.Value == nil || tv.Value.Kind() != constant.String {
+				expr := types.ExprString(keyArg)
+				keys = dynamicConfigKeys[pkg.PkgPath][expr]
+				assert.NotEmpty(t, keys, "%v: config key %s isn't a constant - add it to dynamicConfigKeys if this is intended", pkg.Fset.Position(call.Pos()), expr)
+			} else {
+				keys = []string{constant.StringVal(tv.Value)}
+			}
+		}
+		for _, key := range keys {
+			checked++
+			opt := options[key]
+			if !assert.NotNil(t, opt, "%v: config key %q has no config option in %s", pkg.Fset.Position(call.Pos()), key, pkg.PkgPath) {
+				continue
+			}
+			if !isConfigWizard(fn) {
+				assert.True(t, opt.Written, "%v: config key %q is saved by %s while running so its option must be marked Written", pkg.Fset.Position(call.Pos()), key, fn)
+			}
+		}
+		return true
+	})
+	return checked
 }
 
 // notSecretOptions lists the options, as "backend.option" or

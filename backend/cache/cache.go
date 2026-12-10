@@ -89,6 +89,7 @@ func init() {
 			Hide:      fs.OptionHideBoth,
 			Advanced:  true,
 			Sensitive: true,
+			Written:   true,
 		}, {
 			Name:     "plex_insecure",
 			Help:     "Skip all certificate verification when connecting to the Plex server.",

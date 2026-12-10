@@ -169,6 +169,7 @@ value directly.
 
 At most ` + strconv.Itoa(maxHostKeys) + ` entries may be pinned.`,
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name: "key_use_agent",
 			Help: `When set forces the usage of the ssh-agent.
@@ -276,6 +277,7 @@ E.g. the second example above should be rewritten as:
 					Help:  "Windows Command Prompt",
 				},
 			},
+			Written: true,
 		}, {
 			Name:     "hashes",
 			Help:     `Comma separated list of supported checksum types.`,
@@ -286,36 +288,43 @@ E.g. the second example above should be rewritten as:
 			Default:  "",
 			Help:     "The command used to read MD5 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "sha1sum_command",
 			Default:  "",
 			Help:     "The command used to read SHA-1 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "crc32sum_command",
 			Default:  "",
 			Help:     "The command used to read CRC-32 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "sha256sum_command",
 			Default:  "",
 			Help:     "The command used to read SHA-256 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "blake3sum_command",
 			Default:  "",
 			Help:     "The command used to read BLAKE3 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "xxh3sum_command",
 			Default:  "",
 			Help:     "The command used to read XXH3 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "xxh128sum_command",
 			Default:  "",
 			Help:     "The command used to read XXH128 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:    "skip_links",
 			Default: false,

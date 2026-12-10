@@ -156,6 +156,7 @@ var SharedOptions = []fs.Option{{
 	Help:      "OAuth Access Token as a JSON blob.",
 	Advanced:  true,
 	Sensitive: true,
+	Written:   true,
 }, {
 	Name:     config.ConfigAuthURL,
 	Help:     "Auth server URL.\n\nLeave blank to use the provider defaults.",
