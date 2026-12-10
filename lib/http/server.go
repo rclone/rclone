@@ -45,7 +45,10 @@ and then read from, and write to, the server. To prevent this use
 authentication or a unix socket.
 
 You can use a unix socket by setting the url to ` + "`unix:///path/to/socket`" + `
-or just by using an absolute path name.
+or just by using an absolute path name. A socket left behind at that
+path by a server which is no longer running is removed, but rclone
+won't replace a socket another server is listening on, or any other
+type of file.
 
 ` + "`--{{ .Prefix }}addr`" + ` may be repeated to listen on multiple IPs/ports/sockets.
 Socket activation, described further below, can also be used to accomplish the same.
@@ -417,7 +420,7 @@ func NewServer(ctx context.Context, options ...Option) (*Server, error) {
 		if strings.HasPrefix(addr, "unix://") || filepath.IsAbs(addr) {
 			addr = strings.TrimPrefix(addr, "unix://")
 
-			listener, err := net.Listen("unix", addr)
+			listener, err := ListenUnix(addr)
 			if err != nil {
 				return nil, err
 			}
@@ -654,4 +657,33 @@ func (s *Server) Addr() net.Addr {
 // UsingAuth returns true if authentication is required
 func (s *Server) UsingAuth() bool {
 	return s.usingAuth
+}
+
+// ListenUnix listens on the unix socket at path.
+//
+// A socket at path left behind by a server which is no longer running
+// is removed first. A socket which a server is listening on, or any
+// other file at path, gives an error.
+//
+// Two servers starting on the same stale socket at the same time may
+// both remove it, leaving the first one listening on a socket which no
+// longer exists, so don't do that.
+func ListenUnix(path string) (net.Listener, error) {
+	fi, err := os.Lstat(path)
+	if err == nil && fi.Mode().Type() == os.ModeSocket {
+		conn, err := net.DialTimeout("unix", path, 5*time.Second)
+		if err == nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("listen unix %s: address already in use by a running server", path)
+		}
+		// Only a refused connection shows there is no server, other
+		// errors such as permission denied don't.
+		if isConnRefused(err) {
+			fs.Debugf(nil, "Removing stale unix socket %q", path)
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return nil, fmt.Errorf("remove stale unix socket: %w", err)
+			}
+		}
+	}
+	return net.Listen("unix", path)
 }
