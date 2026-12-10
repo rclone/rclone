@@ -5,6 +5,7 @@ import (
 	"go/constant"
 	"go/types"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -141,4 +142,53 @@ func TestConfigKeysHaveOptions(t *testing.T) {
 	}
 	// Make sure the search is finding things
 	assert.Greater(t, checked, 50)
+}
+
+// notSecretOptions lists the options, as "backend.option" or
+// "global block.option", whose names look like a secret but which
+// aren't one.
+var notSecretOptions = map[string]bool{
+	"main.client_key": true, // path to the key file
+	"rc.metrics_key":  true, // path to the key file
+	"rc.rc_key":       true, // path to the key file
+	"sftp.pubkey":     true, // public key
+	"swift.auth":      true, // URL of the auth server
+}
+
+// notSecretSuffix matches option names which look like a secret but
+// name a URL, a file, a command or other non-secret.
+var notSecretSuffix = regexp.MustCompile(`(?:_url|URL|_file|_expiry|_version|_command|_htpasswd)$`)
+
+// TestSecretOptionsAreSensitive checks that options whose names look
+// like they hold a secret are marked IsPassword or Sensitive, so they
+// are redacted from logs and rclone config redacted.
+func TestSecretOptionsAreSensitive(t *testing.T) {
+	secretName := regexp.MustCompile(`key|token|secret|pass|auth`)
+	used := map[string]bool{}
+	check := func(block string, options fs.Options) {
+		for _, opt := range options {
+			// Only a string can hold a secret
+			if _, isString := opt.Default.(string); !isString {
+				continue
+			}
+			if opt.IsPassword || opt.Sensitive || !secretName.MatchString(opt.Name) || notSecretSuffix.MatchString(opt.Name) {
+				continue
+			}
+			name := block + "." + opt.Name
+			if notSecretOptions[name] {
+				used[name] = true
+				continue
+			}
+			assert.Fail(t, "option looks like a secret but isn't marked IsPassword or Sensitive", "%s - mark it Sensitive or add it to notSecretOptions", name)
+		}
+	}
+	for _, ri := range fs.Registry {
+		check(ri.Name, ri.Options)
+	}
+	for _, oi := range fs.OptionsRegistry {
+		check(oi.Name, oi.Options)
+	}
+	for name := range notSecretOptions {
+		assert.True(t, used[name], "%s in notSecretOptions isn't needed - remove it", name)
+	}
 }
