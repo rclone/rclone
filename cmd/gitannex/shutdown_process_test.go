@@ -389,14 +389,16 @@ func TestCommandShutdownProcessHelper(t *testing.T) {
 	}
 	if strings.HasPrefix(scenario, "backend-") {
 		remote := os.Getenv("RCLONE_GITANNEX_SHUTDOWN_DIR")
-		remoteName := ":local:" + filepath.ToSlash(remote)
+		const testRemote = "shutdownlocal"
+		t.Setenv("RCLONE_CONFIG_SHUTDOWNLOCAL_TYPE", "local")
+		remoteName := testRemote + ":" + filepath.ToSlash(remote)
 		backend, err := fs.NewFs(context.Background(), remoteName)
 		require.NoError(t, err)
 		features := *backend.Features()
 		features.Copy, features.Move = nil, nil
 		cache.Put(remoteName, &shutdownBackend{Fs: backend, features: &features, entered: entered})
 		s.configsDone = true
-		s.configRcloneRemoteName = ":local:"
+		s.configRcloneRemoteName = testRemote
 		s.configPrefix = filepath.ToSlash(remote)
 		s.configRcloneLayout = string(layoutModeNodir)
 	}

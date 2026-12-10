@@ -1668,16 +1668,14 @@ func TestRemoteNameValidatedOnUse(t *testing.T) {
 			h.remotePrefix = "prefix"
 			h.preconfigureServer()
 
-			serverErrorChan := make(chan error, 1)
-			go func() { serverErrorChan <- h.server.run() }()
+			h.startServer()
 
 			h.requireReadLineExact("VERSION 1")
 			h.requireWriteLine(request.send)
 			line := h.requireReadLine()
-			require.NoError(t, h.mockStdinW.Close())
 
 			assert.True(t, strings.HasPrefix(line, request.want), line)
-			assert.ErrorContains(t, <-serverErrorChan, "remote name is not valid")
+			assert.ErrorContains(t, h.waitServer(), "remote name is not valid")
 		})
 	}
 }
@@ -1741,16 +1739,14 @@ func TestConnectionStringsRefusedOnUse(t *testing.T) {
 			h.remotePrefix = "prefix"
 			h.preconfigureServer()
 
-			serverErrorChan := make(chan error, 1)
-			go func() { serverErrorChan <- h.server.run() }()
+			h.startServer()
 
 			h.requireReadLineExact("VERSION 1")
 			h.requireWriteLine(request.send)
 			line := h.requireReadLine()
-			require.NoError(t, h.mockStdinW.Close())
 
 			assert.True(t, strings.HasPrefix(line, request.want), line)
-			assert.ErrorContains(t, <-serverErrorChan, "must be the name of a configured remote")
+			assert.ErrorContains(t, h.waitServer(), "must be the name of a configured remote")
 		})
 	}
 }
