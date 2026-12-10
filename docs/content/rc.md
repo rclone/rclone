@@ -48,6 +48,9 @@ Consequently:
 - **Do not use `--rc-no-auth` on a non-loopback bind.** It disables
   authentication on the endpoints that access remotes — see
   [`--rc-no-auth`](#rc-no-auth).
+- **A loopback bind is not private.** Without authentication every user and
+  every program on the machine can use the rc, so prefer authentication to
+  `--rc-no-auth` even on `localhost`.
 - **Use authentication and TLS** (`--rc-user`/`--rc-pass` or `--rc-htpasswd`,
   plus `--rc-cert`/`--rc-key`) whenever the port is reachable by anyone you do
   not fully trust, and raise `--rc-min-tls-version`.
@@ -192,7 +195,51 @@ is served from if it is not set explicitly.
 Setting this to `*` allows any origin which is a security risk on an
 authenticated server.
 
+POST requests which a browser marks as coming from a different origin
+(with the `Sec-Fetch-Site` or `Origin` headers) are refused unless the
+origin is the one set here. This stops web pages driving the rc from
+the user's browser. Clients which aren't browsers, such as `rclone rc`
+and `curl`, don't send these headers and aren't affected. Nor are
+requests with `Content-Type: application/json` as browsers won't send
+those from a different origin unless it is the one set here, or
+requests with no `Sec-Fetch-Site` header whose `Origin` isn't `http` or
+`https` (for example `tauri://localhost`) as those come from desktop
+apps rather than web pages. Setting this to `*` disables the check.
+
+GET requests marked in the same way can only use
+[`--rc-serve`](#rc-serve) on remotes in the config file, as if the
+server had no authentication.
+
+A reverse proxy which changes the `Host` header can make requests from
+pages served through it look like they come from a different origin. If
+so set this flag to the origin the browser uses.
+
 Default is off (no CORS).
+
+### --rc-allow-host=NAME
+
+When the rc has no authentication (no `--rc-user`, `--rc-htpasswd`
+etc, including when `--rc-no-auth` is in use) plain HTTP requests
+arriving on a loopback address are refused unless the `Host` header is
+an IP address, `localhost` or a subdomain of `localhost`. This stops
+DNS rebinding attacks, where a web page points its own domain at
+127.0.0.1 so it can read the rc's responses.
+
+Use this flag (which may be repeated) to accept another name, for
+example one set in `/etc/hosts` or passed on by a reverse proxy on the
+same machine. Use `--rc-allow-host "*"` to accept any name.
+
+Alternatively a reverse proxy can be configured to send a `Host`
+header of `localhost`, or the address it connects to rclone on, in
+which case this flag isn't needed. If browsers use the rc through the
+proxy then see [`--rc-allow-origin`](#rc-allow-origin).
+
+Requests over TLS, unix sockets or to non-loopback addresses are not
+checked.
+
+Nor are requests when `--rc-user-from-header` is in use. Rclone then
+trusts anything which can connect to it and set that header, so make
+sure only the reverse proxy can, for example by using a unix socket.
 
 ### --rc-web-fetch-url
 
@@ -237,8 +284,29 @@ If this is set then no authorisation will be required on the server to
 use these methods.  The alternative is to use `--rc-user` and
 `--rc-pass` and use these credentials in the request.
 
+**Warning:** with this flag anything which can connect to the rc port
+can use the whole API, which is equivalent to shell access as the user
+running rclone - see [Security](#security). On the default
+`localhost` bind that means every user and every program on the
+machine, not just you. Never use it on an address reachable from the
+network.
+
+Rclone refuses requests which it can tell come from web pages open in
+a browser on the machine (see [`--rc-allow-origin`](#rc-allow-origin)
+and [`--rc-allow-host`](#rc-allow-host-name)) but it can't tell other
+local callers apart. If you don't want to manage a password then a
+unix socket in a directory only you can access (e.g.
+`--rc-addr unix:///run/user/1000/rclone.sock`) is a safer alternative.
+
+The DNS rebinding protection of `--rc-allow-host` only applies to
+connections arriving on a loopback address. It does not protect rclone
+running in a container with a published port (e.g.
+`docker run -p 127.0.0.1:5572:5572`) as those connections arrive on the
+container's own address, so always use authentication there.
+
 Without authorisation or this flag, POST request bodies are limited to
-64 KiB.
+64 KiB and [config](#setting-config-flags-with-_config) and
+[filter](#setting-filter-flags-with-_filter) options are ignored.
 
 Default Off.
 
@@ -2885,10 +2953,16 @@ profiling tools on the same port.
 The profiling endpoints follow the same authentication rules as the
 rest of the rc: they are only served if authentication has been set up
 (`--rc-user`/`--rc-pass` or `--rc-htpasswd`) or the
-[`--rc-no-auth`](#rc-no-auth) flag is in use. For debugging on the
-default localhost port the easiest thing is to use `--rc --rc-no-auth`
-(but see the warning about using `--rc-no-auth` on a non-loopback
-bind).
+[`--rc-no-auth`](#rc-no-auth) flag is in use.
+
+The safest way is to set `--rc-user` and `--rc-pass` and put them in
+the URLs below, e.g.
+`go tool pprof -web http://user:pass@localhost:5572/debug/pprof/heap`.
+
+For a short debugging session on the default localhost port
+`--rc --rc-no-auth` is easier, but read the warning under
+[`--rc-no-auth`](#rc-no-auth) first: while rclone is running every
+user and every program on the machine can control it.
 
 To use these, first [install go](https://golang.org/doc/install).
 

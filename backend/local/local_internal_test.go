@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -433,6 +434,109 @@ func TestSymlinkInTreeWriteThroughWorks(t *testing.T) {
 	require.Equal(t, "world", string(got))
 }
 
+// TestSymlinkSkippedWriteThroughBlocked checks that without -L or -l a
+// symlink, which is skipped when listing and reading, isn't written
+// through either, so a write to its name can't land outside the root.
+func TestSymlinkSkippedWriteThroughBlocked(t *testing.T) {
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	require.NoError(t, os.WriteFile(secret, []byte("ORIGINAL"), 0666))
+	created := filepath.Join(outside, "created.txt")
+
+	r := fstest.NewRun(t)
+	f := r.Flocal.(*Fs)
+	defer func() {
+		f.opt.FollowSymlinks = false
+		f.opt.TranslateSymlinks = false
+		f.lstat = os.Lstat
+	}()
+	f.opt.FollowSymlinks = false
+	f.opt.TranslateSymlinks = false
+	f.lstat = os.Lstat
+
+	require.NoError(t, os.MkdirAll(f.root, 0777))
+	require.NoError(t, os.Symlink(secret, filepath.Join(f.root, "link.txt")))
+	require.NoError(t, os.Symlink(created, filepath.Join(f.root, "dangling.txt")))
+
+	err := putFile(ctx, f, "link.txt", "PWNED")
+	require.ErrorIs(t, err, errWriteSymlink)
+	_, err = f.OpenWriterAt(ctx, "link.txt", 5)
+	require.ErrorIs(t, err, errWriteSymlink)
+	got, err := os.ReadFile(secret)
+	require.NoError(t, err)
+	assert.Equal(t, "ORIGINAL", string(got))
+
+	err = putFile(ctx, f, "dangling.txt", "CREATED")
+	require.ErrorIs(t, err, errWriteSymlink)
+	_, err = os.Lstat(created)
+	assert.True(t, os.IsNotExist(err), "a file was created outside the root")
+
+	// With -L the symlink is treated as the file it points to
+	f.opt.FollowSymlinks = true
+	f.lstat = os.Stat
+	require.NoError(t, putFile(ctx, f, "link.txt", "UPDATED"))
+	got, err = os.ReadFile(secret)
+	require.NoError(t, err)
+	assert.Equal(t, "UPDATED", string(got))
+}
+
+// TestSymlinkSkippedReadBlocked checks that without -L or -l a symlink,
+// which is skipped when listing, can't be found by name or read through,
+// so its target outside the root can't be read or have its metadata set.
+func TestSymlinkSkippedReadBlocked(t *testing.T) {
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	require.NoError(t, os.WriteFile(secret, []byte("SECRET"), 0600))
+
+	r := fstest.NewRun(t)
+	f := r.Flocal.(*Fs)
+	defer func() {
+		f.opt.FollowSymlinks = false
+		f.opt.TranslateSymlinks = false
+		f.lstat = os.Lstat
+	}()
+	f.opt.FollowSymlinks = false
+	f.opt.TranslateSymlinks = false
+	f.lstat = os.Lstat
+
+	require.NoError(t, os.MkdirAll(f.root, 0777))
+	link := filepath.Join(f.root, "link.txt")
+	require.NoError(t, os.Symlink(secret, link))
+
+	_, err := f.NewObject(ctx, "link.txt")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+
+	// A file replaced with a symlink after it was found isn't read through
+	require.NoError(t, putFile(ctx, f, "swap.txt", "SWAP"))
+	o, err := f.NewObject(ctx, "swap.txt")
+	require.NoError(t, err)
+	swap := filepath.Join(f.root, "swap.txt")
+	require.NoError(t, os.Remove(swap))
+	require.NoError(t, os.Symlink(secret, swap))
+	_, err = o.Open(ctx)
+	assert.ErrorIs(t, err, errReadSymlink)
+	_, err = o.Hash(ctx, hash.MD5)
+	assert.ErrorIs(t, err, errReadSymlink)
+
+	// With -L the symlink is treated as the file it points to
+	f.opt.FollowSymlinks = true
+	f.lstat = os.Stat
+	o, err = f.NewObject(ctx, "link.txt")
+	require.NoError(t, err)
+	in, err := o.Open(ctx)
+	require.NoError(t, err)
+	got, err := io.ReadAll(in)
+	require.NoError(t, in.Close())
+	require.NoError(t, err)
+	assert.Equal(t, "SECRET", string(got))
+}
+
 // TestDirMetadataThroughPlantedSymlinkBlocked checks metadata +
 // symlinks can't write outside the root.
 func TestDirMetadataThroughPlantedSymlinkBlocked(t *testing.T) {
@@ -628,8 +732,11 @@ func TestRemoveThroughPlantedSymlinkBlocked(t *testing.T) {
 	require.NoError(t, putLink(ctx, f, "pwn", evil))
 
 	// Removing the outside file and directory named through the planted
-	// symlink must be refused.
-	o, err = f.NewObject(ctx, "pwn/secret.txt")
+	// symlink must be refused. The outside file can't be found, so make
+	// its object directly to check Remove too.
+	_, err = f.NewObject(ctx, "pwn/secret.txt")
+	require.Error(t, err, "finding a file through a planted symlink should be refused")
+	o, err = f.newObject("pwn/secret.txt")
 	require.NoError(t, err)
 	err = o.Remove(ctx)
 	require.Error(t, err, "removing through a planted symlink should be refused")
@@ -640,6 +747,99 @@ func TestRemoveThroughPlantedSymlinkBlocked(t *testing.T) {
 	require.Error(t, err, "removing a directory through a planted symlink should be refused")
 	_, err = os.Lstat(evilDir)
 	require.NoError(t, err, "a directory was removed outside the destination at %q", evilDir)
+}
+
+// TestReadThroughPlantedSymlinkBlocked checks files and directories outside
+// the root can't be found, listed or read through a planted symlink.
+func TestReadThroughPlantedSymlinkBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("planted directory symlinks can't be traversed on Windows")
+	}
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+
+	evil := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(evil, "file"), []byte("SECRET"), 0600))
+	require.NoError(t, os.Symlink("SECRET", filepath.Join(evil, "link")))
+	require.NoError(t, os.Mkdir(filepath.Join(evil, "sub"), 0700))
+
+	r := fstest.NewRun(t)
+	f := r.Flocal.(*Fs)
+	linksMode(f)
+	require.NoError(t, putFile(ctx, f, "dir/file", "data"))
+	require.NoError(t, putLink(ctx, f, "dir/link", "file"))
+	o, err := f.NewObject(ctx, "dir/file")
+	require.NoError(t, err)
+
+	// Control: a symlink which stays inside the root is followed.
+	require.NoError(t, putLink(ctx, f, "inside", "dir"))
+	_, err = f.NewObject(ctx, "inside/file")
+	require.NoError(t, err)
+	entries, err := f.List(ctx, "inside")
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+
+	require.NoError(t, putLink(ctx, f, "pwn", evil))
+	for _, remote := range []string{"pwn/file", "pwn/link.rclonelink"} {
+		_, err = f.NewObject(ctx, remote)
+		require.Error(t, err, remote)
+	}
+	for _, dir := range []string{"pwn", "pwn/sub"} {
+		_, err = f.List(ctx, dir)
+		require.ErrorIs(t, err, fs.ErrorDirNotFound, dir)
+	}
+
+	// An object found before its directory became a symlink can't be read.
+	require.NoError(t, os.Rename(filepath.Join(f.root, "dir"), filepath.Join(f.root, "old")))
+	require.NoError(t, putLink(ctx, f, "dir", evil))
+	_, err = o.Open(ctx)
+	require.Error(t, err)
+	_, err = f.openRead(filepath.Join(f.root, "dir", "file"))
+	require.Error(t, err)
+	_, err = f.readlink(filepath.Join(f.root, "dir", "link"))
+	require.Error(t, err)
+}
+
+// TestMoveFromPlantedSymlinkBlocked checks Move and DirMove can't take a
+// file or directory from outside the root when the directory of the source
+// has become a symlink since it was found.
+func TestMoveFromPlantedSymlinkBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("planted directory symlinks can't be traversed on Windows")
+	}
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+
+	evil := t.TempDir()
+	evilFile := filepath.Join(evil, "file")
+	evilDir := filepath.Join(evil, "sub")
+	require.NoError(t, os.WriteFile(evilFile, []byte("SECRET"), 0600))
+	require.NoError(t, os.Mkdir(evilDir, 0700))
+
+	r := fstest.NewRun(t)
+	f := r.Flocal.(*Fs)
+	linksMode(f)
+
+	// Control: in-tree moves work as normal.
+	require.NoError(t, putFile(ctx, f, "dir/a", "data"))
+	a, err := f.NewObject(ctx, "dir/a")
+	require.NoError(t, err)
+	_, err = f.Move(ctx, a, "dir/file")
+	require.NoError(t, err)
+	o, err := f.NewObject(ctx, "dir/file")
+	require.NoError(t, err)
+
+	require.NoError(t, os.Rename(filepath.Join(f.root, "dir"), filepath.Join(f.root, "old")))
+	require.NoError(t, putLink(ctx, f, "dir", evil))
+
+	_, err = f.Move(ctx, o, "stolen")
+	require.Error(t, err)
+	require.FileExists(t, evilFile)
+	require.NoFileExists(t, filepath.Join(f.root, "stolen"))
+
+	require.Error(t, f.DirMove(ctx, f, "dir/sub", "stolendir"))
+	require.DirExists(t, evilDir)
+	require.NoDirExists(t, filepath.Join(f.root, "stolendir"))
 }
 
 // TestDirMoveThroughPlantedSymlinkBlocked checks DirMove can't move a
@@ -667,6 +867,143 @@ func TestDirMoveThroughPlantedSymlinkBlocked(t *testing.T) {
 	require.True(t, os.IsNotExist(err), "a directory escaped the destination into %q", evil)
 	_, err = os.Lstat(filepath.Join(f.root, "sub", "moved"))
 	require.NoError(t, err, "the directory should still be in the destination")
+}
+
+// symlinkDir makes link point to the directory target. On Windows it makes
+// a junction as, unlike a symlink, that needs no privileges.
+func symlinkDir(t *testing.T, target, link string) {
+	if runtime.GOOS == "windows" {
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+		require.NoError(t, err, "mklink failed: %s", out)
+		return
+	}
+	require.NoError(t, os.Symlink(target, link))
+}
+
+// TestDirMoveThroughSwappedSymlinkBlocked checks the rename DirMove does
+// can't place a directory outside the root when a destination directory has
+// been swapped for a symlink after it was checked.
+func TestDirMoveThroughSwappedSymlinkBlocked(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		srcInRoot bool
+	}{
+		{"SourceInRoot", true},
+		{"SourceOutsideRoot", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			evil := t.TempDir()
+
+			fRaw, err := NewFs(ctx, "local", t.TempDir(), configmap.Simple{"links": "true"})
+			require.NoError(t, err)
+			f := fRaw.(*Fs)
+			srcRoot := f.root
+			if !test.srcInRoot {
+				srcRoot = t.TempDir()
+			}
+			mkSrc := func(name string) string {
+				dir := filepath.Join(srcRoot, name)
+				require.NoError(t, os.Mkdir(dir, 0777))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "file.txt"), []byte("PAYLOAD"), 0600))
+				return dir
+			}
+
+			// Control: a directory moves into a destination directory as normal.
+			gate := filepath.Join(f.root, "gate")
+			require.NoError(t, os.Mkdir(gate, 0777))
+			require.NoError(t, f.rename(mkSrc("control"), filepath.Join(gate, "control")))
+			got, err := os.ReadFile(filepath.Join(gate, "control", "file.txt"))
+			require.NoError(t, err)
+			require.Equal(t, "PAYLOAD", string(got))
+
+			// The state left by swapping gate for a symlink after it was checked.
+			require.NoError(t, os.Rename(gate, filepath.Join(f.root, "aside")))
+			symlinkDir(t, evil, gate)
+
+			src := mkSrc("source")
+			err = f.rename(src, filepath.Join(gate, "escaped"))
+			require.Error(t, err, "moving through a swapped symlink should be refused")
+			entries, err := os.ReadDir(evil)
+			require.NoError(t, err)
+			require.Empty(t, entries, "a directory escaped the destination into %q", evil)
+			_, err = os.Stat(filepath.Join(src, "file.txt"))
+			require.NoError(t, err, "the source should be left in place")
+		})
+	}
+}
+
+// TestMoveThroughSwappedSymlinkBlocked checks Move can't overwrite a file
+// outside the root when the destination directory is swapped for a symlink
+// after it has been checked. The metadata mapper, which Move runs between
+// creating the destination directory and renaming the file, does the swap.
+func TestMoveThroughSwappedSymlinkBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell and directory symlinks")
+	}
+	for _, test := range []struct {
+		name      string
+		srcInRoot bool
+	}{
+		{"SourceInRoot", true},
+		{"SourceOutsideRoot", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			evil := t.TempDir()
+			evilFile := filepath.Join(evil, "victim.txt")
+			require.NoError(t, os.WriteFile(evilFile, []byte("ORIGINAL"), 0600))
+
+			fRaw, err := NewFs(ctx, "local", t.TempDir(), configmap.Simple{"links": "true"})
+			require.NoError(t, err)
+			f := fRaw.(*Fs)
+			srcFs := f
+			if !test.srcInRoot {
+				srcFsRaw, err := NewFs(ctx, "local", t.TempDir(), configmap.Simple{"links": "true"})
+				require.NoError(t, err)
+				srcFs = srcFsRaw.(*Fs)
+			}
+
+			// Control: a move into a destination directory works as normal.
+			require.NoError(t, putFile(ctx, srcFs, "control.txt", "CONTROL"))
+			src, err := srcFs.NewObject(ctx, "control.txt")
+			require.NoError(t, err)
+			_, err = f.Move(ctx, src, "gate/control.txt")
+			require.NoError(t, err)
+			got, err := os.ReadFile(filepath.Join(f.root, "gate", "control.txt"))
+			require.NoError(t, err)
+			require.Equal(t, "CONTROL", string(got))
+			require.NoError(t, os.Remove(filepath.Join(f.root, "gate", "control.txt")))
+
+			require.NoError(t, putFile(ctx, srcFs, "source.txt", "PAYLOAD"))
+			src, err = srcFs.NewObject(ctx, "source.txt")
+			require.NoError(t, err)
+
+			gate := filepath.Join(f.root, "gate")
+			ctx, ci := fs.AddConfig(ctx)
+			ci.Metadata = true
+			ci.MetadataMapper = fs.SpaceSepList{"sh", "-c", `rmdir "$0" && ln -s "$1" "$0" && cat`, gate, evil}
+			_, err = f.Move(ctx, src, "gate/victim.txt")
+			require.Error(t, err, "moving through a swapped symlink should be refused")
+
+			fi, err := os.Lstat(gate)
+			require.NoError(t, err)
+			require.True(t, fi.Mode()&os.ModeSymlink != 0, "the mapper should have swapped the directory for a symlink")
+			got, err = os.ReadFile(evilFile)
+			require.NoError(t, err)
+			require.Equal(t, "ORIGINAL", string(got), "a file outside the destination was overwritten")
+			got, err = os.ReadFile(filepath.Join(srcFs.root, "source.txt"))
+			require.NoError(t, err)
+			require.Equal(t, "PAYLOAD", string(got), "the source should be left in place")
+			entries, err := os.ReadDir(f.root)
+			require.NoError(t, err)
+			for _, entry := range entries {
+				require.Contains(t, []string{"gate", "source.txt"}, entry.Name(), "unexpected file left in the destination")
+			}
+		})
+	}
 }
 
 // TestEncodingEscapeBlocked checks that a name from a malicious source can't
