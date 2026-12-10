@@ -65,8 +65,9 @@ port) the headers are not sent to it, or to any further hop in that
 redirect chain. When headers are set, a redirect from https to http is
 refused as it would send them in cleartext, even with
 --allow-https-downgrade.`,
-			Default:  fs.CommaSepList{},
-			Advanced: true,
+			Default:   fs.CommaSepList{},
+			Advanced:  true,
+			Sensitive: true,
 		}, {
 			Name: "no_slash",
 			Help: `Set this if the site doesn't end directories with /.

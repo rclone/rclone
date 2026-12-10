@@ -84,23 +84,34 @@ func (c *configDefinition) fullDescription() string {
 //
 // The value is only valid when:
 //  1. It is the exact name of an existing remote.
-//  2. It is an fspath string that names an existing remote or a backend. The
-//     string may include options, but it must not include a path. (That's what
-//     the "rcloneprefix" config is for.)
+//  2. It is an fspath string that names an existing remote. It must not include
+//     a path. (That's what the "rcloneprefix" config is for.)
+//  3. allowConnectionStrings is set and it is an fspath string that names an
+//     existing remote or a backend. The string may include options, but not a
+//     path.
 //
-// While backends are not remote names, per se, they are permitted for
-// compatibility with [fstest]. We could guard this behavior behind
-// [testing.Testing] to prevent users from specifying backend strings, but
-// there's no obvious harm in permitting it.
-func validateRemoteName(value string) error {
+// git-annex shares the config with every clone of the repository, so the value
+// may have been set by anyone who can push to it. Backends and options must not
+// be accepted from there as they can run commands and read local files. They
+// are only permitted for compatibility with [fstest].
+func validateRemoteName(value string, allowConnectionStrings bool) error {
 	remoteNames := config.GetRemoteNames()
+	remoteExists := func(name string) bool {
+		if slices.Contains(remoteNames, name) {
+			return true
+		}
+		// [config.GetRemoteNames] lower-cases the names of remotes defined by
+		// environment variables, but they can be used in any case.
+		_, found := fs.ConfigMap("", nil, name, nil).Get("type")
+		return found
+	}
 	// Check whether `value` is an exact match for an existing remote.
 	//
 	// If we checked whether [cache.Get] returns [fs.ErrorNotFoundInConfigFile],
 	// we would incorrectly identify file names as valid remote names. We also
 	// avoid [config.FileSections] because it will miss remotes that are defined
 	// by environment variables.
-	if slices.Contains(remoteNames, value) {
+	if remoteExists(value) {
 		return nil
 	}
 	parsed, err := fspath.Parse(value)
@@ -110,10 +121,13 @@ func validateRemoteName(value string) error {
 	if parsed.Path != "" {
 		return fmt.Errorf("remote does not exist or incorrectly contains a path: %s", value)
 	}
+	if !allowConnectionStrings && (strings.HasPrefix(value, ":") || parsed.ConfigString != parsed.Name) {
+		return fmt.Errorf("remote must be the name of a configured remote without options: %s", value)
+	}
 	// Now that we've established `value` is an fspath string that does not
 	// include a path component, we only need to check whether it names an
 	// existing remote or backend.
-	if slices.Contains(remoteNames, parsed.Name) {
+	if remoteExists(parsed.Name) {
 		return nil
 	}
 	maybeBackend := strings.HasPrefix(value, ":")

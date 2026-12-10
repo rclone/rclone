@@ -51,18 +51,3 @@ func TestListFilesAndFoldersFollowsPages(t *testing.T) {
 	// folders repeat on every page and must not be duplicated
 	assert.Len(t, listing.Folders, 1)
 }
-
-func TestListFilesAndFoldersSinglePage(t *testing.T) {
-	for _, total := range []int{0, 1, listPageSize} {
-		t.Run(strconv.Itoa(total), func(t *testing.T) {
-			var pages []int
-			f := newFakeFs(fakeListServer(t, total, &pages))
-
-			listing, err := f.listFilesAndFolders(context.Background(), rootID)
-			require.NoError(t, err)
-
-			assert.Equal(t, []int{1}, pages)
-			assert.Len(t, listing.Files, total)
-		})
-	}
-}

@@ -437,11 +437,11 @@ func NewFs(ctx context.Context, name, rootPath string, m configmap.Mapper) (fs.F
 	if filepath.Ext(chunkPath) != "" {
 		chunkPath = filepath.Dir(chunkPath)
 	}
-	err = os.MkdirAll(dbPath, os.ModePerm)
+	err = os.MkdirAll(dbPath, 0700)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create cache directory %v: %w", dbPath, err)
 	}
-	err = os.MkdirAll(chunkPath, os.ModePerm)
+	err = os.MkdirAll(chunkPath, 0700)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create cache directory %v: %w", chunkPath, err)
 	}
@@ -487,7 +487,7 @@ func NewFs(ctx context.Context, name, rootPath string, m configmap.Mapper) (fs.F
 	}
 
 	if f.opt.TempWritePath != "" {
-		err = os.MkdirAll(f.opt.TempWritePath, os.ModePerm)
+		err = os.MkdirAll(f.opt.TempWritePath, 0700)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create cache directory %v: %w", f.opt.TempWritePath, err)
 		}
@@ -821,6 +821,10 @@ func (f *Fs) rcFetch(ctx context.Context, in rc.Params) (rc.Params, error) {
 
 // receiveChangeNotify is a wrapper to notifications sent from the wrapped FS about changed files
 func (f *Fs) receiveChangeNotify(forgetPath string, entryType fs.EntryType) {
+	if list.RemoteEscapesRoot(forgetPath) {
+		fs.Errorf(f, "Change notification for %q escapes the root - ignoring", forgetPath)
+		return
+	}
 	if crypt, yes := f.isWrappedByCrypt(); yes {
 		decryptedPath, err := crypt.DecryptFileName(forgetPath)
 		if err == nil {
@@ -991,6 +995,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		// TODO: read empty dirs from source?
 		fs.Debugf(dir, "list: empty listing")
 	} else {
+		entries = list.RemoveEscaping(entries)
 		fs.Debugf(dir, "list: warm %v from cache for: %v, expiring on: %v", len(entries), cd.abs(), cd.CacheTs.Add(time.Duration(f.opt.InfoAge)))
 		fs.Debugf(dir, "list: cached entries: %v", entries)
 		return entries, nil
@@ -1024,6 +1029,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 	if err != nil {
 		return nil, err
 	}
+	sourceEntries = list.RemoveEscaping(sourceEntries)
 	fs.Debugf(dir, "list: read %v from source", len(sourceEntries))
 	fs.Debugf(dir, "list: source entries: %v", sourceEntries)
 
@@ -1127,6 +1133,7 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) (
 	if do != nil {
 		return do(ctx, dir, func(entries fs.DirEntries) error {
 			// we got called back with a set of entries so let's cache them and call the original callback
+			entries = list.RemoveEscaping(entries)
 			for _, entry := range entries {
 				switch o := entry.(type) {
 				case fs.Object:
@@ -1828,12 +1835,17 @@ func (f *Fs) isWrappedByCrypt() (*crypt.Fs, bool) {
 }
 
 // cleanRootFromPath trims the root of the current fs from a path
+//
+// A path outside the root is returned as a remote which escapes the root.
 func (f *Fs) cleanRootFromPath(p string) string {
+	if p == f.Root() {
+		return ""
+	}
+	if !f.isRootInPath(p) {
+		return path.Join("..", p)
+	}
 	if f.Root() != "" {
-		p = p[len(f.Root()):] // trim out root
-		if len(p) > 0 {       // remove first separator
-			p = p[1:]
-		}
+		p = p[len(f.Root())+1:] // trim out root and separator
 	}
 
 	return p
