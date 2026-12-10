@@ -38,6 +38,12 @@ IPs.  By default it only listens on localhost.  You can use port
 If you set ` + "`--{{ .Prefix }}addr`" + ` to listen on a public or LAN accessible IP address
 then using Authentication is advised - see the next section for info.
 
+Note that a server without authentication is not private just because
+it only listens on localhost. A web page open in a browser on the same
+machine can use DNS rebinding to point its own domain name at 127.0.0.1
+and then read from, and write to, the server. To prevent this use
+authentication or a unix socket.
+
 You can use a unix socket by setting the url to ` + "`unix:///path/to/socket`" + `
 or just by using an absolute path name.
 
@@ -447,7 +453,9 @@ func NewServer(ctx context.Context, options ...Option) (*Server, error) {
 
 func (s *Server) initAuth() {
 	s.usingAuth = false
-	altUsernameEnabled := s.auth.HtPasswd == "" && s.auth.BasicUser == ""
+	// CustomAuthFn is used instead of HtPasswd and BasicUser so they
+	// mustn't stop the user it is given from being verified.
+	altUsernameEnabled := s.auth.CustomAuthFn != nil || (s.auth.HtPasswd == "" && s.auth.BasicUser == "")
 
 	if altUsernameEnabled {
 		s.usingAuth = true

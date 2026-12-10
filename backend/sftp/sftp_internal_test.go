@@ -10,6 +10,8 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,6 +19,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/pkg/sftp"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
@@ -786,3 +789,64 @@ func (f *Fs) InternalTest(t *testing.T) {
 
 // Check interface
 var _ fstests.InternalTester = (*Fs)(nil)
+
+// fakeSSHClient is an sshClient whose sessions fail every command with runErr
+type fakeSSHClient struct {
+	sshClient
+	runErr error
+}
+
+func (c *fakeSSHClient) NewSession() (sshSession, error) {
+	return &fakeSSHSession{runErr: c.runErr}, nil
+}
+func (c *fakeSSHClient) CanReuse() bool { return true }
+func (c *fakeSSHClient) SendKeepAlive() {}
+func (c *fakeSSHClient) Close() error   { return nil }
+
+// fakeSSHSession is an sshSession which fails every command with runErr
+type fakeSSHSession struct {
+	sshSession
+	runErr error
+}
+
+func (s *fakeSSHSession) SetStdout(io.Writer) {}
+func (s *fakeSSHSession) SetStderr(io.Writer) {}
+func (s *fakeSSHSession) Run(string) error    { return s.runErr }
+func (s *fakeSSHSession) Close() error        { return nil }
+
+// Check a connection is only returned to the pool after a failed command if it still works
+func TestRunChecksConnectionOnError(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		dead       bool
+		wantPooled int
+	}{
+		{"alive", false, 1},
+		{"dead", true, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			server := sftp.NewRequestServer(serverConn, sftp.InMemHandler())
+			go func() { _ = server.Serve() }()
+			client, err := sftp.NewClientPipe(clientConn, clientConn)
+			require.NoError(t, err)
+			defer func() {
+				_ = client.Close()
+				_ = server.Close()
+			}()
+			if test.dead {
+				require.NoError(t, serverConn.Close())
+			}
+
+			runErr := &ssh.ExitMissingError{}
+			f := &Fs{pool: []*conn{{
+				sshClient:  &fakeSSHClient{runErr: runErr},
+				sftpClient: client,
+				err:        make(chan error, 1),
+			}}}
+			_, err = f.run(context.Background(), "md5sum file")
+			require.ErrorIs(t, err, runErr)
+			assert.Len(t, f.pool, test.wantPooled)
+		})
+	}
+}

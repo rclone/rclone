@@ -452,7 +452,9 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	if err != nil {
 		return err
 	}
-	defer f.putConnection(&cn, err)
+	defer func() {
+		f.putConnection(&cn, err)
+	}()
 
 	_, err = cn.smbShare.Stat(f.toSambaPath(dstPath))
 	if err == nil {
@@ -472,7 +474,9 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 	if err != nil {
 		return nil, err
 	}
-	defer f.putConnection(&cn, err)
+	defer func() {
+		f.putConnection(&cn, err)
+	}()
 
 	if share == "" {
 		shares, err := cn.smbSession.ListSharenames()
@@ -755,7 +759,9 @@ func (o *Object) SetModTime(ctx context.Context, t time.Time) (err error) {
 	if err != nil {
 		return err
 	}
-	defer o.fs.putConnection(&cn, err)
+	defer func() {
+		o.fs.putConnection(&cn, err)
+	}()
 
 	err = cn.smbShare.Chtimes(reqDir, t, t)
 	if err != nil {

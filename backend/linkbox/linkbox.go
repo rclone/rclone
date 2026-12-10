@@ -103,7 +103,7 @@ type Fs struct {
 	pacer      *fs.Pacer
 	m          configmap.Mapper // config mapper for saving tokens
 	webToken   string           // token from web API login
-	webTokenMu sync.Mutex       // protects webToken
+	webTokenMu *sync.Mutex      // protects webToken
 }
 
 // Object is a remote object that has been stat'd (so it exists, but is not necessarily open for reading)
@@ -147,14 +147,15 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}
 
 	f := &Fs{
-		name:   name,
-		opt:    *opt,
-		root:   root,
-		ci:     ci,
-		srv:    rest.NewClient(fshttp.NewClient(ctx)),
-		cdnSrv: rest.NewClient(cdnClient),
-		pacer:  fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep))),
-		m:      m,
+		name:       name,
+		opt:        *opt,
+		root:       root,
+		ci:         ci,
+		srv:        rest.NewClient(fshttp.NewClient(ctx)),
+		cdnSrv:     rest.NewClient(cdnClient),
+		pacer:      fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep))),
+		m:          m,
+		webTokenMu: new(sync.Mutex),
 	}
 	f.dirCache = dircache.New(root, rootID, f)
 
@@ -183,7 +184,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		// Assume it is a file
 		newRoot, remote := dircache.SplitPath(root)
-		tempF := *f //nolint:govet // copying mutex is OK here as it is a new Fs
+		tempF := *f
 		tempF.dirCache = dircache.New(newRoot, rootID, &tempF)
 		tempF.root = newRoot
 		// Make new Fs which is the parent
@@ -217,6 +218,15 @@ type loginResponse struct {
 	response
 	Data struct {
 		Token string `json:"token"`
+	} `json:"data"`
+}
+
+// userInfoResponse is the response from the web API user info
+type userInfoResponse struct {
+	response
+	Data struct {
+		SizeCap  int64 `json:"size_cap"`
+		SizeCurr int64 `json:"size_curr"`
 	} `json:"data"`
 }
 
@@ -913,6 +923,45 @@ func (o *Object) Storable() bool {
 	return true
 }
 
+// About gets quota information from the Linkbox web API
+//
+// The API reports the account quota rather than the quota of the remote root,
+// which is the same for every Linkbox remote of the account.
+func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
+	f.webTokenMu.Lock()
+	webToken := f.webToken
+	f.webTokenMu.Unlock()
+	opts := &rest.Opts{
+		Method:  "GET",
+		RootURL: linkboxWebAPIURL,
+		Path:    "user/info",
+		Parameters: url.Values{
+			"token": {webToken},
+		},
+	}
+	var result userInfoResponse
+	err := f.pacer.Call(func() (bool, error) {
+		resp, err := f.srv.CallJSON(ctx, opts, nil, &result)
+		return f.shouldRetryWeb(ctx, resp, err, &result, opts)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("getting quota failed: %w", err)
+	}
+	total, used := result.Data.SizeCap, result.Data.SizeCurr
+	usage := &fs.Usage{}
+	if total > 0 {
+		usage.Total = fs.NewUsageValue(total)
+	}
+	// The API can return a negative size_curr, so leave out values which are nonsense
+	if used >= 0 {
+		usage.Used = fs.NewUsageValue(used)
+		if total > 0 && used <= total {
+			usage.Free = fs.NewUsageValue(total - used)
+		}
+	}
+	return usage, nil
+}
+
 // Features returns the optional features of this Fs
 // Info provides a read only interface to information about a filesystem.
 func (f *Fs) Features() *fs.Features {
@@ -1057,5 +1106,6 @@ var (
 	_ fs.Fs              = &Fs{}
 	_ fs.Purger          = &Fs{}
 	_ fs.DirCacheFlusher = &Fs{}
+	_ fs.Abouter         = (*Fs)(nil)
 	_ fs.Object          = &Object{}
 )

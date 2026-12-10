@@ -44,6 +44,11 @@ var OptionsInfo = fs.Options{{
 	Help:    "Don't require auth for certain methods",
 	Groups:  "RC",
 }, {
+	Name:    "rc_allow_host",
+	Default: []string{},
+	Help:    "Extra host name accepted in the Host header of unauthenticated requests over loopback",
+	Groups:  "RC",
+}, {
 	Name:    "rc_web_gui",
 	Default: false,
 	Help:    "Launch WebGUI on localhost **DEPRECATED**",
@@ -112,6 +117,7 @@ type Options struct {
 	Serve               bool                   `config:"rc_serve"`                   // set to serve files from remotes
 	ServeNoModTime      bool                   `config:"rc_serve_no_modtime"`        // don't read the modification time
 	NoAuth              bool                   `config:"rc_no_auth"`                 // set to disable auth checks on methods which require it
+	AllowHost           []string               `config:"rc_allow_host"`              // extra Host names accepted over loopback without auth, "*" for any
 	WebUI               bool                   `config:"rc_web_gui"`                 // set to launch the web ui **DEPRECATED**
 	WebGUIUpdate        bool                   `config:"rc_web_gui_update"`          // set to check new update **DEPRECATED**
 	WebGUIForceUpdate   bool                   `config:"rc_web_gui_force_update"`    // set to force download new update **DEPRECATED**
