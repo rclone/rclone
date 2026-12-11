@@ -688,6 +688,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (ff fs.Fs
 	opt.Enc = commandEncoding(opt.Enc)
 	pass := ""
 	if opt.AskPassword && opt.Pass == "" {
+		if fs.IsRCRequest(ctx) {
+			return nil, errors.New("ask_password can't be used over the rc as there is no terminal to ask on: set the password in the config instead")
+		}
 		pass = config.GetPassword("FTP server password")
 	} else {
 		pass, err = obscure.Reveal(opt.Pass)

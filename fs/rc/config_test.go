@@ -331,6 +331,19 @@ func TestOptionsSetMainCheck(t *testing.T) {
 	assert.Empty(t, ci.CopyDest)
 }
 
+// options/set can't turn on interactive as the rc has no terminal
+func TestOptionsSetInteractive(t *testing.T) {
+	ci := fs.GetConfig(context.Background())
+	require.False(t, ci.Interactive)
+	call := Calls.Get("options/set")
+	_, err := call.Fn(context.Background(), Params{
+		"main": Params{"Interactive": true},
+	})
+	assert.ErrorIs(t, err, fs.ErrInteractiveRC)
+	assert.False(t, ci.Interactive)
+	ci.Interactive = false
+}
+
 func TestDeepCopy(t *testing.T) {
 	type inner struct {
 		List []string

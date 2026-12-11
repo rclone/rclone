@@ -637,6 +637,11 @@ Some options can't be set per call, and an rc call which sets them in
 - Options marked `Exec`, such as `metadata_mapper` and
   `password_command`, are programs rclone runs. Set them on the
   command line, in the environment or in the config file.
+- `interactive` can't be turned on, here or with `override.` or
+  `global.` in a remote's connection string, as an rc call has no
+  terminal to ask its questions on. For the same reason a remote whose
+  `ask_password` option is set, such as ftp or sftp, can't be used
+  over the rc unless its password is in the config.
 
 ### Setting filter flags with _filter
 

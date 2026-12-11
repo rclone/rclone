@@ -1287,6 +1287,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		return nil, err
 	}
+	// Over the rc there is no terminal to ask for the password on, so
+	// only refuse if there is no other way of logging in
+	if opt.AskPassword && opt.Pass == "" && opt.KeyFile == "" && opt.KeyPem == "" && !opt.KeyUseAgent && len(opt.SSH) == 0 && fs.IsRCRequest(ctx) {
+		return nil, errors.New("ask_password can't be used over the rc as there is no terminal to ask on: set the password in the config instead")
+	}
 	if len(opt.SSH) != 0 && ((opt.User != currentUser && opt.User != "") || opt.Host != "" || (opt.Port != "22" && opt.Port != "")) {
 		fs.Logf(name, "--sftp-ssh is in use - ignoring user/host/port from config - set in the parameters to --sftp-ssh (remove them from the config to silence this warning)")
 	}
@@ -1550,7 +1555,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 
 	// Config for password if none was defined and we're allowed to
 	// We don't ask now; we ask if the ssh connection succeeds
-	if opt.Pass == "" && opt.AskPassword {
+	if opt.Pass == "" && opt.AskPassword && !fs.IsRCRequest(ctx) {
 		sshConfig.Auth = append(sshConfig.Auth,
 			ssh.PasswordCallback(f.getPass),
 			ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {

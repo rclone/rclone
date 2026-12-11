@@ -168,7 +168,8 @@ invalid or a block fails to reload, the call returns an error and no
 options are changed.
 
 Options marked Exec in options/info, which are programs rclone runs,
-can't be set with this call.
+can't be set with this call. Nor can interactive be turned on, as the
+rc has no terminal to ask its questions on.
 
 For example:
 
@@ -221,6 +222,9 @@ func rcOptionsSet(ctx context.Context, in Params) (out Params, err error) {
 			return nil, fmt.Errorf("failed to write options from block %q: %w", name, err)
 		}
 		if ci, ok := newOpt.Addr().Interface().(*fs.ConfigInfo); ok {
+			if ci.Interactive && !opt.Opt.(*fs.ConfigInfo).Interactive {
+				return nil, fs.ErrInteractiveRC
+			}
 			err = ci.Check()
 			if err != nil {
 				return nil, fmt.Errorf("failed to check options from block %q: %w", name, err)

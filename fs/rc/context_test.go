@@ -210,13 +210,15 @@ func TestAddConfigRefused(t *testing.T) {
 		{Params{"_config": Params{"MetadataMapper": []string{"sh"}}}, `"metadata_mapper" runs a program`},
 		{Params{"password_command": "sh"}, `"password_command" runs a program`},
 		{Params{"_config": Params{"PaſswordCommand": []string{"sh"}}}, `"password_command" runs a program`},
+		{Params{"_config": Params{"Interactive": true}}, `"interactive" can't be set over the rc`},
+		{Params{"interactive": true}, `"interactive" can't be set over the rc`},
 	} {
 		_, err := AddConfig(context.Background(), test.in)
 		assert.ErrorContains(t, err, test.want, test.in)
 	}
 
 	// Other options are still allowed
-	ctx, err := AddConfig(context.Background(), Params{"_config": Params{"Transfers": 7}, "checkers": 9})
+	ctx, err := AddConfig(context.Background(), Params{"_config": Params{"Transfers": 7, "Interactive": false}, "checkers": 9})
 	require.NoError(t, err)
 	assert.Equal(t, 7, fs.GetConfig(ctx).Transfers)
 	assert.Equal(t, 9, fs.GetConfig(ctx).Checkers)

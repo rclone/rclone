@@ -6,11 +6,13 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -185,12 +187,14 @@ func CheckRCRemoteConfig(fsInfo *RegInfo, config configmap.Simple, source Option
 	keys := slices.Sorted(maps.Keys(config))
 	for _, key := range keys {
 		var opt *Option
+		isMain := true
 		if name, ok := strings.CutPrefix(key, "override."); ok {
 			opt = ConfigOptionsInfo.Get(name)
 		} else if name, ok := strings.CutPrefix(key, "global."); ok {
 			opt = ConfigOptionsInfo.Get(name)
 		} else {
 			opt = fsInfo.Options.Get(key)
+			isMain = false
 		}
 		if opt == nil {
 			continue
@@ -198,9 +202,18 @@ func CheckRCRemoteConfig(fsInfo *RegInfo, config configmap.Simple, source Option
 		if err := opt.CheckSource(source); err != nil {
 			return err
 		}
+		if isMain && opt.Name == "interactive" {
+			if interactive, _ := strconv.ParseBool(config[key]); interactive {
+				return ErrInteractiveRC
+			}
+		}
 	}
 	return nil
 }
+
+// ErrInteractiveRC is returned when the interactive option is set by
+// an rc call, which has no terminal to ask the questions on.
+var ErrInteractiveRC = errors.New(`"interactive" can't be set over the rc as there is no terminal to ask on`)
 
 // ParseRemote deconstructs a path into configName, fsPath, looking up
 // the fsName in the config file (returning NotFoundInConfigFile if not found)

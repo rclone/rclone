@@ -122,8 +122,17 @@ func TestNewFsRCConnectionString(t *testing.T) {
 		assert.ErrorContains(t, err, "runs a program so can't be set in a remote name used over the rc", remote)
 	}
 
+	// There is no terminal to ask questions on over the rc
+	for _, remote := range []string{
+		":exectest,override.interactive=true:",
+		":exectest,global.interactive=true:",
+	} {
+		_, err := fs.NewFs(rcCtx, remote)
+		assert.ErrorContains(t, err, `"interactive" can't be set over the rc`, remote)
+	}
+
 	// Other options are allowed over the rc
-	_, err := fs.NewFs(rcCtx, ":exectest,user='potato':")
+	_, err := fs.NewFs(rcCtx, ":exectest,user='potato',override.interactive=false:")
 	require.NoError(t, err)
 
 	// Options which run a program are allowed outside the rc

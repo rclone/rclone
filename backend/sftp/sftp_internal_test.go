@@ -850,3 +850,19 @@ func TestRunChecksConnectionOnError(t *testing.T) {
 		})
 	}
 }
+
+// There is no terminal to ask for the password on over the rc
+func TestNewFsAskPasswordRC(t *testing.T) {
+	ctx := fs.WithRCRequest(context.Background())
+	_, err := NewFs(ctx, "test", "", configmap.Simple{"host": "localhost", "user": "user", "ask_password": "true"})
+	assert.ErrorContains(t, err, "ask_password")
+}
+
+// ask_password is allowed over the rc if there is another way of logging in
+func TestNewFsAskPasswordRCWithKey(t *testing.T) {
+	ctx := fs.WithRCRequest(context.Background())
+	keyFile := filepath.Join(t.TempDir(), "missing")
+	_, err := NewFs(ctx, "test", "", configmap.Simple{"host": "localhost", "user": "user", "ask_password": "true", "key_file": keyFile})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "ask_password")
+}

@@ -412,3 +412,10 @@ func TestNewFsBadTLS(t *testing.T) {
 	_, err := NewFs(ctx, "test", "", configmap.Simple{"host": "localhost", "user": "user", "pass": obscure.MustObscure("pass")})
 	assert.ErrorContains(t, err, "--ca-cert")
 }
+
+// There is no terminal to ask for the password on over the rc
+func TestNewFsAskPasswordRC(t *testing.T) {
+	ctx := fs.WithRCRequest(context.Background())
+	_, err := NewFs(ctx, "test", "", configmap.Simple{"host": "localhost", "user": "user", "ask_password": "true"})
+	assert.ErrorContains(t, err, "ask_password")
+}
