@@ -101,6 +101,7 @@ func init() {
 				Help:      "Access grant.",
 				Provider:  "existing",
 				Sensitive: true,
+				Written:   true,
 			},
 			{
 				Name:     "satellite_address",

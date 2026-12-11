@@ -162,6 +162,7 @@ var ConfigOptionsInfo = Options{{
 	Default: SpaceSepList{},
 	Help:    "Command for supplying password for encrypted configuration",
 	Groups:  "Config",
+	Exec:    true,
 }, {
 	Name:    "max_delete",
 	Default: int64(-1),
@@ -308,11 +309,13 @@ var ConfigOptionsInfo = Options{{
 	Default: 0.0,
 	Help:    "Limit HTTP transactions per second to this",
 	Groups:  "Networking",
+	Global:  true,
 }, {
 	Name:    "tpslimit_burst",
 	Default: 1,
 	Help:    "Max burst of transactions for --tpslimit",
 	Groups:  "Networking",
+	Global:  true,
 }, {
 	Name:    "user_agent",
 	Default: "rclone/" + Version,
@@ -353,6 +356,7 @@ var ConfigOptionsInfo = Options{{
 	Default: BwTimetable{},
 	Help:    "Bandwidth limit in KiB/s, or use suffix B|K|M|G|T|P or a full timetable",
 	Groups:  "Networking",
+	Global:  true,
 }, {
 	Name:    "bwlimit_file",
 	Default: BwTimetable{},
@@ -444,26 +448,31 @@ var ConfigOptionsInfo = Options{{
 	Default: false,
 	Help:    "Use mmap allocator (see docs)",
 	Groups:  "Config",
+	Global:  true,
 }, {
 	Name:    "max_buffer_memory",
 	Default: SizeSuffix(-1),
 	Help:    "If set, don't allocate more than this amount of memory as buffers",
 	Groups:  "Config",
+	Global:  true,
 }, {
 	Name:    "ca_cert",
 	Default: []string{},
 	Help:    "CA certificate used to verify servers",
 	Groups:  "Networking",
+	IsPath:  true,
 }, {
 	Name:    "client_cert",
 	Default: "",
 	Help:    "Client SSL certificate (PEM) for mutual TLS auth",
 	Groups:  "Networking",
+	IsPath:  true,
 }, {
 	Name:    "client_key",
 	Default: "",
 	Help:    "Client SSL private key (PEM) for mutual TLS auth",
 	Groups:  "Networking",
+	IsPath:  true,
 }, {
 	Name:       "client_pass",
 	Default:    "",
@@ -515,11 +524,13 @@ var ConfigOptionsInfo = Options{{
 	Default: 300 * time.Second,
 	Help:    "Cache remotes for this long (0 to disable caching)",
 	Groups:  "Config",
+	Global:  true,
 }, {
 	Name:    "fs_cache_expire_interval",
 	Default: 60 * time.Second,
 	Help:    "Interval to check for expired remotes",
 	Groups:  "Config",
+	Global:  true,
 }, {
 	Name:    "disable_http2",
 	Default: false,
@@ -571,6 +582,7 @@ var ConfigOptionsInfo = Options{{
 	Default: SpaceSepList{},
 	Help:    "Program to run to transforming metadata before upload",
 	Groups:  "Metadata",
+	Exec:    true,
 }, {
 	Name:    "partial_suffix",
 	Default: ".partial",

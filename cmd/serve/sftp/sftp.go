@@ -32,10 +32,12 @@ var OptionsInfo = fs.Options{{
 	Name:    "key",
 	Default: []string{},
 	Help:    "SSH private host key file (Can be multi-valued, leave blank to auto generate)",
+	IsPath:  true,
 }, {
 	Name:    "authorized_keys",
 	Default: "~/.ssh/authorized_keys",
 	Help:    "Authorized keys file",
+	IsPath:  true,
 }, {
 	Name:    "user",
 	Default: "",

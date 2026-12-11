@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"strings"
 
@@ -117,12 +118,22 @@ func ArchiveExtract(ctx context.Context, dst fs.Fs, dstDir string, src fs.Fs, sr
 	}
 
 	fs.Debugf(dst, "Destination for extracted files: %q", dstDir)
-	// start accounting
-	tr := accounting.Stats(ctx).NewTransfer(srcObj, nil)
+	// start accounting. The extracted files are accounted as Rcat writes
+	// them, so reading the archive is only a transfer when --dry-run writes
+	// nothing, or when extracting fails, to record the error on the archive.
+	var tr *accounting.Transfer
+	if ci.DryRun {
+		tr = accounting.Stats(ctx).NewTransfer(srcObj, nil)
+	}
 	defer func() {
-		// Mark the returned error as counted so that callers don't count it again
-		err = fs.CountError(ctx, err)
-		tr.Done(ctx, err)
+		if tr == nil && err != nil {
+			tr = accounting.Stats(ctx).NewTransfer(srcObj, nil)
+		}
+		if tr != nil {
+			// Mark the returned error as counted so that callers don't count it again
+			err = fs.CountError(ctx, err)
+			tr.Done(ctx, err)
+		}
 	}()
 	// open source
 	var options []fs.OpenOption
@@ -133,12 +144,16 @@ func ArchiveExtract(ctx context.Context, dst fs.Fs, dstDir string, src fs.Fs, sr
 	if err != nil {
 		return fmt.Errorf("failed to open file %s: %w", srcFile, err)
 	}
-	// account and buffer the transfer
-	// in = tr.Account(ctx, in).WithBuffer()
-	acc := tr.Account(ctx, in0)
-	in, err := acc.WithReadAtSeeker()
-	if err != nil {
-		return err
+	var in io.Reader = in0
+	if tr != nil {
+		in, err = tr.Account(ctx, in0).WithReadAtSeeker()
+		if err != nil {
+			return err
+		}
+	} else {
+		defer func() {
+			_ = in0.Close()
+		}()
 	}
 	// identify format
 	format, _, err := archives.Identify(ctx, "", in)

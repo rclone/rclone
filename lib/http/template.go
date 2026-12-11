@@ -84,6 +84,7 @@ var TemplateConfigInfo = fs.Options{{
 	Name:    "template",
 	Default: "",
 	Help:    "User-specified template",
+	IsPath:  true,
 }}
 
 // TemplateConfig for the templating functionality

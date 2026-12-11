@@ -23,12 +23,12 @@
   </head>
   <body>
     {{ partial "svg-icons.html" . }}
-    {{ template "chrome/navbar.html" . }}
+    {{ partial "navbar.html" . }}
     {{ $hasTOC := and (gt .WordCount 200) (not (.Params.notoc)) }}
     <div class="container-fluid">
       <div class="row">
         <aside class="col-toc{{ if not $hasTOC }} col-toc-empty{{ end }}">
-          {{ template "chrome/toc.html" . }}
+          {{ partial "toc.html" . }}
         </aside>
         <main class="col-content">
           {{ $statusMap := dict
@@ -54,7 +54,7 @@
           {{ end }}
         </main>
         <aside class="col-sidebar">
-          {{ template "chrome/menu.html" . }}
+          {{ partial "menu.html" . }}
         </aside>
       </div>
       {{ block "footer" . }}
