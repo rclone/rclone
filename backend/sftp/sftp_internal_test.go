@@ -296,7 +296,12 @@ func TestParseHostKeysField(t *testing.T) {
 		require.NoError(t, err)
 		signer, err := ssh.NewSignerFromKey(priv)
 		require.NoError(t, err)
-		cert := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.HostCert, ValidBefore: ssh.CertTimeInfinity}
+		cert := &ssh.Certificate{
+			Key:             signer.PublicKey(),
+			CertType:        ssh.HostCert,
+			ValidPrincipals: []string{"example.com"},
+			ValidBefore:     ssh.CertTimeInfinity,
+		}
 		require.NoError(t, cert.SignCert(rand.Reader, signer))
 		entry := cert.Type() + " " + base64.StdEncoding.EncodeToString(cert.Marshal())
 		_, err = parseHostKeysField(fs.CommaSepList{entry})
