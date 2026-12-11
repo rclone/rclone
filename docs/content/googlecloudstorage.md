@@ -337,6 +337,11 @@ precision. To get modification time from object metadata, rclone reads the
 metadata in the following order: `mtime`, `goog-reserved-file-mtime`, object
 updated time.
 
+If the [`--use-server-modtime`](/docs/#use-server-modtime) flag is set, rclone
+ignores the metadata and uses the object updated time. It can be applied to
+just one remote with a connection string such as
+`remote,override.use_server_modtime:bucket`.
+
 Note that rclone's default modify window is 1ns.
 Files uploaded by gsutil only contain timestamps with one-second precision.
 If you use rclone to sync files previously uploaded by gsutil,

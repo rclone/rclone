@@ -415,6 +415,7 @@ type Fs struct {
 	name           string           // name of this remote
 	root           string           // the path we are working on if any
 	opt            Options          // parsed options
+	ci             *fs.ConfigInfo   // global config
 	features       *fs.Features     // optional features
 	svc            *storage.Service // the connection to the storage server
 	client         *http.Client     // authorized client
@@ -585,6 +586,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		name:  name,
 		root:  root,
 		opt:   *opt,
+		ci:    fs.GetConfig(ctx),
 		pacer: fs.NewPacer(ctx, pacer.NewS3(pacer.MinSleep(minSleep))),
 		cache: bucket.NewCache(),
 	}
@@ -1243,7 +1245,7 @@ func (o *Object) setMetaData(info *storage.Object) {
 
 	// read mtime out of metadata if available
 	mtimeString, ok := info.Metadata[metaMtime]
-	if ok {
+	if ok && !o.fs.ci.UseServerModTime {
 		modTime, err := time.Parse(timeFormat, mtimeString)
 		if err == nil {
 			o.modTime = modTime
@@ -1254,7 +1256,7 @@ func (o *Object) setMetaData(info *storage.Object) {
 
 	// Fallback to GSUtil mtime
 	mtimeGsutilString, ok := info.Metadata[metaMtimeGsutil]
-	if ok {
+	if ok && !o.fs.ci.UseServerModTime {
 		unixTimeSec, err := strconv.ParseInt(mtimeGsutilString, 10, 64)
 		if err == nil {
 			o.modTime = time.Unix(unixTimeSec, 0)
