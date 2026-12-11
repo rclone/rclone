@@ -1251,6 +1251,83 @@ func TestMoveFileBackupDir(t *testing.T) {
 	r.CheckRemoteItems(t, file1old, file1)
 }
 
+func TestMoveOrCopyFileNameTransform(t *testing.T) {
+	t.Run("MoveFileDoesNotDeleteOrOverwriteUntransformed", func(t *testing.T) {
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.NameTransform = []string{"prefix=p-"}
+		r := fstest.NewRun(t)
+
+		src := r.WriteFile("file1", "new contents", t1)
+		untransformed := r.WriteObject(ctx, "dst/file1", "old contents", t1)
+		r.CheckLocalItems(t, src)
+		r.CheckRemoteItems(t, untransformed)
+
+		err := operations.MoveFile(ctx, r.Fremote, r.Flocal, "dst/file1", src.Path)
+		require.NoError(t, err)
+		r.CheckLocalItems(t)
+		transformed := src
+		transformed.Path = "dst/p-file1"
+		r.CheckRemoteItems(t, untransformed, transformed)
+	})
+
+	t.Run("CopyFileIgnoreExistingChecksTransformedDest", func(t *testing.T) {
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.NameTransform = []string{"prefix=p-"}
+		ci.IgnoreExisting = true
+		r := fstest.NewRun(t)
+
+		src := r.WriteFile("file2", "src contents", t1)
+		untransformed := r.WriteObject(ctx, "dst/file2", "old contents", t1)
+
+		err := operations.CopyFile(ctx, r.Fremote, r.Flocal, "dst/file2", src.Path)
+		require.NoError(t, err)
+		transformed := src
+		transformed.Path = "dst/p-file2"
+		r.CheckRemoteItems(t, untransformed, transformed)
+
+		// Now that dst/p-file2 exists, updating source should be ignored by --ignore-existing.
+		srcUpdated := r.WriteFile("file2", "updated contents", t2)
+		err = operations.CopyFile(ctx, r.Fremote, r.Flocal, "dst/file2", srcUpdated.Path)
+		require.NoError(t, err)
+		r.CheckRemoteItems(t, untransformed, transformed)
+	})
+
+	t.Run("MoveFileBackupDirBacksUpTransformedDest", func(t *testing.T) {
+		ctx, ci := fs.AddConfig(context.Background())
+		r := fstest.NewRun(t)
+		if !operations.CanServerSideMove(r.Fremote) {
+			t.Skip("Skipping test as remote does not support server-side move or copy")
+		}
+
+		ci.NameTransform = []string{"prefix=p-"}
+		ci.BackupDir = r.FremoteName + "/backup"
+
+		src := r.WriteFile("dst/file3", "new contents", t2)
+		untransformed := r.WriteObject(ctx, "dst/file3", "keep me untouched", t1)
+		existingTransformed := r.WriteObject(ctx, "dst/p-file3", "old transformed", t1)
+
+		err := operations.MoveFile(ctx, r.Fremote, r.Flocal, "dst/file3", src.Path)
+		require.NoError(t, err)
+		r.CheckLocalItems(t)
+
+		existingTransformed.Path = "backup/dst/p-file3"
+		moved := src
+		moved.Path = "dst/p-file3"
+		r.CheckRemoteItems(t, untransformed, existingTransformed, moved)
+	})
+
+	t.Run("MoveFileOverlapAfterTransform", func(t *testing.T) {
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.NameTransform = []string{"prefix=p-"}
+		r := fstest.NewRun(t)
+
+		existing := r.WriteObject(ctx, "p-file4", "keep contents", t1)
+		err := operations.MoveFile(ctx, r.Fremote, r.Fremote, "file4", "p-file4")
+		require.NoError(t, err)
+		r.CheckRemoteItems(t, existing)
+	})
+}
+
 // testFsInfo is for unit testing fs.Info
 type testFsInfo struct {
 	name      string
