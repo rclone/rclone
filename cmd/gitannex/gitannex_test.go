@@ -3,6 +3,7 @@ package gitannex
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -234,13 +236,25 @@ func TestConfigDefinitionThreeNames(t *testing.T) {
 		configFoo.fullDescription())
 }
 
+type readLineResult struct {
+	line string
+	err  error
+}
+
 type testState struct {
-	t                *testing.T
-	server           *server
-	mockStdinW       *io.PipeWriter
-	mockStdoutReader *bufio.Reader
-	// readLineTimeout is the maximum duration of time to wait for [server] to
-	// write a line to be written to the mock stdout.
+	t           *testing.T
+	server      *server
+	mockStdinW  *io.PipeWriter
+	mockStdoutW *io.PipeWriter
+	pipes       []io.Closer
+	lines       chan readLineResult
+	readerDone  chan struct{}
+	closed      chan struct{}
+	closeOnce   sync.Once
+	serverDone  chan struct{}
+	serverErr   error
+	serverPanic any
+	// readLineTimeout bounds protocol reads, writes and server completion.
 	readLineTimeout time.Duration
 
 	fstestRun    *fstest.Run
@@ -248,27 +262,121 @@ type testState struct {
 	remotePrefix string
 }
 
-func makeTestState(t *testing.T) testState {
+func makeTestState(t *testing.T) *testState {
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
 
-	return testState{
+	h := &testState{
 		t: t,
 		server: &server{
-			reader: bufio.NewReader(stdinR),
-			writer: stdoutW,
-
+			session: newSession(stdinR, stdoutW),
 			// The fstest remote may be a backend or include options.
 			allowConnectionStrings: true,
 		},
-		mockStdinW:       stdinW,
-		mockStdoutReader: bufio.NewReader(stdoutR),
+		mockStdinW:  stdinW,
+		mockStdoutW: stdoutW,
+		pipes:       []io.Closer{stdinR, stdinW, stdoutR, stdoutW},
+		lines:       make(chan readLineResult),
+		readerDone:  make(chan struct{}),
+		closed:      make(chan struct{}),
 
 		// The default readLineTimeout must be large enough to accommodate slow
 		// operations on real remotes. Without a timeout, attempts to read a
 		// line that's never written would block indefinitely.
 		readLineTimeout: time.Second * 30,
 	}
+	t.Cleanup(h.close)
+	go func() {
+		defer close(h.readerDone)
+		defer close(h.lines)
+		reader := bufio.NewReader(stdoutR)
+		for {
+			line, err := reader.ReadString('\n')
+			select {
+			case h.lines <- readLineResult{line, err}:
+			case <-h.closed:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return h
+}
+
+func (h *testState) closePipes() {
+	h.closeOnce.Do(func() {
+		close(h.closed)
+		for _, pipe := range h.pipes {
+			_ = pipe.Close()
+		}
+	})
+}
+
+func (h *testState) close() {
+	h.closePipes()
+	h.waitStopped(h.readerDone, "stdout reader")
+	if h.serverDone != nil && h.waitStopped(h.serverDone, "server") {
+		if h.serverPanic != nil {
+			h.t.Errorf("server panicked: %v", h.serverPanic)
+		}
+	}
+}
+
+func (h *testState) waitStopped(done <-chan struct{}, name string) bool {
+	h.t.Helper()
+	select {
+	case <-done:
+		return true
+	case <-time.After(30 * time.Second):
+		h.t.Errorf("%s did not stop after closing pipes", name)
+		return false
+	}
+}
+
+func (h *testState) startServer() {
+	h.serverDone = make(chan struct{})
+	go func() {
+		defer close(h.serverDone)
+		defer func() { _ = h.mockStdoutW.Close() }()
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				select {
+				case <-h.closed:
+					if err, ok := recovered.(error); ok && errors.Is(err, io.ErrClosedPipe) {
+						return
+					}
+				default:
+				}
+				h.serverPanic = recovered
+				h.serverErr = fmt.Errorf("server panicked: %v", recovered)
+			}
+		}()
+		h.serverErr = h.server.run()
+	}()
+}
+
+func (h *testState) waitServer() error {
+	timer := time.NewTimer(h.readLineTimeout)
+	defer timer.Stop()
+	select {
+	case <-h.serverDone:
+		select {
+		case result, ok := <-h.lines:
+			if result.line != "" {
+				return fmt.Errorf("unexpected server output: %q", result.line)
+			}
+			if ok && !errors.Is(result.err, io.EOF) {
+				return fmt.Errorf("reading final server output: %w", result.err)
+			}
+			return h.serverErr
+		case <-timer.C:
+		}
+	case <-timer.C:
+	}
+	h.close()
+	return fmt.Errorf("waiting for server timed out: %w", context.DeadlineExceeded)
 }
 
 func (h *testState) requireRemoteIsEmpty() {
@@ -278,28 +386,38 @@ func (h *testState) requireRemoteIsEmpty() {
 // readLineWithTimeout attempts to read a line from the mock stdout. Returns an
 // error if the read operation times out or fails for any reason.
 func (h *testState) readLineWithTimeout() (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), h.readLineTimeout)
-	defer cancel()
-
-	lineChan := make(chan string)
-	errChan := make(chan error)
-
-	go func() {
-		line, err := h.mockStdoutReader.ReadString('\n')
-		if err != nil {
-			errChan <- err
-		} else {
-			lineChan <- line
-		}
-	}()
-
 	select {
-	case line := <-lineChan:
-		return line, nil
-	case err := <-errChan:
-		return "", err
-	case <-ctx.Done():
-		return "", fmt.Errorf("attempt to read line timed out: %w", ctx.Err())
+	case result, ok := <-h.lines:
+		if !ok {
+			return "", io.EOF
+		}
+		if result.err != nil {
+			return "", result.err
+		}
+		return result.line, nil
+	case <-time.After(h.readLineTimeout):
+		h.close()
+		return "", fmt.Errorf("attempt to read line timed out: %w", context.DeadlineExceeded)
+	}
+}
+
+func (h *testState) sendLine(line string) error {
+	written := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, err := io.WriteString(h.mockStdinW, line+"\n")
+		written <- err
+	}()
+	select {
+	case err := <-written:
+		h.waitStopped(done, "stdin writer")
+		return err
+	case <-time.After(h.readLineTimeout):
+		h.closePipes()
+		h.waitStopped(done, "stdin writer")
+		h.close()
+		return fmt.Errorf("attempt to write line timed out: %w", context.DeadlineExceeded)
 	}
 }
 
@@ -322,8 +440,8 @@ func (h *testState) requireReadLine() string {
 // requireWriteLine requires that the given line is successfully written to the
 // mock stdin.
 func (h *testState) requireWriteLine(line string) {
-	_, err := h.mockStdinW.Write([]byte(line + "\n"))
-	require.NoError(h.t, err)
+	h.t.Helper()
+	require.NoError(h.t, h.sendLine(line))
 }
 
 // Preconfigure the handle. This enables the calling test to skip the PREPARE
@@ -529,7 +647,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("INITREMOTE")
 			h.requireReadLineExact("INITREMOTE-FAILURE unknown layout mode: nonexistentLayoutMode")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "unknown layout mode: nonexistentLayoutMode",
 	},
@@ -558,7 +675,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("INITREMOTE")
 			h.requireReadLineExact("INITREMOTE-FAILURE remote does not exist or incorrectly contains a path: thisRemoteDoesNotExist")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "remote does not exist or incorrectly contains a path: thisRemoteDoesNotExist",
 	},
@@ -591,7 +707,6 @@ var fstestTestCases = []testCase{
 				h.requireReadLine(),
 			)
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "remote does not exist or incorrectly contains a path:",
 	},
@@ -615,7 +730,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("INITREMOTE")
 			h.requireReadLineExact("INITREMOTE-FAILURE backend does not exist: nonexistentBackend")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "backend does not exist:",
 	},
@@ -662,7 +776,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("INITREMOTE")
 			h.requireReadLineExact("INITREMOTE-FAILURE remote could not be parsed: :local")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "remote could not be parsed:",
 	},
@@ -709,7 +822,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("INITREMOTE")
 			h.requireReadLineExact("INITREMOTE-FAILURE remote does not exist or incorrectly contains a path: :local,description=banana:/bad/path")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "remote does not exist or incorrectly contains a path:",
 	},
@@ -811,7 +923,6 @@ var fstestTestCases = []testCase{
 			h.requireReadLineExact("VERSION 1")
 			h.requireWriteLine("ERROR foo")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "received error message from git-annex: foo",
 	},
@@ -827,12 +938,11 @@ var fstestTestCases = []testCase{
 
 			h.requireWriteLine("PREPARE")
 			h.requireReadLineExact("GETCONFIG rcloneremotename")
-			h.requireWriteLine("ERROR ineffable error")
+			h.requireWriteLine("BOGUS ineffable error")
 			h.requireReadLineExact("PREPARE-FAILURE Error getting configs")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
-		expectedError: "failed to parse config value: ERROR ineffable error",
+		expectedError: "failed to parse config value: BOGUS ineffable error",
 	},
 	{
 		label: "TransferStoreEmptyPath",
@@ -847,7 +957,6 @@ var fstestTestCases = []testCase{
 			h.requireWriteLine("TRANSFER STORE Key ")
 			h.requireReadLineExact("TRANSFER-FAILURE failed to parse file path")
 
-			require.NoError(t, h.mockStdinW.Close())
 		},
 		expectedError: "failed to parse file",
 	},
@@ -878,21 +987,21 @@ var fstestTestCases = []testCase{
 			require.False(t, h.server.extensionUnavailableResponse)
 
 			h.requireWriteLine("EXTENSIONS ASYNC")
-			h.requireReadLineExact("EXTENSIONS")
+			h.requireReadLineExact("EXTENSIONS ASYNC")
 			require.True(t, h.server.extensionInfo)
 			require.True(t, h.server.extensionAsync)
 			require.False(t, h.server.extensionGetGitRemoteName)
 			require.False(t, h.server.extensionUnavailableResponse)
 
 			h.requireWriteLine("EXTENSIONS GETGITREMOTENAME")
-			h.requireReadLineExact("EXTENSIONS")
+			h.requireReadLineExact("EXTENSIONS ASYNC")
 			require.True(t, h.server.extensionInfo)
 			require.True(t, h.server.extensionAsync)
 			require.True(t, h.server.extensionGetGitRemoteName)
 			require.False(t, h.server.extensionUnavailableResponse)
 
 			h.requireWriteLine("EXTENSIONS UNAVAILABLERESPONSE")
-			h.requireReadLineExact("EXTENSIONS")
+			h.requireReadLineExact("EXTENSIONS ASYNC")
 			require.True(t, h.server.extensionInfo)
 			require.True(t, h.server.extensionAsync)
 			require.True(t, h.server.extensionGetGitRemoteName)
@@ -939,7 +1048,7 @@ var fstestTestCases = []testCase{
 			require.False(t, h.server.extensionUnavailableResponse)
 
 			h.requireWriteLine("EXTENSIONS ASYNC ASYNC")
-			h.requireReadLineExact("EXTENSIONS")
+			h.requireReadLineExact("EXTENSIONS ASYNC")
 			require.True(t, h.server.extensionInfo)
 			require.True(t, h.server.extensionAsync)
 			require.False(t, h.server.extensionGetGitRemoteName)
@@ -965,7 +1074,7 @@ var fstestTestCases = []testCase{
 			require.False(t, h.server.extensionUnavailableResponse)
 
 			h.requireWriteLine("EXTENSIONS INFO ASYNC")
-			h.requireReadLineExact("EXTENSIONS")
+			h.requireReadLineExact("EXTENSIONS ASYNC")
 			require.True(t, h.server.extensionInfo)
 			require.True(t, h.server.extensionAsync)
 			require.False(t, h.server.extensionGetGitRemoteName)
@@ -1371,39 +1480,170 @@ var fstestTestCases = []testCase{
 func TestReadLineHasShortDeadline(t *testing.T) {
 	const timeoutForRead = time.Millisecond * 50
 	const timeoutForTest = time.Millisecond * 100
-	const tickDuration = time.Millisecond * 10
-
-	type readLineResult struct {
-		line string
-		err  error
-	}
-
-	resultChan := make(chan readLineResult)
+	h := makeTestState(t)
+	h.readLineTimeout = timeoutForRead
+	resultChan := make(chan readLineResult, 1)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		h.close()
+		h.waitStopped(done, "read deadline check")
+	})
 
 	go func() {
+		defer close(done)
 		defer close(resultChan)
-
-		h := makeTestState(t)
-		h.readLineTimeout = timeoutForRead
-
 		line, err := h.readLineWithTimeout()
 		resultChan <- readLineResult{line, err}
 	}()
 
-	// This closure will be run periodically until time runs out or until all of
-	// its assertions pass.
-	idempotentConditionFunc := func(c *assert.CollectT) {
+	select {
+	case <-done:
 		result, ok := <-resultChan
-		require.True(c, ok, "The goroutine should send a result")
-
-		require.Empty(c, result.line, "No line should be read")
-		require.ErrorIs(c, result.err, context.DeadlineExceeded)
-
+		require.True(t, ok, "The goroutine should send a result")
+		require.Empty(t, result.line, "No line should be read")
+		require.ErrorIs(t, result.err, context.DeadlineExceeded)
 		_, ok = <-resultChan
-		require.False(c, ok, "The channel should be closed")
+		require.False(t, ok, "The channel should be closed")
+	case <-time.After(timeoutForTest):
+		t.Fatal("read did not return before the test deadline")
 	}
+}
 
-	require.EventuallyWithT(t, idempotentConditionFunc, timeoutForTest, tickDuration)
+func TestReadLineTimeoutClosesPipes(t *testing.T) {
+	h := makeTestState(t)
+	h.readLineTimeout = 10 * time.Millisecond
+
+	line, err := h.readLineWithTimeout()
+	require.Empty(t, line)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	written := make(chan error, 1)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		h.close()
+		h.waitStopped(done, "pipe closure check")
+	})
+	go func() {
+		defer close(done)
+		_, err := io.WriteString(h.mockStdinW, "GETCOST\n")
+		written <- err
+	}()
+	select {
+	case err := <-written:
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+	case <-time.After(time.Second):
+		t.Fatal("read timeout left the input pipe open")
+	}
+}
+
+func TestSendLineHasShortDeadline(t *testing.T) {
+	h := makeTestState(t)
+	h.readLineTimeout = 10 * time.Millisecond
+	written := make(chan error, 1)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		h.close()
+		h.waitStopped(done, "write deadline check")
+	})
+	go func() {
+		defer close(done)
+		written <- h.sendLine("GETCOST")
+	}()
+	select {
+	case <-done:
+		require.ErrorIs(t, <-written, context.DeadlineExceeded)
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("write did not return before the test deadline")
+	}
+}
+
+func TestWaitServerHasShortDeadline(t *testing.T) {
+	h := makeTestState(t)
+	h.startServer()
+	h.requireReadLineExact("VERSION 1")
+	h.readLineTimeout = 10 * time.Millisecond
+	result := make(chan error, 1)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		h.close()
+		h.waitStopped(done, "server deadline check")
+	})
+	go func() {
+		defer close(done)
+		result <- h.waitServer()
+	}()
+	select {
+	case <-done:
+		require.ErrorIs(t, <-result, context.DeadlineExceeded)
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("server wait did not return before the test deadline")
+	}
+	select {
+	case <-h.serverDone:
+	default:
+		t.Fatal("server wait timeout left the server running")
+	}
+}
+
+func TestWaitServerRejectsTrailingOutput(t *testing.T) {
+	h := makeTestState(t)
+	h.server.session.writer = io.MultiWriter(h.server.session.writer, h.server.session.writer)
+	h.startServer()
+	h.requireReadLineExact("VERSION 1")
+	require.NoError(t, h.mockStdinW.Close())
+	require.ErrorContains(t, h.waitServer(), `unexpected server output: "VERSION 1\n"`)
+}
+
+func TestWaitServerRejectsPartialTrailingOutput(t *testing.T) {
+	h := makeTestState(t)
+	h.startServer()
+	h.requireReadLineExact("VERSION 1")
+	written := make(chan error, 1)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		h.close()
+		h.waitStopped(done, "partial output writer")
+	})
+	go func() {
+		defer close(done)
+		_, err := io.WriteString(h.server.session.writer, "partial")
+		written <- err
+	}()
+	select {
+	case <-done:
+		require.NoError(t, <-written)
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("partial output write did not return before the test deadline")
+	}
+	require.NoError(t, h.mockStdinW.Close())
+	require.ErrorContains(t, h.waitServer(), `unexpected server output: "partial"`)
+}
+
+func TestHarnessCleanupStopsServer(t *testing.T) {
+	for _, blockedOn := range []string{"input", "output"} {
+		t.Run(blockedOn, func(t *testing.T) {
+			var h *testState
+			t.Run("session", func(t *testing.T) {
+				h = makeTestState(t)
+				h.startServer()
+				if blockedOn == "input" {
+					h.requireReadLineExact("VERSION 1")
+				} else {
+					h.requireWriteLine("GETCOST")
+				}
+			})
+			select {
+			case <-h.readerDone:
+			default:
+				t.Fatal("cleanup left the stdout reader running")
+			}
+			select {
+			case <-h.serverDone:
+			default:
+				t.Fatal("cleanup left the server running")
+			}
+		})
+	}
 }
 
 // git-annex only sends INITREMOTE when a remote is set up, so check the remote
@@ -1428,16 +1668,14 @@ func TestRemoteNameValidatedOnUse(t *testing.T) {
 			h.remotePrefix = "prefix"
 			h.preconfigureServer()
 
-			serverErrorChan := make(chan error, 1)
-			go func() { serverErrorChan <- h.server.run() }()
+			h.startServer()
 
 			h.requireReadLineExact("VERSION 1")
 			h.requireWriteLine(request.send)
 			line := h.requireReadLine()
-			require.NoError(t, h.mockStdinW.Close())
 
 			assert.True(t, strings.HasPrefix(line, request.want), line)
-			assert.ErrorContains(t, <-serverErrorChan, "remote name is not valid")
+			assert.ErrorContains(t, h.waitServer(), "remote name is not valid")
 		})
 	}
 }
@@ -1501,16 +1739,14 @@ func TestConnectionStringsRefusedOnUse(t *testing.T) {
 			h.remotePrefix = "prefix"
 			h.preconfigureServer()
 
-			serverErrorChan := make(chan error, 1)
-			go func() { serverErrorChan <- h.server.run() }()
+			h.startServer()
 
 			h.requireReadLineExact("VERSION 1")
 			h.requireWriteLine(request.send)
 			line := h.requireReadLine()
-			require.NoError(t, h.mockStdinW.Close())
 
 			assert.True(t, strings.HasPrefix(line, request.want), line)
-			assert.ErrorContains(t, <-serverErrorChan, "must be the name of a configured remote")
+			assert.ErrorContains(t, h.waitServer(), "must be the name of a configured remote")
 		})
 	}
 }
@@ -1545,21 +1781,9 @@ func TestGitAnnexFstestBackendCases(t *testing.T) {
 			handle.remoteName = remoteName
 			handle.remotePrefix = remotePath
 
-			serverErrorChan := make(chan error)
-
-			go func() {
-				// Run the gitannex server and send the result back to the
-				// goroutine associated with `t`. We can't use `require` here
-				// because it could call `t.FailNow()`, which says it must be
-				// called on the goroutine associated with the test.
-				serverErrorChan <- handle.server.run()
-			}()
-
-			testCase.testProtocolFunc(t, &handle)
-
-			serverError, ok := <-serverErrorChan
-			require.True(t, ok, "Should receive one error/nil from server")
-			require.Empty(t, serverErrorChan)
+			handle.startServer()
+			testCase.testProtocolFunc(t, handle)
+			serverError := handle.waitServer()
 
 			if testCase.expectedError == "" {
 				require.NoError(t, serverError)
