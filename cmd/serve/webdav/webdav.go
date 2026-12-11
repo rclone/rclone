@@ -405,10 +405,30 @@ func (rw *webdavRW) isSuccessfull() bool {
 	return rw.status == 0 || (rw.status >= 200 && rw.status <= 299)
 }
 
+type ocMtimeContextKey struct{}
+
+// parseOCMtime parses the X-OC-MTime header value as Unix seconds.
+func parseOCMtime(r *http.Request) (time.Time, bool) {
+	mh := r.Header.Get("X-OC-Mtime")
+	if mh == "" {
+		return time.Time{}, false
+	}
+	modtimeUnix, err := strconv.ParseInt(mh, 10, 64)
+	if err != nil {
+		fs.Errorf(nil, "Failed to parse modtime: %v", err)
+		return time.Time{}, false
+	}
+	return time.Unix(modtimeUnix, 0), true
+}
+
 func (w *WebDAV) postprocess(r *http.Request, remote string) {
 	// set modtime from requests, don't write to client because status is already written
 	switch r.Method {
-	case "COPY", "MOVE", "PUT":
+	case "COPY", "MOVE":
+		modTime, ok := parseOCMtime(r)
+		if !ok {
+			return
+		}
 		VFS, err := w.getVFS(r.Context())
 		if err != nil {
 			fs.Errorf(nil, "Failed to get VFS: %v", err)
@@ -422,17 +442,9 @@ func (w *WebDAV) postprocess(r *http.Request, remote string) {
 			return
 		}
 
-		mh := r.Header.Get("X-OC-Mtime")
-		if mh != "" {
-			modtimeUnix, err := strconv.ParseInt(mh, 10, 64)
-			if err == nil {
-				err = node.SetModTime(time.Unix(modtimeUnix, 0))
-				if err != nil {
-					fs.Errorf(nil, "Failed to set modtime: %v", err)
-				}
-			} else {
-				fs.Errorf(nil, "Failed to parse modtime: %v", err)
-			}
+		err = node.SetModTime(modTime)
+		if err != nil {
+			fs.Errorf(nil, "Failed to set modtime: %v", err)
 		}
 	}
 }
@@ -468,6 +480,13 @@ func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	// Remove when the above bug is fixed.
 	if (r.Method == "COPY" || r.Method == "MOVE") && r.Header.Get("Overwrite") == "" {
 		r.Header.Set("Overwrite", "T")
+	}
+	// Apply X-OC-MTime for PUT during Handle.Close so x/net/webdav computes
+	// the PUT response ETag from the updated modification time.
+	if r.Method == "PUT" {
+		if modTime, ok := parseOCMtime(r); ok {
+			r = r.WithContext(context.WithValue(r.Context(), ocMtimeContextKey{}, modTime))
+		}
 	}
 	// Add URL Prefix back to path since webdavhandler needs to
 	// return absolute references.
@@ -612,7 +631,13 @@ func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.F
 	if err != nil {
 		return nil, err
 	}
-	return Handle{Handle: f, w: w, ctx: ctx}, nil
+	var modTime time.Time
+	if flags&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0 {
+		if t, ok := ctx.Value(ocMtimeContextKey{}).(time.Time); ok {
+			modTime = t
+		}
+	}
+	return Handle{Handle: f, w: w, ctx: ctx, modTime: modTime}, nil
 }
 
 // RemoveAll removes a file or a directory and its contents
@@ -660,8 +685,24 @@ func (w *WebDAV) Stat(ctx context.Context, name string) (fi os.FileInfo, err err
 // Handle represents an open file
 type Handle struct {
 	vfs.Handle
-	w   *WebDAV
-	ctx context.Context
+	w       *WebDAV
+	ctx     context.Context
+	modTime time.Time
+}
+
+// Close closes the handle and applies any X-OC-MTime modtime from PUT
+// before x/net/webdav computes the response ETag.
+func (h Handle) Close() error {
+	err := h.Handle.Close()
+	if err != nil {
+		return err
+	}
+	if !h.modTime.IsZero() {
+		if setErr := h.Handle.Node().SetModTime(h.modTime); setErr != nil {
+			fs.Errorf(nil, "Failed to set modtime: %v", setErr)
+		}
+	}
+	return nil
 }
 
 // Readdir reads directory entries from the handle
