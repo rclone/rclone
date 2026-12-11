@@ -473,12 +473,12 @@ var ConfigOptionsInfo = Options{{
 }, {
 	Name:    "multi_thread_cutoff",
 	Default: SizeSuffix(256 * 1024 * 1024),
-	Help:    "Use multi-thread downloads for files above this size",
+	Help:    "Use multi-thread downloads / uploads for files above this size",
 	Groups:  "Copy",
 }, {
 	Name:    "multi_thread_streams",
 	Default: 4,
-	Help:    "Number of streams to use for multi-thread downloads",
+	Help:    "Number of streams to use for multi-thread downloads / uploads",
 	Groups:  "Copy",
 }, {
 	Name:    "multi_thread_write_buffer_size",
