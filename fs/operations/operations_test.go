@@ -2491,3 +2491,66 @@ func TestHashSumDownloadError(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoveExistingCopy(t *testing.T) {
+	for _, failRestore := range []bool{false, true} {
+		t.Run(fmt.Sprint(failRestore), func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			require.NoError(t, os.WriteFile(root+"/target", []byte("accepted writes"), 0600))
+			f, err := fs.NewFs(ctx, root)
+			require.NoError(t, err)
+			features := f.Features()
+			features.Move = nil
+			calls := 0
+			restoreErr := errors.New("restore rejected")
+			features.Copy = func(ctx context.Context, src fs.Object, name string) (fs.Object, error) {
+				calls++
+				if calls == 2 && failRestore {
+					return nil, restoreErr
+				}
+				in, err := src.Open(ctx)
+				if err != nil {
+					return nil, err
+				}
+				defer func() { assert.NoError(t, in.Close()) }()
+				info := object.NewStaticObjectInfo(name, src.ModTime(ctx), src.Size(), true, nil, f)
+				return f.Put(ctx, in, info)
+			}
+			cleanup, err := operations.RemoveExisting(ctx, f, "target", "rename")
+			require.NoError(t, err)
+			_, err = os.Stat(root + "/target")
+			require.True(t, os.IsNotExist(err))
+			moveErr := errors.New("move rejected")
+			err = moveErr
+			cleanup(&err)
+			require.ErrorIs(t, err, moveErr)
+			entries, listErr := os.ReadDir(root)
+			require.NoError(t, listErr)
+			require.Len(t, entries, 1)
+			if failRestore {
+				require.ErrorIs(t, err, restoreErr)
+				assert.Contains(t, entries[0].Name(), "target.")
+			} else {
+				assert.Equal(t, "target", entries[0].Name())
+			}
+			got, readErr := os.ReadFile(root + "/" + entries[0].Name())
+			require.NoError(t, readErr)
+			assert.Equal(t, "accepted writes", string(got))
+		})
+	}
+}
+
+func TestRemoveExistingLookupError(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(root+"/target", 0700))
+	f, err := fs.NewFs(ctx, root)
+	require.NoError(t, err)
+	_, lookupErr := f.NewObject(ctx, "target")
+	require.Error(t, lookupErr)
+	require.NotErrorIs(t, lookupErr, fs.ErrorObjectNotFound)
+	cleanup, err := operations.RemoveExisting(ctx, f, "target", "rename")
+	assert.Nil(t, cleanup)
+	assert.ErrorIs(t, err, lookupErr)
+}

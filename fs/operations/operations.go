@@ -1248,12 +1248,30 @@ func Delete(ctx context.Context, f fs.Fs) error {
 // there is an error or delete the existing file if not.
 func RemoveExisting(ctx context.Context, f fs.Fs, remote string, operation string) (cleanup func(*error), err error) {
 	existingObj, err := f.NewObject(ctx, remote)
-	if err != nil {
+	if errors.Is(err, fs.ErrorObjectNotFound) {
 		return func(*error) {}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: failed to find existing file: %w", operation, err)
 	}
 	doMove := f.Features().Move
 	if doMove == nil {
-		return nil, fmt.Errorf("%s: destination file exists already and can't rename", operation)
+		doCopy := f.Features().Copy
+		if doCopy == nil {
+			return nil, fmt.Errorf("%s: destination file exists already and can't rename", operation)
+		}
+		// Copy-only backends need the saved object until the copy has
+		// succeeded. Never remove the only remaining copy on failure.
+		doMove = func(ctx context.Context, src fs.Object, name string) (fs.Object, error) {
+			dst, err := doCopy(ctx, src, name)
+			if err != nil {
+				return nil, err
+			}
+			if err := src.Remove(ctx); err != nil {
+				return dst, fmt.Errorf("saved copy at %q; failed to remove %q: %w", name, src.Remote(), err)
+			}
+			return dst, nil
+		}
 	}
 
 	// Avoid making the leaf name longer if it's already lengthy to avoid
@@ -1266,6 +1284,15 @@ func RemoveExisting(ctx context.Context, f fs.Fs, remote string, operation strin
 		remoteSaved = remote + suffix
 	}
 
+	// A random name is unlikely to collide, but must never overwrite an
+	// unrelated object when preserving the destination.
+	if _, err := f.NewObject(ctx, remoteSaved); !errors.Is(err, fs.ErrorObjectNotFound) {
+		if err == nil {
+			return nil, fmt.Errorf("%s: temporary file %q already exists", operation, remoteSaved)
+		}
+		return nil, fmt.Errorf("%s: failed to check temporary file: %w", operation, err)
+	}
+
 	fs.DebugfCtx(ctx, existingObj, "%s: renaming existing object to %q before starting", operation, remoteSaved)
 	existingObj, err = doMove(ctx, existingObj, remoteSaved)
 	if err != nil {
@@ -1276,13 +1303,13 @@ func RemoveExisting(ctx context.Context, f fs.Fs, remote string, operation strin
 			fs.DebugfCtx(ctx, existingObj, "%s: removing renamed existing file after operation", operation)
 			err := existingObj.Remove(ctx)
 			if err != nil {
-				*perr = fmt.Errorf("%s: failed to remove renamed existing file: %w", operation, err)
+				*perr = fmt.Errorf("%s: failed to remove saved file %q: %w", operation, remoteSaved, err)
 			}
 		} else {
 			fs.DebugfCtx(ctx, existingObj, "%s: renaming existing back after failed operation", operation)
 			_, renameErr := doMove(ctx, existingObj, remote)
 			if renameErr != nil {
-				fs.ErrorfCtx(ctx, existingObj, "%s: failed to restore existing file after failed operation: %v", operation, renameErr)
+				*perr = errors.Join(*perr, fmt.Errorf("%s: failed to restore existing file from %q: %w", operation, remoteSaved, renameErr))
 			}
 		}
 	}, nil
