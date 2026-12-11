@@ -23,10 +23,10 @@ rclone.** Treat the rc port as you would an interactive login on the host.
 Any caller who can reach the API (and pass authentication, if it is enabled)
 can, among other things:
 
-- **Run OS commands** as the rclone user. `core/command` re-executes the rclone
-  binary with arbitrary arguments, and several backend options shell out to
+- **Run OS commands** as the rclone user. Several backend options shell out to
   programs, so even creating a remote with `config/create` can lead to command
-  execution.
+  execution. If `--rc-enable-command` is set, `core/command` re-executes the
+  rclone binary with arbitrary arguments.
 - **Read and write any file** reachable by the rclone process, by pointing
   `operations/*` or `sync/*` at a `local` remote (or via `--rc-files` /
   `--rc-serve`). Writing arbitrary files as the rclone user is itself a route to
@@ -186,6 +186,17 @@ Enable OpenMetrics/Prometheus compatible endpoint at `/metrics`.
 If more control over the metrics is desired (for example running it on a
 different port or with different auth) then endpoint can be enabled with
 the `--metrics-*` flags instead.
+
+Default Off.
+
+### --rc-enable-command
+
+Enable [core/command](#core-command), which runs rclone with any
+command and flags. This lets an rc caller do anything rclone can do
+as the user running it, regardless of other restrictions on the rc.
+
+This can only be set on the command line or in the environment, not
+over the rc.
 
 Default Off.
 
