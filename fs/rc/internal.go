@@ -593,6 +593,9 @@ func rcRunCommand(ctx context.Context, in Params) (out Params, err error) {
 	}
 
 	cmd := exec.CommandContext(ctx, ex, allArgs...)
+	if err := fs.CheckExec(cmd); err != nil {
+		return nil, err
+	}
 
 	if returnType == "COMBINED_OUTPUT" {
 		// Run the command and get the output for error and stdout combined.

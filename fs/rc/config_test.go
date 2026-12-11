@@ -211,3 +211,17 @@ func TestOptionsSet(t *testing.T) {
 	}
 
 }
+
+// options/set refuses Exec options however their field name is
+// spelt, as JSON matches field names with Unicode case folding
+func TestOptionsSetExecCaseFold(t *testing.T) {
+	ci := fs.GetConfig(context.Background())
+	require.False(t, ci.ExecDisable)
+	call := Calls.Get("options/set")
+	_, err := call.Fn(context.Background(), Params{
+		"main": Params{"ExecDiſable": true},
+	})
+	assert.ErrorContains(t, err, `"exec_disable" runs a program`)
+	assert.False(t, ci.ExecDisable)
+	ci.ExecDisable = false
+}

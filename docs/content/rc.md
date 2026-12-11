@@ -160,6 +160,16 @@ either directly or in `override.*` and `global.*` keys.
 Set them on the command line, in the environment or by editing the
 config file, for example with `rclone config`.
 
+These checks stop a value passed in an rc call from making rclone run
+a program. They don't protect against an rc caller which means harm:
+it can, for example, write files with the local backend, including
+the config file, or store a program in a remote's config indirectly,
+such as in a connection string in an alias remote. Programs in the
+config file are run whatever set them, including by an rc call which
+uses that remote. To limit which programs rclone runs, whatever set
+them, start it with [--exec-allow](/docs/#exec-allow) or
+[--exec-disable](/docs/#exec-disable).
+
 ### --rc-serve-no-modtime
 
 Set this flag to skip reading the modification time (can speed things up).

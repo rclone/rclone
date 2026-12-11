@@ -164,6 +164,20 @@ var ConfigOptionsInfo = Options{{
 	Groups:  "Config",
 	Exec:    true,
 }, {
+	Name:    "exec_disable",
+	Default: false,
+	Help:    "Refuse to run programs given by options, such as --metadata-mapper",
+	Groups:  "Config",
+	Global:  true,
+	Exec:    true,
+}, {
+	Name:    "exec_allow",
+	Default: []string{},
+	Help:    "Only run programs given by options whose path matches one of these globs",
+	Groups:  "Config",
+	Global:  true,
+	Exec:    true,
+}, {
 	Name:    "max_delete",
 	Default: int64(-1),
 	Help:    "When synchronizing, limit the number of deletes",
@@ -671,6 +685,8 @@ type ConfigInfo struct {
 	StatsFileNameLength        int               `config:"stats_file_name_length"`
 	AskPassword                bool              `config:"ask_password"`
 	PasswordCommand            SpaceSepList      `config:"password_command"`
+	ExecDisable                bool              `config:"exec_disable"`
+	ExecAllow                  []string          `config:"exec_allow"`
 	UseServerModTime           bool              `config:"use_server_modtime"`
 	MaxTransfer                SizeSuffix        `config:"max_transfer"`
 	MaxDuration                Duration          `config:"max_duration"`
@@ -759,6 +775,13 @@ func (ci *ConfigInfo) Check() error {
 	// If --dry-run or -i then use NOTICE as minimum log level
 	if (ci.DryRun || ci.Interactive) && ci.StatsLogLevel > LogLevelNotice {
 		ci.StatsLogLevel = LogLevelNotice
+	}
+
+	// Check --exec-allow
+	if len(ci.ExecAllow) > 0 {
+		if _, err := compileExecAllow(ci.ExecAllow); err != nil {
+			return err
+		}
 	}
 
 	// Check --compare-dest and --copy-dest
