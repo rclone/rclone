@@ -10,12 +10,15 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
@@ -512,6 +515,147 @@ func TestOpenRestoreFirstError(t *testing.T) {
 			_, err := o.Open(ctx)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), test.want)
+		})
+	}
+}
+
+const (
+	fooMD5    = "acbd18db4cc2f85cedef654fccc4a4d8" // of "foo"
+	fooMD5B64 = "rL0Y20zC+Fzt72VPzMSk2A=="         // fooMD5 in base64
+	barMD5    = "37b51d194a7513e45b56f6524f2d51f2" // of "bar"
+)
+
+// newMD5TestFs returns an s3 Fs with the given md5_metadata_keys and
+// md5_metadata_allow_hex settings plus any extra config
+func newMD5TestFs(t *testing.T, keys string, allowHex bool, extra string) *Fs {
+	config := ":s3,provider=Other,access_key_id=key,secret_access_key=secret,no_check_bucket" + extra
+	if keys != "" {
+		config += ",md5_metadata_keys='" + keys + "'"
+	}
+	if allowHex {
+		config += ",md5_metadata_allow_hex"
+	}
+	f, err := fs.NewFs(context.Background(), config+":bucket")
+	require.NoError(t, err)
+	return f.(*Fs)
+}
+
+func TestHashCustomMD5Metadata(t *testing.T) {
+	type meta = map[string]string
+	for _, test := range []struct {
+		name string
+		keys string
+		hex  bool
+		etag string
+		meta meta
+		want string
+	}{
+		{name: "default base64", meta: meta{"md5chksum": fooMD5B64}, want: fooMD5},
+		{name: "default rejects hex", meta: meta{"md5chksum": fooMD5}},
+		{name: "default ignores custom", meta: meta{"custom": fooMD5}},
+		{name: "configured rejects hex by default", keys: "custom", meta: meta{"custom": fooMD5}},
+		{name: "configured accepts hex", keys: "custom", hex: true, meta: meta{"custom": fooMD5}, want: fooMD5},
+		{name: "case insensitive", keys: "CUSTOM", hex: true, meta: meta{"Custom": strings.ToUpper(fooMD5)}, want: fooMD5},
+		{name: "prefix and spaces removed", keys: "md5chksum, X-Amz-Meta-custom", meta: meta{"custom": fooMD5B64}, want: fooMD5},
+		{name: "first wins", keys: "md5chksum,custom", meta: meta{"md5chksum": fooMD5B64, "custom": barMD5}, want: fooMD5},
+		{name: "reverse order", keys: "custom,md5chksum", hex: true, meta: meta{"md5chksum": fooMD5B64, "custom": barMD5}, want: barMD5},
+		{name: "invalid falls back", keys: "md5chksum,custom", hex: true, meta: meta{"md5chksum": "bad", "custom": fooMD5}, want: fooMD5},
+		{name: "wrong length falls back", keys: "md5chksum,custom", hex: true, meta: meta{"md5chksum": "YWJjZA==", "custom": fooMD5}, want: fooMD5},
+		{name: "missing falls back", keys: "md5chksum,custom", hex: true, meta: meta{"custom": fooMD5}, want: fooMD5},
+		{name: "valid metadata overrides etag", keys: "custom", hex: true, etag: barMD5, meta: meta{"custom": fooMD5}, want: fooMD5},
+		{name: "invalid metadata keeps etag", keys: "custom", etag: fooMD5, meta: meta{"custom": "bad"}, want: fooMD5},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Now()
+			o := &Object{fs: newMD5TestFs(t, test.keys, test.hex, ""), remote: "file"}
+			o.setMetaData(&s3.HeadObjectOutput{ETag: aws.String(test.etag), LastModified: &now, Metadata: test.meta})
+			got, err := o.Hash(context.Background(), hash.MD5)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, got)
+		})
+	}
+}
+
+func TestHashCustomMD5MetadataSingleHead(t *testing.T) {
+	var heads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/bucket" {
+			_, _ = fmt.Fprintf(w, `<ListBucketResult><Name>bucket</Name><IsTruncated>false</IsTruncated><Contents><Key>file</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"%s-2"</ETag><Size>3</Size></Contents></ListBucketResult>`, fooMD5)
+			return
+		}
+		if !assert.Equal(t, http.MethodHead, r.Method) || !assert.Equal(t, "/bucket/file", r.URL.Path) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		heads.Add(1)
+		w.Header().Set("ETag", `"`+fooMD5+`-2"`)
+		w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+		w.Header().Set("Content-Length", "3")
+		w.Header().Set("X-Amz-Meta-Alternate-Md5", fooMD5)
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	f, err := fs.NewFs(ctx, fmt.Sprintf(":s3,provider=Other,endpoint='%s',access_key_id=key,secret_access_key=secret,force_path_style,no_check_bucket,md5_metadata_keys=alternate-md5,md5_metadata_allow_hex:bucket", server.URL))
+	require.NoError(t, err)
+	for _, hashFirst := range []bool{false, true} {
+		entries, err := f.List(ctx, "")
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		o := entries[0].(fs.Object)
+		heads.Store(0)
+		if !hashFirst {
+			o.ModTime(ctx)
+		}
+		got, err := o.Hash(ctx, hash.MD5)
+		require.NoError(t, err)
+		assert.Equal(t, fooMD5, got)
+		if hashFirst {
+			o.ModTime(ctx)
+		}
+		assert.EqualValues(t, 1, heads.Load())
+	}
+}
+
+func TestUploadMD5Metadata(t *testing.T) {
+	ctx := context.Background()
+	src := object.NewStaticObjectInfo("file", time.Now(), 10, true, map[hash.Type]string{hash.MD5: fooMD5}, nil)
+	for _, test := range []struct {
+		name      string
+		keys      string
+		hex       bool
+		extra     string
+		multipart bool
+		notMD5    bool
+		want      string // metadata key the MD5 is written to, if any
+	}{
+		{name: "default multipart", multipart: true, want: "md5chksum"},
+		{name: "custom first", keys: "custom,md5chksum", multipart: true, want: "custom"},
+		{name: "empty and prefixed keys", keys: " , X-Amz-Meta-Custom", multipart: true, want: "custom"},
+		{name: "allow hex still writes base64", keys: "custom", hex: true, multipart: true, want: "custom"},
+		{name: "unusable etag", keys: "custom", notMD5: true, want: "custom"},
+		{name: "usable etag", keys: "custom"},
+		{name: "disabled", keys: "custom", extra: ",disable_checksum", multipart: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newMD5TestFs(t, test.keys, test.hex, test.extra)
+			f.etagIsNotMD5 = test.notMD5
+			if test.multipart {
+				f.opt.UploadCutoff = 1
+			}
+			o := &Object{fs: f, remote: "file"}
+			ui, err := o.prepareUpload(ctx, src, nil, false)
+			require.NoError(t, err)
+			for _, key := range []string{"custom", "md5chksum"} {
+				if key == test.want {
+					assert.Equal(t, fooMD5B64, ui.req.Metadata[key])
+				} else {
+					assert.NotContains(t, ui.req.Metadata, key)
+				}
+			}
+			if !test.multipart {
+				assert.Equal(t, fooMD5B64, aws.ToString(ui.req.ContentMD5))
+			}
 		})
 	}
 }
