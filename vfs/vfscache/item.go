@@ -71,6 +71,19 @@ type Item struct {
 	beingReset      bool                     // cache cleaner is resetting the cache file, access not allowed
 	graceTimer      *time.Timer              // timer for delayed close after grace period
 	closing         chan struct{}            // non-nil while a grace-period close is tearing the handle down, closed when done
+	displaced       bool                     // set when another item was renamed over this one; the cache file and metadata at this item's name no longer belong to it
+}
+
+// errItemDisplaced is returned when using an Item whose cache file and
+// metadata were replaced by another item renamed over its name
+var errItemDisplaced = errors.New("vfs cache: item displaced by rename")
+
+// displace marks the item as displaced by a rename so it no longer
+// touches the cache file and metadata at its name
+func (item *Item) displace() {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	item.displaced = true
 }
 
 // Info is persisted to backing store
@@ -330,6 +343,10 @@ func (item *Item) Truncate(size int64) (err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
 
+	if item.displaced {
+		return errItemDisplaced
+	}
+
 	if item.fd == nil {
 		return errors.New("vfs cache item truncate: internal error: didn't Open file")
 	}
@@ -525,6 +542,10 @@ func (item *Item) open(o fs.Object) (err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
 
+	if item.displaced {
+		return errItemDisplaced
+	}
+
 	// Wait for any in-progress grace-period close to finish so we start
 	// from a fully closed item rather than racing the fd teardown.
 	for item.closing != nil {
@@ -641,6 +662,12 @@ func unlockMutexForCall(mu *sync.Mutex, f func()) {
 // Call with lock held
 func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	// defer log.Trace(item.name, "item=%p", item)("err=%v", &err)
+
+	if item.displaced {
+		// The content of the item renamed over this one takes precedence
+		fs.Infof(item.name, "vfs cache: not storing item displaced by rename")
+		return nil
+	}
 
 	// Transfer the temp file to the remote
 	cacheObj, err := item.c.fcache.NewObject(ctx, item.name)
@@ -1397,6 +1424,10 @@ func (item *Item) ReadAt(b []byte, off int64) (n int, err error) {
 // ReadAt bytes from the file at off
 func (item *Item) readAt(b []byte, off int64) (n int, err error) {
 	item.mu.Lock()
+	if item.displaced {
+		item.mu.Unlock()
+		return 0, errItemDisplaced
+	}
 	if item.fd == nil {
 		item.mu.Unlock()
 		return 0, errors.New("vfs cache item ReadAt: internal error: didn't Open file")
@@ -1432,6 +1463,10 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 	item.preAccess()
 	defer item.postAccess()
 	item.mu.Lock()
+	if item.displaced {
+		item.mu.Unlock()
+		return 0, errItemDisplaced
+	}
 	if item.fd == nil {
 		item.mu.Unlock()
 		return 0, errors.New("vfs cache item WriteAt: internal error: didn't Open file")
