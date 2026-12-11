@@ -477,6 +477,21 @@ func configAll(ctx context.Context, name string, m configmap.Mapper, ri *RegInfo
 	return nil, fmt.Errorf("internal error: bad state %q", state)
 }
 
+// ConfigAllOption returns the option which the Result will be stored
+// in if state is a "*all-set" state from ConfigAll, or nil otherwise.
+func ConfigAllOption(ri *RegInfo, state string) *Option {
+	stateParams, action := StatePop(state)
+	if action != "*all-set" {
+		return nil
+	}
+	_, stateNumber := StatePop(stateParams)
+	optionNumber, err := strconv.Atoi(stateNumber)
+	if err != nil || optionNumber < 0 || optionNumber >= len(ri.Options) {
+		return nil
+	}
+	return &ri.Options[optionNumber]
+}
+
 // redactDumpAuthWarnOnce makes sure the --dump auth warning is only shown once
 var redactDumpAuthWarnOnce sync.Once
 

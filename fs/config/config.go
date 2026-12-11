@@ -636,6 +636,18 @@ func updateRemote(ctx context.Context, name string, keyValues rc.Params, opt Upd
 		if in.State == "" && opt.All {
 			in.State = fs.ConfigAll
 		}
+		// A password answered with --continue is passed in the clear,
+		// so obscure it as the interactive config does, unless it is
+		// blank or the current value which is offered as the default
+		if option := fs.ConfigAllOption(ri, in.State); option != nil && in.Result != "" {
+			current, _ := m.Get(option.Name)
+			if _, ok := needsObscure[option.Name]; ok && in.Result != current {
+				in.Result, err = obscure.Obscure(in.Result)
+				if err != nil {
+					return nil, fmt.Errorf("update remote: obscure failed: %w", err)
+				}
+			}
+		}
 		out, err = fs.BackendConfig(ctx, name, m, ri, choices, in)
 	}
 	if err != nil {
