@@ -9,12 +9,14 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 func TestShellEscapeUnix(t *testing.T) {
@@ -296,7 +299,8 @@ func TestParseHostKeysField(t *testing.T) {
 		require.NoError(t, err)
 		signer, err := ssh.NewSignerFromKey(priv)
 		require.NoError(t, err)
-		cert := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.HostCert, ValidBefore: ssh.CertTimeInfinity}
+		// x/crypto v0.61.0 rejects a certificate with no principals.
+		cert := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.HostCert, ValidPrincipals: []string{"host.example"}, ValidBefore: ssh.CertTimeInfinity}
 		require.NoError(t, cert.SignCert(rand.Reader, signer))
 		entry := cert.Type() + " " + base64.StdEncoding.EncodeToString(cert.Marshal())
 		_, err = parseHostKeysField(fs.CommaSepList{entry})
@@ -594,6 +598,83 @@ func TestNewFsHostKeysPrecedence(t *testing.T) {
 		_, err := NewFs(ctx, "test", "", m)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "host_keys")
+	})
+}
+
+// TestNewFsKnownHostsUnknownKeyAlgorithm checks that a known_hosts line
+// with a key type x/crypto/ssh does not know does not stop the file
+// loading (see #10576), and that the lines which can be parsed are still
+// enforced.
+func TestNewFsKnownHostsUnknownKeyAlgorithm(t *testing.T) {
+	newKey := func() ssh.Signer {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		require.NoError(t, err)
+		signer, err := ssh.NewSignerFromKey(priv)
+		require.NoError(t, err)
+		return signer
+	}
+	serverKey := newKey()
+
+	// An SSH server that presents serverKey and rejects every login, so
+	// NewFs gets as far as the host key check and then fails to log in.
+	srvConfig := &ssh.ServerConfig{
+		PasswordCallback: func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
+			return nil, errors.New("login refused")
+		},
+	}
+	srvConfig.AddHostKey(serverKey)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				if sc, _, _, err := ssh.NewServerConn(c, srvConfig); err == nil {
+					_ = sc.Close()
+				}
+			}()
+		}
+	}()
+	addr := ln.Addr().(*net.TCPAddr)
+
+	const algo = "ssh-future-algo@example.invalid"
+	blob := append([]byte{0, 0, 0, byte(len(algo))}, algo...)
+	blob = append(blob, 1, 2, 3, 4)
+	unknownLine := "other.example " + algo + " " + base64.StdEncoding.EncodeToString(blob) + "\n"
+
+	newFs := func(t *testing.T, hostEntryKey ssh.PublicKey) error {
+		knownHosts := filepath.Join(t.TempDir(), "known_hosts")
+		lines := unknownLine + knownhosts.Line([]string{knownhosts.Normalize(addr.String())}, hostEntryKey) + "\n"
+		require.NoError(t, os.WriteFile(knownHosts, []byte(lines), 0o600))
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.LowLevelRetries = 1
+		m := configmap.Simple{
+			"host":             addr.IP.String(),
+			"port":             strconv.Itoa(addr.Port),
+			"user":             "testuser",
+			"pass":             obscure.MustObscure("testpass"),
+			"known_hosts_file": knownHosts,
+		}
+		_, err := NewFs(ctx, "test", "", m)
+		require.Error(t, err)
+		return err
+	}
+
+	t.Run("matching key is accepted", func(t *testing.T) {
+		// The host key check passes, so the failure is the refused login.
+		err := newFs(t, serverKey.PublicKey())
+		assert.NotContains(t, err.Error(), "known_hosts")
+		assert.NotContains(t, err.Error(), "key mismatch")
+		assert.Contains(t, err.Error(), "unable to authenticate")
+	})
+	t.Run("mismatched key is still rejected", func(t *testing.T) {
+		err := newFs(t, newKey().PublicKey())
+		assert.Contains(t, err.Error(), "key mismatch")
 	})
 }
 
