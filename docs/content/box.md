@@ -124,6 +124,28 @@ Once you have done this, you can setup your Enterprise Box account
 using the same procedure detailed above, using the password you
 have just set.
 
+### Client Credentials Grant
+
+Rclone can authenticate as a Box app which uses the
+[Client Credentials Grant](https://developer.box.com/guides/authentication/client-credentials/).
+Set `client_id` and `client_secret` to those of your app, set
+`client_credentials` to `true` and set `box_subject_id` to the ID of
+the enterprise or user to act as. Set `box_sub_type` to `enterprise`
+to act as the app's service account, or to `user` to act as a managed
+user.
+
+For example:
+
+```ini
+[box]
+type = box
+client_id = XXX
+client_secret = XXX
+client_credentials = true
+box_sub_type = enterprise
+box_subject_id = 12345678
+```
+
 ### Invalid refresh token
 
 According to the [box docs](https://developer.box.com/guides/authentication/tokens/refresh/):

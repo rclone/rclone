@@ -102,7 +102,7 @@ func init() {
 				// Else, if not using an access token, use oauth2
 			} else if boxAccessToken == "" || !boxAccessTokenOk {
 				return oauthutil.ConfigOut("", &oauthutil.Options{
-					OAuth2Config: oauthConfig,
+					OAuth2Config: getOAuthConfig(m),
 				})
 			}
 			return nil, nil
@@ -135,6 +135,22 @@ func init() {
 				Value: "enterprise",
 				Help:  "Rclone should act on behalf of a service account.",
 			}},
+		}, {
+			Name: "box_subject_id",
+			Help: `Box subject ID for the client credentials flow.
+
+Set this with client_credentials to authenticate using a Box Client
+Credentials Grant app. If box_sub_type is "enterprise" this is the
+enterprise ID, and if it is "user" this is the user ID.
+
+This is ignored unless client_credentials is true. It is also ignored
+if box_config_file (or config_credentials) is set, as JWT
+authentication is used instead.
+
+See: https://developer.box.com/guides/authentication/client-credentials/
+`,
+			Advanced:  true,
+			Sensitive: true,
 		}, {
 			Name:     "upload_cutoff",
 			Help:     "Cutoff for switching to multipart upload (>= 50 MiB).",
@@ -189,6 +205,28 @@ See: https://developer.box.com/guides/authentication/jwt/as-user/
 				encoder.EncodeInvalidUtf8),
 		}}...),
 	})
+}
+
+// getOAuthConfig returns the OAuth config for the remote.
+//
+// Box rejects client credentials token requests which don't say which
+// enterprise or user to act as, so if box_subject_id is set this is
+// sent along with box_sub_type.
+func getOAuthConfig(m configmap.Mapper) *oauthutil.Config {
+	subjectID, _ := m.Get("box_subject_id")
+	if subjectID == "" {
+		return oauthConfig
+	}
+	subjectType, _ := m.Get("box_sub_type")
+	if subjectType == "" {
+		subjectType = "user"
+	}
+	conf := *oauthConfig
+	conf.EndpointParams = url.Values{
+		"box_subject_type": {subjectType},
+		"box_subject_id":   {subjectID},
+	}
+	return &conf
 }
 
 func usesJWTAuth(m configmap.Mapper) bool {
@@ -472,7 +510,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	var ts *oauthutil.TokenSource
 	// If not using an accessToken, create an oauth client and tokensource
 	if opt.AccessToken == "" {
-		client, ts, err = oauthutil.NewClient(ctx, name, m, oauthConfig)
+		client, ts, err = oauthutil.NewClient(ctx, name, m, getOAuthConfig(m))
 		if err != nil {
 			return nil, fmt.Errorf("failed to configure Box: %w", err)
 		}
