@@ -897,6 +897,29 @@ func (s *syncCopyMove) run() error {
 	return s.currentError()
 }
 
+// SrcListError records that listing the source directory dir failed.
+// Destination-only entries for that directory are not reported, so
+// when deleting, the sync still records ErrorNotDeleting as when
+// DstOnly would have refused to delete after an error. When directory
+// modtimes are applied after the sync, the failed directory is removed
+// from modifiedDirs so its destination modtime is left unchanged.
+// When they are applied during Match instead, that path never records
+// the directory here, so there is nothing to clear.
+func (s *syncCopyMove) SrcListError(dir string) {
+	if s.deleteMode != fs.DeleteModeOff && !s.ci.IgnoreErrors {
+		s.notDeleting.Do(func() {
+			fs.ErrorfCtx(s.ctx, s.fdst, "%v", fs.ErrorNotDeleting)
+			s.processError(fs.ErrorNotDeleting)
+		})
+	}
+	if !s.setDirModTime || !s.setDirModTimeAfter {
+		return
+	}
+	s.setDirModTimeMu.Lock()
+	delete(s.modifiedDirs, dir)
+	s.setDirModTimeMu.Unlock()
+}
+
 // DstOnly have an object which is in the destination only
 func (s *syncCopyMove) DstOnly(dst fs.DirEntry) (recurse bool) {
 	if s.deleteMode == fs.DeleteModeOff {

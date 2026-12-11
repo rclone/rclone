@@ -724,7 +724,8 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		err = fmt.Errorf("failed to open directory %q: %w", dir, err)
 		fs.Errorf(dir, "%v", err)
 		if isPerm {
-			_ = accounting.Stats(ctx).Error(fserrors.NoRetryError(err))
+			// Noted as well as counted, so callers can tell this from an empty directory.
+			_ = accounting.RecordListError(ctx, fserrors.NoRetryError(err))
 			err = nil // ignore error but fail sync
 		}
 		return nil, err
