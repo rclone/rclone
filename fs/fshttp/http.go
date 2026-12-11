@@ -7,6 +7,7 @@ import (
 	"crypto"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/lib/cache"
 	"github.com/rclone/rclone/lib/rest"
 	"github.com/rclone/rclone/lib/structs"
 	"github.com/youmark/pkcs8"
@@ -217,11 +219,42 @@ func LoadKeyPair(certFile, keyFile, password string) (cert tls.Certificate, err 
 	return cert, nil
 }
 
+// sharedTransport is an http.Transport which callers with the same
+// config share, so they share its connections.
+type sharedTransport struct {
+	*http.Transport
+	tlsErr error
+	// Mutex for serializing attempts at reloading the certificates
+	reloadMutex sync.Mutex
+}
+
+// transports holds a sharedTransport for each config
+var transports = cache.New()
+
 // NewTransportCustom returns an http.RoundTripper with the correct timeouts.
 // The customize function is called if set to give the caller an opportunity to
 // customize any defaults in the Transport.
+//
+// Without customize, the underlying http.Transport and its connections
+// are shared with other callers whose config is the same.
 func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *Transport {
 	ci := fs.GetConfig(ctx)
+	if customize == nil {
+		if key, err := json.Marshal(ci); err == nil {
+			shared, _ := transports.Get(string(key), func(string) (any, bool, error) {
+				// Don't cache a TLS error so fixing the files fixes it
+				s := newSharedTransport(ctx, ci, nil)
+				return s, false, s.tlsErr
+			})
+			return newTransport(ci, shared.(*sharedTransport))
+		}
+	}
+	return newTransport(ci, newSharedTransport(ctx, ci, customize))
+}
+
+// newSharedTransport makes the http.Transport for ci, calling
+// customize on it if set.
+func newSharedTransport(ctx context.Context, ci *fs.ConfigInfo, customize func(*http.Transport)) *sharedTransport {
 	// Start with a sensible set of defaults then override.
 	// This also means we get new stuff when it gets added to go
 	t := new(http.Transport)
@@ -256,9 +289,8 @@ func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *T
 	t.TLSClientConfig.RootCAs = rootCAs
 
 	t.DisableCompression = ci.NoGzip
-	t.DialContext = func(reqCtx context.Context, network, addr string) (net.Conn, error) {
-		return NewDialer(ctx).DialContext(reqCtx, network, addr)
-	}
+	dialer := NewDialer(ctx)
+	t.DialContext = dialer.DialContext
 	t.IdleConnTimeout = 60 * time.Second
 	t.ExpectContinueTimeout = time.Duration(ci.ExpectContinueTimeout)
 
@@ -278,12 +310,11 @@ func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *T
 		customize(t)
 	}
 
-	// Wrap that http.Transport in our own transport
-	tr := newTransport(ci, t)
+	shared := &sharedTransport{Transport: t}
 	if tlsErr != nil {
-		tr.err = fserrors.FatalError(tlsErr)
+		shared.tlsErr = fserrors.FatalError(tlsErr)
 	}
-	return tr
+	return shared
 }
 
 // loadTLS returns the client certificates and the CA certificate pool
@@ -372,21 +403,23 @@ type Transport struct {
 	headers       []*fs.HTTPOption
 	metrics       *Metrics
 	// Mutex for serializing attempts at reloading the certificates
-	reloadMutex sync.Mutex
+	reloadMutex *sync.Mutex
 	// If set, every request returns this error
 	err error
 }
 
-// newTransport wraps the http.Transport passed in and logs all
+// newTransport wraps the shared transport passed in and logs all
 // roundtrips including the body if logBody is set.
-func newTransport(ci *fs.ConfigInfo, transport *http.Transport) *Transport {
+func newTransport(ci *fs.ConfigInfo, shared *sharedTransport) *Transport {
 	return &Transport{
-		Transport: transport,
-		ci:        ci,
-		dump:      ci.Dump,
-		userAgent: ci.UserAgent,
-		headers:   ci.Headers,
-		metrics:   DefaultMetrics,
+		Transport:   shared.Transport,
+		reloadMutex: &shared.reloadMutex,
+		err:         shared.tlsErr,
+		ci:          ci,
+		dump:        ci.Dump,
+		userAgent:   ci.UserAgent,
+		headers:     ci.Headers,
+		metrics:     DefaultMetrics,
 	}
 }
 

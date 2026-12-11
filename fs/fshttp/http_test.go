@@ -263,6 +263,15 @@ func TestTransportTLSErrors(t *testing.T) {
 		ci.ClientCert, ci.ClientKey = certFile, write("key.pem", keyPEM)
 		assert.NoError(t, CheckTLS(ctx))
 	})
+
+	// A transport with a TLS error isn't kept, so fixing the file fixes it
+	t.Run("Fixed", func(t *testing.T) {
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.CaCert = []string{filepath.Join(dir, "later.pem")}
+		assert.Error(t, NewTransport(ctx).err)
+		write("later.pem", certPEM)
+		assert.NoError(t, NewTransport(ctx).err)
+	})
 }
 
 // A client certificate which can't be reloaded when it expires gives
@@ -305,6 +314,33 @@ func TestNewTransportUsesContext(t *testing.T) {
 	t2 := NewTransport(ctx2)
 	assert.True(t, t1.TLSClientConfig.InsecureSkipVerify)
 	assert.False(t, t2.TLSClientConfig.InsecureSkipVerify)
+}
+
+// Transports made from the same config share their connections, but
+// not their request filters
+func TestNewTransportShared(t *testing.T) {
+	ctx := context.Background()
+	ctx1, ci1 := fs.AddConfig(ctx)
+	ci1.UserAgent = "TestNewTransportShared"
+	ctx2, ci2 := fs.AddConfig(ctx1)
+	ci2.Timeout = fs.Duration(123 * time.Second)
+
+	t1 := NewTransport(ctx1)
+	t1again := NewClient(ctx1).Transport.(*Transport)
+	t2 := NewTransport(ctx2)
+	custom := NewTransportCustom(ctx1, func(*http.Transport) {})
+
+	assert.Same(t, t1.Transport, t1again.Transport)
+	assert.NotSame(t, t1.Transport, t2.Transport)
+	assert.NotSame(t, t1.Transport, custom.Transport)
+
+	t1.SetRequestFilter(func(req *http.Request) {})
+	assert.NotNil(t, t1.filterRequest)
+	assert.Nil(t, t1again.filterRequest)
+
+	// Changing the config gives a new transport
+	ci1.ConnectTimeout = fs.Duration(7 * time.Second)
+	assert.NotSame(t, t1.Transport, NewTransport(ctx1).Transport)
 }
 
 func TestLoadKeyPair(t *testing.T) {
