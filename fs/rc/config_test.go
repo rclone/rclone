@@ -190,4 +190,24 @@ func TestOptionsSet(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to write options")
 
+	// options which run a program are refused, and nothing is set
+	execOptions := struct {
+		Command string
+	}{}
+	fs.RegisterGlobalOptions(fs.OptionsInfo{Name: "exectest", Opt: &execOptions, Options: fs.Options{{
+		Name:    "command",
+		Default: "",
+		Exec:    true,
+	}}})
+	for _, key := range []string{"Command", "command"} {
+		in = Params{
+			"potato":   Params{"Int": 99},
+			"exectest": Params{key: "sh"},
+		}
+		_, err = call.Fn(context.Background(), in)
+		assert.ErrorContains(t, err, `"command" runs a program so can't be set with options/set`)
+		assert.Equal(t, "", execOptions.Command)
+		assert.NotEqual(t, 99, testOptions.Int)
+	}
+
 }

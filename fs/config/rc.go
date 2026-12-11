@@ -201,6 +201,8 @@ func init() {
 - name - name of remote
 - parameters - a map of \{ "key": "value" \} pairs
 ` + extraHelp + `
+Options which run a program, marked Exec in options/info, can't be
+set this way.
 
 See the [config ` + name + `](/commands/rclone_config_` + name + `/) command for more information on the above.`,
 		})

@@ -397,6 +397,50 @@ func (o *Option) Copy() *Option {
 	return copy
 }
 
+// OptionSource is a place an option can be set from which isn't
+// trusted with every option.
+//
+// The command line, the environment and the config file are trusted
+// with every option so aren't listed.
+type OptionSource int
+
+// Places an option can be set from
+const (
+	OptionSourceRCConfig     OptionSource = iota // _config or flat parameters of an rc call
+	OptionSourceRCOptionsSet                     // the rc options/set call
+	OptionSourceRCRemote                         // a connection string or override key in a remote used by an rc call
+	OptionSourceRCConfigFile                     // config/create, config/update or config/password over the rc
+)
+
+// String describes where the option is set
+func (source OptionSource) String() string {
+	switch source {
+	case OptionSourceRCConfig:
+		return "per call over the rc"
+	case OptionSourceRCOptionsSet:
+		return "with options/set"
+	case OptionSourceRCRemote:
+		return "in a remote name used over the rc"
+	case OptionSourceRCConfigFile:
+		return "in the config file over the rc"
+	}
+	return fmt.Sprintf("OptionSource(%d)", int(source))
+}
+
+// CheckSource returns an error if the option can't be set from source.
+//
+// An option marked Exec can't be set from any of them, and one marked
+// Global can't be set per call.
+func (o *Option) CheckSource(source OptionSource) error {
+	if o.Exec {
+		return fmt.Errorf("option %q runs a program so can't be set %v: set it on the command line, in the environment or in the config file", o.Name, source)
+	}
+	if o.Global && source == OptionSourceRCConfig {
+		return fmt.Errorf("option %q only takes effect globally so can't be set per call: use options/set to set it", o.Name)
+	}
+	return nil
+}
+
 // OptionExamples is a slice of examples
 type OptionExamples []OptionExample
 

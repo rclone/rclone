@@ -160,6 +160,10 @@ Only supply the options you wish to change.  If an option is unknown
 it will be silently ignored.  Not all options will have an effect when
 changed like this.
 
+Options marked Exec in options/info, which are programs rclone runs,
+can't be set with this call, and it returns an error without changing
+any options.
+
 For example:
 
 This sets DEBUG level logs (-vv) (these can be set by number or string)
@@ -180,6 +184,25 @@ And this sets NOTICE level logs (normal without -v)
 
 // Set an option in an option block
 func rcOptionsSet(ctx context.Context, in Params) (out Params, err error) {
+	// Check every block before setting any of them
+	for name, options := range in {
+		opt, ok := fs.OptionsRegistry[name]
+		if !ok {
+			return nil, fmt.Errorf("unknown option block %q", name)
+		}
+		var values map[string]any
+		if Reshape(&values, options) != nil {
+			continue // Reshape below reports the error
+		}
+		keys := make([]string, 0, len(values))
+		for key := range values {
+			keys = append(keys, key)
+		}
+		err := checkSource(opt.Options, opt.Opt, keys, true, fs.OptionSourceRCOptionsSet)
+		if err != nil {
+			return nil, fmt.Errorf("can't set options in block %q: %w", name, err)
+		}
+	}
 	for name, options := range in {
 		opt, ok := fs.OptionsRegistry[name]
 		if !ok {

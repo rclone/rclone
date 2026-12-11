@@ -463,6 +463,12 @@ func configAll(ctx context.Context, name string, m configmap.Mapper, ri *RegInfo
 		// if the default is blank
 		currentValue, _ := m.Get(option.Name)
 		if currentValue != in.Result {
+			// Only refuse a change so the rc can step past the question
+			if IsRCRequest(ctx) {
+				if err := option.CheckSource(OptionSourceRCConfigFile); err != nil {
+					return nil, err
+				}
+			}
 			m.Set(option.Name, in.Result)
 		}
 		// Find the next question

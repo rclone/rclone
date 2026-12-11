@@ -131,7 +131,7 @@ func TestCheckParamsUsed(t *testing.T) {
 func TestOptionsDontChangeParent(t *testing.T) {
 	newParent := func(t *testing.T) (context.Context, *fs.ConfigInfo, *filter.Filter) {
 		ctx, ci := fs.AddConfig(context.Background())
-		ci.MetadataMapper = fs.SpaceSepList{"mapper", "arg"}
+		ci.DisableFeatures = []string{"mapper", "arg"}
 		ci.CaCert = append(make([]string, 0, 4), "ca")
 		ci.Headers = []*fs.HTTPOption{{Key: "X-Orig", Value: "1"}}
 		opt := filter.Opt
@@ -143,14 +143,14 @@ func TestOptionsDontChangeParent(t *testing.T) {
 	}
 	for _, test := range []struct{ name, in string }{
 		{"Nested", `{
-			"_config": {"MetadataMapper": ["evil", "x"], "CaCert": ["evil", "evil2"], "Headers": [{"Key": "X-Evil", "Value": "2"}]},
+			"_config": {"DisableFeatures": ["evil", "x"], "CaCert": ["evil", "evil2"], "Headers": [{"Key": "X-Evil", "Value": "2"}]},
 			"_filter": {"ExcludeRule": ["evil"], "MetaRules": {"ExcludeRule": ["meta=evil"]}}
 		}`},
 		{"NestedString", `{
-			"_config": "{\"MetadataMapper\": [\"evil\", \"x\"], \"Headers\": [{\"Key\": \"X-Evil\"}]}",
+			"_config": "{\"DisableFeatures\": [\"evil\", \"x\"], \"Headers\": [{\"Key\": \"X-Evil\"}]}",
 			"_filter": "{\"ExcludeRule\": [\"evil\"], \"MetaRules\": {\"ExcludeRule\": [\"meta=evil\"]}}"
 		}`},
-		{"Flat", `{"metadata_mapper": "evil x", "exclude": ["evil"], "metadata_exclude": ["meta=evil"]}`},
+		{"Flat", `{"disable": "evil,x", "exclude": ["evil"], "metadata_exclude": ["meta=evil"]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, ci, fi := newParent(t)
@@ -162,13 +162,13 @@ func TestOptionsDontChangeParent(t *testing.T) {
 			require.NoError(t, err)
 
 			// Check the options were set in the call
-			assert.Equal(t, fs.SpaceSepList{"evil", "x"}, fs.GetConfig(newCtx).MetadataMapper)
+			assert.Equal(t, []string{"evil", "x"}, fs.GetConfig(newCtx).DisableFeatures)
 			newFilter := filter.GetConfig(newCtx)
 			assert.Equal(t, []string{"evil"}, newFilter.Opt.ExcludeRule)
 			assert.Equal(t, []string{"meta=evil"}, newFilter.Opt.MetaRules.ExcludeRule)
 
 			// Check the parent is unchanged
-			assert.Equal(t, fs.SpaceSepList{"mapper", "arg"}, ci.MetadataMapper)
+			assert.Equal(t, []string{"mapper", "arg"}, ci.DisableFeatures)
 			assert.Equal(t, []string{"ca", "", "", ""}, ci.CaCert[:4])
 			assert.Equal(t, []*fs.HTTPOption{{Key: "X-Orig", Value: "1"}}, ci.Headers)
 			assert.Equal(t, []string{"orig"}, fi.Opt.ExcludeRule)
@@ -194,4 +194,59 @@ func TestAddConfigCheck(t *testing.T) {
 
 	_, err := AddConfig(context.Background(), Params{"_config": Params{"CompareDest": []string{"a:"}, "CopyDest": []string{"b:"}}})
 	assert.ErrorContains(t, err, "compare-dest")
+}
+
+// AddConfig must refuse options which only take effect globally or
+// which run a program, whether in _config or as flat parameters.
+func TestAddConfigRefused(t *testing.T) {
+	for _, test := range []struct {
+		in   Params
+		want string
+	}{
+		{Params{"_config": Params{"BwLimit": "1M"}}, `"bwlimit" only takes effect globally`},
+		{Params{"_config": Params{"bwlimit": "1M"}}, `"bwlimit" only takes effect globally`},
+		{Params{"_config": `{"TPSLimit": 10}`}, `"tpslimit" only takes effect globally`},
+		{Params{"tpslimit": 10}, `"tpslimit" only takes effect globally`},
+		{Params{"_config": Params{"MetadataMapper": []string{"sh"}}}, `"metadata_mapper" runs a program`},
+		{Params{"password_command": "sh"}, `"password_command" runs a program`},
+		{Params{"_config": Params{"PaſswordCommand": []string{"sh"}}}, `"password_command" runs a program`},
+	} {
+		_, err := AddConfig(context.Background(), test.in)
+		assert.ErrorContains(t, err, test.want, test.in)
+	}
+
+	// Other options are still allowed
+	ctx, err := AddConfig(context.Background(), Params{"_config": Params{"Transfers": 7}, "checkers": 9})
+	require.NoError(t, err)
+	assert.Equal(t, 7, fs.GetConfig(ctx).Transfers)
+	assert.Equal(t, 9, fs.GetConfig(ctx).Checkers)
+}
+
+// ParseOptions must refuse options which run a program in any option
+// block registered for the struct it parses into.
+func TestParseOptionsRefusesExec(t *testing.T) {
+	defer clearOptionBlock()()
+	opt := struct {
+		Command string
+		Other   string
+	}{}
+	fs.RegisterGlobalOptions(fs.OptionsInfo{Name: "exectest", Opt: &opt, Options: fs.Options{{
+		Name:    "command",
+		Default: "",
+		Exec:    true,
+	}, {
+		Name:    "other",
+		Default: "",
+	}}})
+	for _, in := range []Params{
+		{"block": Params{"Command": "sh"}},
+		{"block": Params{"command": "sh"}},
+		{"command": "sh"},
+	} {
+		err := ParseOptions(in, "block", &opt)
+		assert.ErrorContains(t, err, `"command" runs a program`, in)
+		assert.Equal(t, "", opt.Command)
+	}
+	require.NoError(t, ParseOptions(Params{"block": Params{"Other": "x"}, "other": "y"}, "block", &opt))
+	assert.Equal(t, "x", opt.Other)
 }

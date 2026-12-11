@@ -373,3 +373,31 @@ func TestRegisterOverview(t *testing.T) {
 		require.Equal(t, expected, info.Overview)
 	})
 }
+
+func TestOptionCheckSource(t *testing.T) {
+	normal := &Option{Name: "normal"}
+	global := &Option{Name: "global", Global: true}
+	exec := &Option{Name: "exec", Exec: true}
+	for _, test := range []struct {
+		opt    *Option
+		source OptionSource
+		want   string
+	}{
+		{normal, OptionSourceRCConfig, ""},
+		{normal, OptionSourceRCOptionsSet, ""},
+		{normal, OptionSourceRCRemote, ""},
+		{global, OptionSourceRCConfig, "use options/set"},
+		{global, OptionSourceRCOptionsSet, ""},
+		{global, OptionSourceRCRemote, ""},
+		{exec, OptionSourceRCConfig, `"exec" runs a program so can't be set per call over the rc`},
+		{exec, OptionSourceRCOptionsSet, "with options/set"},
+		{exec, OptionSourceRCRemote, "in a remote name used over the rc"},
+	} {
+		err := test.opt.CheckSource(test.source)
+		if test.want == "" {
+			assert.NoError(t, err, test.opt.Name, test.source)
+		} else {
+			assert.ErrorContains(t, err, test.want, test.opt.Name, test.source)
+		}
+	}
+}

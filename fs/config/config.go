@@ -565,6 +565,19 @@ func updateRemote(ctx context.Context, name string, keyValues rc.Params, opt Upd
 	if err != nil {
 		return nil, fmt.Errorf("couldn't find backend for type %q", fsType)
 	}
+	err = checkRCParams(ctx, ri, keyValues)
+	if err != nil {
+		return nil, err
+	}
+	// The values are set for the new type if this changes it
+	if newType, ok := keyValues["type"]; ok {
+		if newRI, err := fs.Find(fmt.Sprint(newType)); err == nil {
+			err = checkRCParams(ctx, newRI, keyValues)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	// Work out which options need to be obscured
 	needsObscure := map[string]struct{}{}
@@ -646,6 +659,19 @@ func updateRemote(ctx context.Context, name string, keyValues rc.Params, opt Upd
 	return out, nil
 }
 
+// checkRCParams returns an error if keyValues for a remote of type ri,
+// set by an rc call, set options which can't be set over the rc.
+func checkRCParams(ctx context.Context, ri *fs.RegInfo, keyValues rc.Params) error {
+	if !fs.IsRCRequest(ctx) {
+		return nil
+	}
+	config := configmap.Simple{}
+	for k, v := range keyValues {
+		config[k] = fmt.Sprint(v)
+	}
+	return fs.CheckRCRemoteConfig(ri, config, fs.OptionSourceRCConfigFile)
+}
+
 // UpdateRemote adds the keyValues passed in to the remote of name.
 // keyValues should be key, value pairs.
 func UpdateRemote(ctx context.Context, name string, keyValues rc.Params, opt UpdateRemoteOpt) (out *fs.ConfigOut, err error) {
@@ -660,6 +686,12 @@ func CreateRemote(ctx context.Context, name string, Type string, keyValues rc.Pa
 	err = fspath.CheckConfigName(name)
 	if err != nil {
 		return nil, err
+	}
+	if ri, err := fs.Find(Type); err == nil {
+		err = checkRCParams(ctx, ri, keyValues)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !opts.Continue {
 		// Delete the old config if it exists

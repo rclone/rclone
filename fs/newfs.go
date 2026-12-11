@@ -55,10 +55,17 @@ func NewFs(ctx context.Context, path string) (Fs, error) {
 	if ConfigFileHasSection(path) {
 		Logf(nil, "%q refers to a local folder, use %q to refer to your remote or %q to hide this warning", path, path+":", "./"+path)
 	}
-	fsInfo, configName, fsPath, config, err := configFs(path, true)
+	fsInfo, configName, fsPath, connectionStringConfig, err := ParseRemote(path)
 	if err != nil {
 		return nil, err
 	}
+	if IsRCRequest(ctx) {
+		err = CheckRCRemoteConfig(fsInfo, connectionStringConfig, OptionSourceRCRemote)
+		if err != nil {
+			return nil, err
+		}
+	}
+	config := configMap(fsInfo.Prefix, fsInfo.Options, configName, connectionStringConfig, true)
 	overridden := fsInfo.Options.Overridden(config)
 	if len(overridden) > 0 {
 		extraConfig := overridden.String()
@@ -161,19 +168,38 @@ func addConfigToContext(ctx context.Context, configName string, config configmap
 // Remotes are looked up in the config file.  If the remote isn't
 // found then NotFoundInConfigFile will be returned.
 func ConfigFs(path string) (fsInfo *RegInfo, configName, fsPath string, config *configmap.Map, err error) {
-	return configFs(path, false)
-}
-
-// configFs is ConfigFs with running set if the config is for a running
-// backend rather than one being configured.
-func configFs(path string, running bool) (fsInfo *RegInfo, configName, fsPath string, config *configmap.Map, err error) {
 	// Parse the remote path
 	fsInfo, configName, fsPath, connectionStringConfig, err := ParseRemote(path)
 	if err != nil {
 		return
 	}
-	config = configMap(fsInfo.Prefix, fsInfo.Options, configName, connectionStringConfig, running)
+	config = ConfigMap(fsInfo.Prefix, fsInfo.Options, configName, connectionStringConfig)
 	return
+}
+
+// CheckRCRemoteConfig returns an error if config for a remote of type
+// fsInfo, set by an rc call from source, sets options which can't be
+// set that way, either the backend's own or main options in override.
+// and global. keys.
+func CheckRCRemoteConfig(fsInfo *RegInfo, config configmap.Simple, source OptionSource) error {
+	keys := slices.Sorted(maps.Keys(config))
+	for _, key := range keys {
+		var opt *Option
+		if name, ok := strings.CutPrefix(key, "override."); ok {
+			opt = ConfigOptionsInfo.Get(name)
+		} else if name, ok := strings.CutPrefix(key, "global."); ok {
+			opt = ConfigOptionsInfo.Get(name)
+		} else {
+			opt = fsInfo.Options.Get(key)
+		}
+		if opt == nil {
+			continue
+		}
+		if err := opt.CheckSource(source); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ParseRemote deconstructs a path into configName, fsPath, looking up

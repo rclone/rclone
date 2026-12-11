@@ -143,6 +143,23 @@ A `global.*` option still takes effect for the individual backend it
 is set on (exactly like an `override.*` option), it just does not leak
 into the global config for the rest of the process.
 
+### Options which run a program and the rc
+
+Options marked `Exec` in [options/info](#options-info), such as sftp's
+`ssh`, webdav's `bearer_token_command` and the `metadata_mapper` main
+option, are programs which rclone runs. A remote used by an rc call
+can't set them in its connection string, either directly (e.g.
+`:sftp,ssh='...':`) or in `override.*` and `global.*` keys. Nor can
+`_config`, [options/set](#options-set) or the option parameters of calls
+such as `serve/start` (e.g. `auth_proxy`) set them.
+
+Nor can [config/create](#config-create), [config/update](#config-update)
+or [config/password](#config-password) write them to the config file,
+either directly or in `override.*` and `global.*` keys.
+
+Set them on the command line, in the environment or by editing the
+config file, for example with `rclone config`.
+
 ### --rc-serve-no-modtime
 
 Set this flag to skip reading the modification time (can speed things up).
@@ -589,6 +606,16 @@ only, for example to debug a single call.
 
 Note that not all of rclone's logs support this yet. In particular the
 backends log at the global log level.
+
+Some options can't be set per call, and an rc call which sets them in
+`_config` or as flat parameters returns an error:
+
+- Options marked `Global` in [options/info](#options-info), such as
+  `bwlimit` and `tpslimit`, only take effect process-wide. Set them
+  with [options/set](#options-set) instead.
+- Options marked `Exec`, such as `metadata_mapper` and
+  `password_command`, are programs rclone runs. Set them on the
+  command line, in the environment or in the config file.
 
 ### Setting filter flags with _filter
 
