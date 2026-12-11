@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -59,4 +60,37 @@ func TestNewFs(t *testing.T) {
 	assert.Equal(t, ":mockfs:/tmp", fs.ConfigStringFull(f4))
 
 	assert.Equal(t, "julian", globalCI.UserAgent)
+}
+
+// TestNewFsWritten checks that a backend saving config while running
+// must have the option marked Written, but the config wizard needn't.
+func TestNewFsWritten(t *testing.T) {
+	ctx := context.Background()
+	oldRegistry := fs.Registry
+	t.Cleanup(func() { fs.Registry = oldRegistry })
+	fs.Register(&fs.RegInfo{
+		Name: "writtentest",
+		// Saves the config key named by the root
+		NewFs: func(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
+			m.Set(root, "value")
+			return mockfs.NewFs(ctx, name, root, m)
+		},
+		Options: []fs.Option{{
+			Name:    "token",
+			Written: true,
+		}, {
+			Name: "user",
+		}},
+	})
+
+	_, err := fs.NewFs(ctx, ":writtentest:token")
+	require.NoError(t, err)
+	assert.Panics(t, func() {
+		_, _ = fs.NewFs(ctx, ":writtentest:user")
+	})
+
+	// The config map for the config wizard may save any option
+	_, _, _, m, err := fs.ConfigFs(":writtentest:")
+	require.NoError(t, err)
+	m.Set("user", "value")
 }

@@ -14,14 +14,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/lib/rest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/youmark/pkcs8"
 	"moul.io/http2curl/v2"
 )
 
@@ -204,6 +207,74 @@ func TestCertificates(t *testing.T) {
 	// The new cert should be auto-loaded before we make this request
 	_, err = client.Get(ts.URL)
 	assert.NoError(t, err)
+}
+
+func TestLoadKeyPair(t *testing.T) {
+	keyPEM, certPEM, err := createTestCert(time.Hour)
+	require.NoError(t, err)
+	otherKeyPEM, _, err := createTestCert(time.Hour)
+	require.NoError(t, err)
+
+	const password = "potato"
+	// encrypt returns keyPEM, a PKCS#1 key, re-encoded encrypted
+	encrypt := func(keyPEM []byte, legacy bool) []byte {
+		block, _ := pem.Decode(keyPEM)
+		require.NotNil(t, block)
+		if legacy {
+			block, err := x509.EncryptPEMBlock(rand.Reader, block.Type, block.Bytes, []byte(password), x509.PEMCipherAES256) //nolint:staticcheck // testing legacy support
+			require.NoError(t, err)
+			return pem.EncodeToMemory(block)
+		}
+		key, err := x509.ParsePKCS1PrivateKey(block.Bytes)
+		require.NoError(t, err)
+		der, err := pkcs8.MarshalPrivateKey(key, []byte(password), nil)
+		require.NoError(t, err)
+		return pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: der})
+	}
+
+	for _, test := range []struct {
+		name     string
+		keyPEM   []byte
+		password string
+		wantErr  string
+	}{
+		{"Plain", keyPEM, "", ""},
+		{"PlainMismatch", otherKeyPEM, "", "does not match"},
+		{"PKCS8Encrypted", encrypt(keyPEM, false), password, ""},
+		{"PKCS8EncryptedMismatch", encrypt(otherKeyPEM, false), password, "does not match"},
+		{"LegacyEncrypted", encrypt(keyPEM, true), password, ""},
+		{"LegacyEncryptedMismatch", encrypt(otherKeyPEM, true), password, "does not match"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			certFile := filepath.Join(dir, "client.cert")
+			keyFile := filepath.Join(dir, "client.key")
+			require.NoError(t, os.WriteFile(certFile, certPEM, 0600))
+			require.NoError(t, os.WriteFile(keyFile, test.keyPEM, 0600))
+			password := test.password
+			if password != "" {
+				password = obscure.MustObscure(password)
+			}
+
+			cert, err := LoadKeyPair(certFile, keyFile, password)
+			if test.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, cert.Leaf)
+			// Check the pair loaded is usable
+			_, err = tls.X509KeyPair(certPEM, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: mustMarshalPKCS8(t, cert.PrivateKey)}))
+			require.NoError(t, err)
+		})
+	}
+}
+
+func mustMarshalPKCS8(t *testing.T, key any) []byte {
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	return der
 }
 
 // TestRedirectStripsGlobalHeaders checks the headers set with --header

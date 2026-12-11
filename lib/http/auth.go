@@ -94,6 +94,7 @@ var AuthConfigInfo = fs.Options{{
 	Name:    "htpasswd",
 	Default: "",
 	Help:    "A htpasswd file - if not provided no authentication is done",
+	IsPath:  true,
 }, {
 	Name:    "realm",
 	Default: "",

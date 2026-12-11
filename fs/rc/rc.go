@@ -28,6 +28,7 @@ var OptionsInfo = fs.Options{{
 	Default: "",
 	Help:    "Path to local files to serve on the HTTP server",
 	Groups:  "RC",
+	IsPath:  true,
 }, {
 	Name:    "rc_serve",
 	Default: false,

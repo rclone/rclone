@@ -149,6 +149,24 @@ func TestOptionMarshalJSON(t *testing.T) {
 }`, string(out))
 }
 
+func TestOptionMarshalJSONMetadata(t *testing.T) {
+	opt := Option{
+		Name:    "potato",
+		Default: "",
+		Global:  true,
+		Exec:    true,
+		IsPath:  true,
+		Written: true,
+	}
+	out, err := json.Marshal(&opt)
+	require.NoError(t, err)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(out, &got))
+	for _, field := range []string{"Global", "Exec", "IsPath", "Written"} {
+		assert.Equal(t, true, got[field], field)
+	}
+}
+
 func TestOptionGetValue(t *testing.T) {
 	assert.Equal(t, "", nouncOption.GetValue())
 	assert.Equal(t, false, copyLinksOption.GetValue())

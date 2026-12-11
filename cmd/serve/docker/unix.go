@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/rclone/rclone/lib/file"
+	libhttp "github.com/rclone/rclone/lib/http"
 )
 
 func newUnixListener(path string, gid int) (net.Listener, string, error) {
@@ -35,11 +36,7 @@ func newUnixListener(path string, gid int) (net.Listener, string, error) {
 	if err := file.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return nil, "", err
 	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return nil, "", err
-	}
-
-	listener, err := net.Listen("unix", path)
+	listener, err := libhttp.ListenUnix(path)
 	if err != nil {
 		return nil, "", err
 	}
