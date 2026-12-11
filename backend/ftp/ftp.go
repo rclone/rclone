@@ -714,6 +714,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (ff fs.Fs
 	}
 	u := protocol + path.Join(dialAddr+"/", root)
 	ci := fs.GetConfig(ctx)
+	// The TLS config is used directly, so check the TLS options here
+	// as the transport's requests would
+	if err := fshttp.CheckTLS(ctx); err != nil {
+		return nil, err
+	}
 	f := &Fs{
 		name:     name,
 		root:     root,

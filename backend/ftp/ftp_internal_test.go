@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/textproto"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -401,4 +402,13 @@ func TestTrustPasvIP(t *testing.T) {
 		require.Len(t, entries, 1)
 		assert.Equal(t, "file.txt", entries[0].Remote())
 	})
+}
+
+// Bad TLS options give an error from NewFs rather than ending the
+// process
+func TestNewFsBadTLS(t *testing.T) {
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.CaCert = []string{filepath.Join(t.TempDir(), "missing")}
+	_, err := NewFs(ctx, "test", "", configmap.Simple{"host": "localhost", "user": "user", "pass": obscure.MustObscure("pass")})
+	assert.ErrorContains(t, err, "--ca-cert")
 }
