@@ -71,6 +71,7 @@ outer:
 			fs.InfofCtx(ctx, newObj, "renamed from: %v", o)
 			files[newName] = append(files[newName], newObj)
 		}
+		accounting.Stats(ctx).Renames(1)
 	}
 }
 
@@ -378,6 +379,7 @@ func dedupeMergeDuplicateDirs(ctx context.Context, f fs.Fs, duplicateDirs [][]*d
 	}
 	for _, dedupeDirs := range duplicateDirs {
 		if SkipDestructive(ctx, dedupeDirs[0].dir, "merge duplicate directories") {
+			accounting.Stats(ctx).MergedDirs(int64(len(dedupeDirs) - 1))
 			continue
 		}
 
@@ -399,7 +401,9 @@ func dedupeMergeDuplicateDirs(ctx context.Context, f fs.Fs, duplicateDirs [][]*d
 		if err != nil {
 			err = fs.CountError(ctx, err)
 			fs.ErrorfCtx(ctx, nil, "merge duplicate dirs: %v", err)
+			continue
 		}
+		accounting.Stats(ctx).MergedDirs(int64(len(fsDirs) - 1))
 	}
 	dirCacheFlush()
 	return nil
