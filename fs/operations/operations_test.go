@@ -2226,6 +2226,82 @@ func TestCopyDirMetadata(t *testing.T) {
 	// Check the returned directory and one read from the listing
 	fstest.CheckEntryMetadata(ctx, t, r.Fremote, newDst, testMetadata)
 	fstest.CheckEntryMetadata(ctx, t, r.Fremote, fstest.NewDirectory(ctx, t, r.Fremote, nameExistent), testMetadata)
+
+	// Check that --no-update-dir-modtime keeps the existing directory's modtime
+	const nameKeepModTime = "existing directory keep modtime"
+	keepDir, err := operations.MkdirMetadata(ctx, r.Fremote, nameKeepModTime, fs.Metadata{"mtime": t2.Format(time.RFC3339Nano)})
+	require.NoError(t, err)
+	require.NotNil(t, keepDir)
+	keepDir = fstest.NewDirectory(ctx, t, r.Fremote, nameKeepModTime)
+	wantModTime := keepDir.ModTime(ctx)
+
+	ci.NoUpdateDirModTime = true
+	newDst, err = operations.CopyDirMetadata(ctx, r.Fremote, keepDir, "SHOULD BE IGNORED", newSrc)
+	ci.NoUpdateDirModTime = false
+	require.NoError(t, err)
+	require.NotNil(t, newDst)
+
+	wantMetadata := fs.Metadata{"mtime": wantModTime.Format(time.RFC3339Nano), "potato": testMetadata["potato"]}
+	fstest.CheckEntryMetadata(ctx, t, r.Fremote, fstest.NewDirectory(ctx, t, r.Fremote, nameKeepModTime), wantMetadata)
+}
+
+// unknownModTimeDir reports an unknown modtime while forwarding metadata writes.
+type unknownModTimeDir struct {
+	*fs.DirWrapper
+}
+
+func (d unknownModTimeDir) ModTime(context.Context) time.Time {
+	return time.Time{}
+}
+
+func TestCopyDirMetadataNoUpdateDirModTime(t *testing.T) {
+	f, err := fs.NewFs(context.Background(), t.TempDir())
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		name        string
+		unknownTime bool
+		metadataSet fs.Metadata
+		wantTime    time.Time
+	}{
+		{
+			name:        "unknown destination modtime",
+			unknownTime: true,
+			wantTime:    t1,
+		},
+		{
+			name:        "explicit mtime",
+			metadataSet: fs.Metadata{"mtime": t1.Add(time.Hour).Format(time.RFC3339Nano)},
+			wantTime:    t2,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.Metadata = true
+			ci.NoUpdateDirModTime = true
+			src, err := operations.MkdirMetadata(ctx, f, test.name+" src", fs.Metadata{
+				"mtime":  testMetadata["mtime"],
+				"atime":  t2.Add(time.Hour).Format(time.RFC3339Nano),
+				"potato": testMetadata["potato"],
+			})
+			require.NoError(t, err)
+			dst, err := operations.MkdirMetadata(ctx, f, test.name, fs.Metadata{"mtime": t2.Format(time.RFC3339Nano)})
+			require.NoError(t, err)
+			if test.unknownTime {
+				dst = unknownModTimeDir{fs.NewDirWrapper(dst.Remote(), dst)}
+				require.True(t, dst.ModTime(ctx).IsZero())
+			}
+
+			ci.MetadataSet = test.metadataSet
+			_, err = operations.CopyDirMetadata(ctx, f, dst, "", src)
+			require.NoError(t, err)
+
+			fstest.CheckEntryMetadata(ctx, t, f, fstest.NewDirectory(ctx, t, f, test.name), fs.Metadata{
+				"mtime":  test.wantTime.Format(time.RFC3339Nano),
+				"potato": testMetadata["potato"],
+			})
+		})
+	}
 }
 
 func TestSetDirModTime(t *testing.T) {
