@@ -479,7 +479,8 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 	}()
 
 	if share == "" {
-		shares, err := cn.smbSession.ListSharenames()
+		var shares []string
+		shares, err = cn.smbSession.ListSharenames()
 		for _, shh := range shares {
 			shh = f.toNativePath(shh)
 			if strings.HasSuffix(shh, "$") && f.opt.HideSpecial {

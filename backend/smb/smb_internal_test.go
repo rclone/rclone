@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -187,6 +188,63 @@ func TestUserDefault(t *testing.T) {
 	ri, err := fs.Find("smb")
 	require.NoError(t, err)
 	assert.Equal(t, "", ri.Options.Get("user").Default)
+}
+
+func TestConnPoolLIFOAndIdleEviction(t *testing.T) {
+	ctx := context.Background()
+	f := &Fs{
+		opt: Options{
+			IdleTimeout: fs.Duration(time.Minute),
+		},
+	}
+
+	now := time.Now()
+	expired := &conn{shareName: "share", lastUsed: now.Add(-2 * time.Minute)}
+	olderValid := &conn{shareName: "share", lastUsed: now.Add(-20 * time.Second)}
+	newest := &conn{shareName: "share", lastUsed: now.Add(-1 * time.Second)}
+	f.pool = []*conn{expired, olderValid, newest}
+
+	got, err := f.getConnection(ctx, "share")
+	require.NoError(t, err)
+	assert.Same(t, newest, got, "pool should return most recently used connection (LIFO)")
+
+	f.poolMu.Lock()
+	remaining := append([]*conn(nil), f.pool...)
+	f.poolMu.Unlock()
+	require.Len(t, remaining, 1, "expired idle connection should be evicted")
+	assert.Same(t, olderValid, remaining[0])
+
+	got2, err := f.getConnection(ctx, "share")
+	require.NoError(t, err)
+	assert.Same(t, olderValid, got2)
+
+	f.poolMu.Lock()
+	assert.Empty(t, f.pool)
+	f.poolMu.Unlock()
+}
+
+func TestPutConnectionDiscardsFailedAndKeepsNotExist(t *testing.T) {
+	f := &Fs{
+		opt: Options{
+			IdleTimeout: fs.Duration(time.Minute),
+		},
+	}
+
+	okConn := &conn{shareName: "share"}
+	f.putConnection(&okConn, nil)
+	assert.Nil(t, okConn)
+	assert.Len(t, f.pool, 1)
+	assert.False(t, f.pool[0].lastUsed.IsZero())
+
+	notExistConn := &conn{shareName: "share"}
+	f.putConnection(&notExistConn, os.ErrNotExist)
+	assert.Nil(t, notExistConn)
+	assert.Len(t, f.pool, 2)
+
+	failedConn := &conn{shareName: "share"}
+	f.putConnection(&failedConn, errors.New("read tcp: i/o timeout"))
+	assert.Nil(t, failedConn)
+	assert.Len(t, f.pool, 2, "connection failing after transport error must not be pooled")
 }
 
 // TestBrokenConnectionNotPooled checks that a connection which fails during an
