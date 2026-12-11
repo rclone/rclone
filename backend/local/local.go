@@ -1891,6 +1891,8 @@ func (f *Fs) removeSymlink(localPath string) error {
 		return nil
 	}
 	return f.remove(localPath)
+}
+
 // rename renames srcPath to dstPath, replacing any file at dstPath. When
 // translating symlinks dstPath is resolved through os.Root so a parent
 // directory swapped for a symlink after it was checked can't redirect the

@@ -506,6 +506,8 @@ func TestWriteReplacesLeafSymlink(t *testing.T) {
 			assert.Equal(t, content, string(got))
 		})
 	}
+}
+
 // TestSymlinkSkippedWriteThroughBlocked checks that without -L or -l a
 // symlink, which is skipped when listing and reading, isn't written
 // through either, so a write to its name can't land outside the root.
