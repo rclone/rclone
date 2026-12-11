@@ -209,6 +209,21 @@ func TestCertificates(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+// NewTransport must use the options in the context it is given, not
+// those of an earlier caller.
+func TestNewTransportUsesContext(t *testing.T) {
+	ctx := context.Background()
+	ctx1, ci1 := fs.AddConfig(ctx)
+	ci1.InsecureSkipVerify = true
+	ctx2, ci2 := fs.AddConfig(ctx)
+	ci2.InsecureSkipVerify = false
+
+	t1 := NewTransport(ctx1)
+	t2 := NewTransport(ctx2)
+	assert.True(t, t1.TLSClientConfig.InsecureSkipVerify)
+	assert.False(t, t2.TLSClientConfig.InsecureSkipVerify)
+}
+
 func TestLoadKeyPair(t *testing.T) {
 	keyPEM, certPEM, err := createTestCert(time.Hour)
 	require.NoError(t, err)

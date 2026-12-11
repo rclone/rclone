@@ -42,8 +42,6 @@ const (
 )
 
 var (
-	transport    *Transport
-	noTransport  = new(sync.Once)
 	cookieJar, _ = cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 	logMutex     sync.Mutex
 
@@ -56,12 +54,6 @@ var (
 		IsPath:   true,
 	}
 )
-
-// ResetTransport resets the existing transport, allowing it to take new settings.
-// Should only be used for testing.
-func ResetTransport() {
-	noTransport = new(sync.Once)
-}
 
 // LoadKeyPair loads a TLS certificate and private key from PEM-encoded files,
 // with extended support for encrypted private keys.
@@ -313,12 +305,10 @@ func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *T
 	return newTransport(ci, t)
 }
 
-// NewTransport returns an http.RoundTripper with the correct timeouts
+// NewTransport returns a new http.RoundTripper with the timeouts and
+// other options from the config in ctx
 func NewTransport(ctx context.Context) *Transport {
-	(*noTransport).Do(func() {
-		transport = NewTransportCustom(ctx, nil)
-	})
-	return transport
+	return NewTransportCustom(ctx, nil)
 }
 
 // NewClient returns an http.Client with the correct timeouts
