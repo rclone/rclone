@@ -182,6 +182,32 @@ However, if that permission is not assigned, you need to exclude `Sites.Read.All
 from your access scopes or set `disable_site_permission` option to true in the
 advanced options.
 
+##### Creating the registration with Azure CLI
+
+If the Azure portal is unavailable, you can create the app registration and a
+client secret with the [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/):
+
+```bash
+app_id=$(az ad app create \
+  --display-name rclone \
+  --sign-in-audience AzureADandPersonalMicrosoftAccount \
+  --web-redirect-uris http://localhost:53682/ \
+  --is-fallback-public-client false \
+  --query appId --output tsv)
+
+az ad app credential reset \
+  --id "$app_id" \
+  --display-name rclonesecret \
+  --years 2 \
+  --query password --output tsv
+```
+
+Save the application ID and the returned secret. Add the delegated Microsoft
+Graph permissions listed above with `az ad app permission add` (or in the
+portal), then run `rclone config` and supply them as Client ID and Secret. For a
+OneDrive Business registration, use `AzureADMyOrg` as the sign-in audience
+instead.
+
 #### Creating Client ID for OneDrive Business
 
 The steps for OneDrive Personal may or may not work for OneDrive Business,
