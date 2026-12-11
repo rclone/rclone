@@ -408,7 +408,7 @@ func TestNewFsAbout(t *testing.T) {
 	})
 
 	t.Run("AutoUnmappedProvider", func(t *testing.T) {
-		_, err := fs.NewFs(ctx, fmt.Sprintf(":s3,provider=AWS,about=auto,access_key_id=key,secret_access_key=secret:bucket"))
+		_, err := fs.NewFs(ctx, ":s3,provider=AWS,about=auto,access_key_id=key,secret_access_key=secret:bucket")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no known usage/quota API")
 	})
