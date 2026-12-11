@@ -29,13 +29,21 @@ var logRing struct {
 
 func startLogRing() {
 	logRing.mu.Lock()
-	defer logRing.mu.Unlock()
 	if logRing.started {
+		logRing.mu.Unlock()
 		return
 	}
 	logRing.started = true
 	logRing.lines = make([]logLine, logRingSize)
 	logRing.next = 1
+	// AddOutput must not be called while holding logRing.mu:
+	// Handler.Handle holds Handler.mu while invoking extra outputs,
+	// and AddOutput takes Handler.mu, so holding logRing.mu here
+	// would invert the lock order and could deadlock against a
+	// concurrent log emission taking logRing.mu in the callback.
+	// started is set under the lock above, so no second goroutine
+	// can register the handler twice.
+	logRing.mu.Unlock()
 	// AddOutput has no corresponding remove, so this handler stays
 	// installed for the rest of the process lifetime once core/log has
 	// been called, taking logRing.mu on every log line.

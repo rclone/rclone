@@ -3,7 +3,9 @@ package log
 import (
 	"context"
 	"math"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/rc"
@@ -106,4 +108,37 @@ func TestRcLogSinceNegative(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, true, out["dropped"])
 	assert.Len(t, out["lines"].([]logLine), logRingSize)
+}
+
+// TestRcLogConcurrentStart races first core/log calls against concurrent
+// log emission. The ring callback runs under Handler.mu (Handle holds it
+// while invoking extra outputs), so startLogRing must never take
+// Handler.mu (via AddOutput) while holding logRing.mu; a timeout turns a
+// lock-order deadlock into a test failure instead of a hung run.
+func TestRcLogConcurrentStart(t *testing.T) {
+	resetLogRing()
+	call := rc.Calls.Get("core/log")
+	require.NotNil(t, call)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 50 {
+					_, _ = call.Fn(context.Background(), rc.Params{})
+					fs.Errorf(nil, "concurrent line")
+				}
+			}()
+		}
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("concurrent core/log calls deadlocked")
+	}
 }
