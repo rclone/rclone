@@ -572,6 +572,9 @@ func TestRcJobStatus(t *testing.T) {
 	assert.Equal(t, "", out["error"])
 	assert.Equal(t, false, out["finished"])
 	assert.Equal(t, false, out["success"])
+	progress, ok := out["progress"].(rc.Params)
+	require.True(t, ok, "running job should report progress")
+	assert.Contains(t, progress, "bytes")
 
 	in = rc.Params{"jobid": 123123123}
 	_, err = call.Fn(context.Background(), in)
@@ -582,6 +585,24 @@ func TestRcJobStatus(t *testing.T) {
 	_, err = call.Fn(context.Background(), in)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Didn't find key")
+}
+
+func TestRcJobStatusFinishedHasNoProgress(t *testing.T) {
+	ctx := context.Background()
+	job, _, err := NewJob(ctx, shortFn, rc.Params{"_async": true})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		job.mu.Lock()
+		defer job.mu.Unlock()
+		return job.Finished
+	}, 10*time.Second, 10*time.Millisecond)
+
+	call := rc.Calls.Get("job/status")
+	require.NotNil(t, call)
+	out, err := call.Fn(ctx, rc.Params{"jobid": job.ID})
+	require.NoError(t, err)
+	assert.Equal(t, true, out["finished"])
+	assert.NotContains(t, out, "progress", "finished jobs must not re-create their stats group")
 }
 
 func TestRcJobList(t *testing.T) {

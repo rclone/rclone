@@ -404,6 +404,14 @@ func rcJobStatus(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("reshape failed in job status: %w", err)
 	}
+	// Not for finished jobs, so pruned stats groups aren't re-created
+	if job.Group != "" && !job.Finished {
+		// progress is optional, so it is left out rather than failing
+		// the whole status call if the stats can't be read
+		if progress, err := accounting.StatsGroup(ctx, job.Group).RemoteStats(true); err == nil {
+			out["progress"] = progress
+		}
+	}
 	return out, nil
 }
 
