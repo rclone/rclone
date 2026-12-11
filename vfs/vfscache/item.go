@@ -642,6 +642,13 @@ func unlockMutexForCall(mu *sync.Mutex, f func()) {
 func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	// defer log.Trace(item.name, "item=%p", item)("err=%v", &err)
 
+	// Set the cache file's modtime before calling NewObject so cacheObj
+	// reads item.info.ModTime rather than a stale remote modtime restored
+	// onto disk by a non-dirty _actualClose while queued.
+	if item._exists() {
+		item._setModTime(item.info.ModTime)
+	}
+
 	// Transfer the temp file to the remote
 	cacheObj, err := item.c.fcache.NewObject(ctx, item.name)
 	if err != nil && err != fs.ErrorObjectNotFound {
