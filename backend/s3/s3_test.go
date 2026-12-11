@@ -10,6 +10,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -458,18 +459,10 @@ func TestParseRetainUntilDate(t *testing.T) {
 	}
 }
 
-func TestOpenRestoreFirstError(t *testing.T) {
-	errorBodies := map[string]string{
-		"DeepArchive":        `<Error><Code>InvalidObjectState</Code><StorageClass>DEEP_ARCHIVE</StorageClass></Error>`,
-		"IntelligentTiering": `<Error><Code>InvalidObjectState</Code><StorageClass>INTELLIGENT_TIERING</StorageClass><AccessTier>DEEP_ARCHIVE_ACCESS</AccessTier></Error>`,
-		"FromObject":         `<Error><Code>InvalidObjectState</Code></Error>`,
-		"Unknown":            `<Error><Code>InvalidObjectState</Code></Error>`,
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = io.WriteString(w, errorBodies[path.Base(r.URL.Path)])
-	}))
-	defer server.Close()
+// newRestoreTestFs makes an Fs talking to a test server running handler
+func newRestoreTestFs(t *testing.T, handler http.HandlerFunc) (context.Context, *Fs) {
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
 
 	ctx, opt, client := SetupS3Test(t)
 	opt.Endpoint = server.URL
@@ -488,30 +481,147 @@ func TestOpenRestoreFirstError(t *testing.T) {
 		cache: bucket.NewCache(),
 	}
 	f.setRoot("bucket")
+	return ctx, f
+}
+
+func TestOpenRestoreFirstError(t *testing.T) {
+	errorBodies := map[string]string{
+		"DeepArchive":        `<Error><Code>InvalidObjectState</Code><StorageClass>DEEP_ARCHIVE</StorageClass></Error>`,
+		"IntelligentTiering": `<Error><Code>InvalidObjectState</Code><StorageClass>INTELLIGENT_TIERING</StorageClass><AccessTier>DEEP_ARCHIVE_ACCESS</AccessTier></Error>`,
+		"FromObject":         `<Error><Code>InvalidObjectState</Code></Error>`,
+		"Unknown":            `<Error><Code>InvalidObjectState</Code></Error>`,
+	}
+	var requests atomic.Int32
+	ctx, f := newRestoreTestFs(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, errorBodies[path.Base(r.URL.Path)])
+	})
 
 	for _, test := range []struct {
 		name         string
 		storageClass *string
+		notRestored  bool
 		want         string
+		wantRequests int32
 	}{{
-		name: "DeepArchive",
-		want: "Object in DEEP_ARCHIVE, restore first",
+		name:         "DeepArchive",
+		want:         "Object in DEEP_ARCHIVE, restore first",
+		wantRequests: 1,
 	}, {
-		name: "IntelligentTiering",
-		want: "Object in INTELLIGENT_TIERING (DEEP_ARCHIVE_ACCESS tier), restore first",
+		name:         "IntelligentTiering",
+		want:         "Object in INTELLIGENT_TIERING (DEEP_ARCHIVE_ACCESS tier), restore first",
+		wantRequests: 1,
 	}, {
 		name:         "FromObject",
 		storageClass: aws.String("DEEP_ARCHIVE"),
 		want:         "Object in DEEP_ARCHIVE, restore first",
+		wantRequests: 1,
 	}, {
-		name: "Unknown",
-		want: "Object in GLACIER, restore first",
+		name:         "Unknown",
+		want:         "Object in GLACIER, restore first",
+		wantRequests: 1,
+	}, {
+		name:         "NotRestored",
+		storageClass: aws.String("GLACIER"),
+		notRestored:  true,
+		want:         "Object in GLACIER, restore first",
+		wantRequests: 0,
 	}} {
 		t.Run(test.name, func(t *testing.T) {
-			o := &Object{fs: f, remote: test.name, storageClass: test.storageClass}
+			requests.Store(0)
+			o := &Object{fs: f, remote: test.name, storageClass: test.storageClass, notRestored: test.notRestored}
 			_, err := o.Open(ctx)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), test.want)
+			assert.Equal(t, test.wantRequests, requests.Load())
+		})
+	}
+}
+
+func TestListRestoreStatus(t *testing.T) {
+	const listing = `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Name>bucket</Name><Prefix></Prefix><KeyCount>4</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>
+<Contents><Key>archived</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"x"</ETag><Size>1</Size><StorageClass>GLACIER</StorageClass></Contents>
+<Contents><Key>restoring</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"x"</ETag><Size>1</Size><StorageClass>DEEP_ARCHIVE</StorageClass><RestoreStatus><IsRestoreInProgress>true</IsRestoreInProgress></RestoreStatus></Contents>
+<Contents><Key>restored</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"x"</ETag><Size>1</Size><StorageClass>GLACIER</StorageClass><RestoreStatus><IsRestoreInProgress>false</IsRestoreInProgress><RestoreExpiryDate>2026-12-21T00:00:00.000Z</RestoreExpiryDate></RestoreStatus></Contents>
+<Contents><Key>standard</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"x"</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>
+</ListBucketResult>`
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enabled=%v", enabled), func(t *testing.T) {
+			var optionalAttributes string
+			ctx, f := newRestoreTestFs(t, func(w http.ResponseWriter, r *http.Request) {
+				optionalAttributes = r.Header.Get("X-Amz-Optional-Object-Attributes")
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = io.WriteString(w, listing)
+			})
+			f.opt.ListRestoreStatus = fs.Tristate{Valid: true, Value: enabled}
+
+			entries, err := f.List(ctx, "")
+			require.NoError(t, err)
+			notRestored := map[string]bool{}
+			for _, entry := range entries {
+				notRestored[entry.Remote()] = entry.(*Object).notRestored
+			}
+			if enabled {
+				assert.Equal(t, "RestoreStatus", optionalAttributes)
+				assert.Equal(t, map[string]bool{"archived": true, "restoring": true, "restored": false, "standard": false}, notRestored)
+			} else {
+				assert.Equal(t, "", optionalAttributes)
+				assert.Equal(t, map[string]bool{"archived": false, "restoring": false, "restored": false, "standard": false}, notRestored)
+			}
+		})
+	}
+}
+
+func TestHeadRestoreStatus(t *testing.T) {
+	restoreHeaders := map[string]string{
+		"archived":  "",
+		"restoring": `ongoing-request="true"`,
+		"restored":  `ongoing-request="false", expiry-date="Mon, 21 Dec 2026 00:00:00 GMT"`,
+	}
+	var gets atomic.Int32
+	ctx, f := newRestoreTestFs(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			gets.Add(1)
+		}
+		if restore := restoreHeaders[path.Base(r.URL.Path)]; restore != "" {
+			w.Header().Set("X-Amz-Restore", restore)
+		}
+		w.Header().Set("X-Amz-Storage-Class", "GLACIER")
+		w.Header().Set("Content-Length", "2")
+		w.Header().Set("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT")
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, "ok")
+		}
+	})
+
+	for _, test := range []struct {
+		name     string
+		enabled  bool
+		wantErr  bool
+		wantGets int32
+	}{
+		{name: "archived", enabled: true, wantErr: true, wantGets: 0},
+		{name: "restoring", enabled: true, wantErr: true, wantGets: 0},
+		{name: "restored", enabled: true, wantErr: false, wantGets: 1},
+		{name: "archived", enabled: false, wantErr: false, wantGets: 1},
+	} {
+		t.Run(fmt.Sprintf("%s/enabled=%v", test.name, test.enabled), func(t *testing.T) {
+			f.opt.ListRestoreStatus = fs.Tristate{Valid: true, Value: test.enabled}
+			gets.Store(0)
+			o, err := f.NewObject(ctx, test.name)
+			require.NoError(t, err)
+			in, err := o.Open(ctx)
+			if test.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "Object in GLACIER, restore first")
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, in.Close())
+			}
+			assert.Equal(t, test.wantGets, gets.Load())
 		})
 	}
 }
