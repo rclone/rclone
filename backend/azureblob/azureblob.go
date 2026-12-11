@@ -381,6 +381,7 @@ Storage Gen2) have real directories which can be empty.
 If this is unset then rclone will read it from the storage account
 and save it in the config file.
 `,
+			Written: true,
 		}, {
 			Name: "no_check_container",
 			Help: `If set, don't attempt to check the container exists or create it.

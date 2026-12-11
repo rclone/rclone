@@ -276,6 +276,36 @@ func TestClearConfig(t *testing.T) {
 	assert.Equal(t, 0, Entries())
 }
 
+func TestClearConfigOverridden(t *testing.T) {
+	// A remote opened with overridden config is cached under a
+	// name with a {hash} suffix
+	create := func(ctx context.Context, path string) (fs.Fs, error) {
+		switch path {
+		case "mock,potato=true:/":
+			return mockfs.NewFs(ctx, "mock{AbCdE}", "/", nil)
+		case "mockbackup,potato=true:/":
+			return mockfs.NewFs(ctx, "mockbackup{AbCdE}", "/", nil)
+		}
+		t.Fatalf("Unknown path %q", path)
+		panic("unreachable")
+	}
+	t.Cleanup(Clear)
+
+	for _, path := range []string{"mock,potato=true:/", "mockbackup,potato=true:/"} {
+		_, err := GetFn(context.Background(), path, create)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, 2, Entries())
+	assert.Equal(t, "mock{AbCdE}:/", Canonicalize("mock,potato=true:/"))
+	assert.Equal(t, "mockbackup{AbCdE}:/", Canonicalize("mockbackup,potato=true:/"))
+
+	assert.Equal(t, 1, ClearConfig("mock"))
+
+	assert.Equal(t, 1, Entries())
+	assert.Equal(t, "mock,potato=true:/", Canonicalize("mock,potato=true:/"), "mapping not removed")
+	assert.Equal(t, "mockbackup{AbCdE}:/", Canonicalize("mockbackup,potato=true:/"), "mapping of another remote removed")
+}
+
 func TestClear(t *testing.T) {
 	create := mockNewFs(t)
 

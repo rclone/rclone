@@ -41,15 +41,61 @@ func hasOption(in Params, key string, opt any) bool {
 	return false
 }
 
+// unshare replaces the slices, maps and pointers v is made of with
+// copies so that changing v in place can't change the original.
+func unshare(v reflect.Value) {
+	if !v.CanSet() {
+		return // unexported field so can't be changed by JSON either
+	}
+	switch v.Kind() {
+	case reflect.Struct:
+		for i := range v.NumField() {
+			unshare(v.Field(i))
+		}
+	case reflect.Slice:
+		if v.IsNil() {
+			return
+		}
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		reflect.Copy(out, v)
+		v.Set(out)
+		for i := range v.Len() {
+			unshare(v.Index(i))
+		}
+	case reflect.Map:
+		if v.IsNil() {
+			return
+		}
+		// JSON replaces map values rather than changing them in place
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		for _, key := range v.MapKeys() {
+			out.SetMapIndex(key, v.MapIndex(key))
+		}
+		v.Set(out)
+	case reflect.Pointer:
+		if v.IsNil() {
+			return
+		}
+		out := reflect.New(v.Type().Elem())
+		out.Elem().Set(v.Elem())
+		v.Set(out)
+		unshare(v.Elem())
+	}
+}
+
 // ParseOptions sets opt from the flat parameters in whose names match opt's
 // fields, then overlays the nested block under key if present. Every key it
 // consumes is deleted from in. Values in the nested block take precedence over
 // flat ones. opt must be a pointer to a struct of configstruct-settable fields.
+//
+// opt may be a shallow copy of another struct, which won't be changed.
 func ParseOptions(in Params, key string, opt any) error {
 	items, err := configstruct.Items(opt)
 	if err != nil {
 		return err
 	}
+	// Unmarshalling JSON reuses the existing slices, maps and pointers
+	unshare(reflect.ValueOf(opt).Elem())
 	flat := make(map[string]any)
 	for _, item := range items {
 		if v, ok := in[item.Name]; ok && !isMap(v) {

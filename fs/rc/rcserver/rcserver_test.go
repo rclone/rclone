@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,6 +22,7 @@ import (
 	_ "github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configfile"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/rc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1108,6 +1111,107 @@ func TestJobAuthRequired(t *testing.T) {
 	testServer(t, tests, &opt)
 }
 
+// Parsing options can read local files and change how calls run, so
+// they must not be parsed for unauthenticated requests.
+func TestOptionsIgnoredWithoutAuth(t *testing.T) {
+	secret := filepath.Join(t.TempDir(), "secret.txt")
+	require.NoError(t, os.WriteFile(secret, []byte("[canary{{\n"), 0600))
+
+	// A call which reports whether the global options were in use
+	globalConfig := fs.GetConfig(context.Background())
+	globalFilter := filter.GetConfig(context.Background())
+	usedGlobals := make(chan bool, 1)
+	rc.Add(rc.Call{
+		Path:   "test/options",
+		NoAuth: true,
+		Fn: func(ctx context.Context, in rc.Params) (rc.Params, error) {
+			usedGlobals <- fs.GetConfig(ctx) == globalConfig && filter.GetConfig(ctx) == globalFilter
+			return rc.Params{}, nil
+		},
+	})
+
+	newServerForTest := func(noAuth bool, user, pass string) http.Handler {
+		opt := newTestOpt()
+		opt.Serve = false
+		opt.Files = ""
+		opt.Template.Path = defaultTestTemplate
+		opt.NoAuth = noAuth
+		opt.Auth.BasicUser = user
+		opt.Auth.BasicPass = pass
+		s, err := newServer(context.Background(), &opt, http.NewServeMux())
+		require.NoError(t, err)
+		return s.server.Router()
+	}
+	post := func(handler http.Handler, query url.Values, body, contentType, user, pass string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://1.2.3.4/test/options?"+query.Encode(), strings.NewReader(body))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if user != "" {
+			req.SetBasicAuth(user, pass)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+
+	const (
+		jsonType = "application/json"
+		formType = "application/x-www-form-urlencoded"
+	)
+	type request struct {
+		name        string
+		query       url.Values
+		body        string
+		contentType string
+	}
+	nested, err := json.Marshal(map[string]any{"filterfrom": []string{secret}})
+	require.NoError(t, err)
+	requests := []request{
+		{"filterQuery", url.Values{"_filter": {string(nested)}}, "", ""},
+		{"filterJSON", nil, `{"_filter":` + string(nested) + `}`, jsonType},
+		{"filterForm", nil, url.Values{"filter_from": {secret}}.Encode(), formType},
+		{"filterAsync", url.Values{"_async": {"true"}, "filter_from": {secret}}, "", ""},
+		{"configQuery", url.Values{"_config": {`{"Transfers":17}`}}, "", ""},
+		{"configJSON", nil, `{"_config":{"Transfers":17}}`, jsonType},
+		{"configForm", nil, "transfers=17", formType},
+		{"configAsync", url.Values{"_async": {"true"}, "transfers": {"17"}}, "", ""},
+	}
+	for _, options := range []fs.Options{fs.ConfigOptionsInfo, filter.OptionsInfo} {
+		for _, o := range options {
+			requests = append(requests, request{"flat/" + o.Name, url.Values{o.Name: {secret}}, "", ""})
+		}
+	}
+	unauthenticated := newServerForTest(false, "", "")
+	for _, test := range requests {
+		t.Run(test.name, func(t *testing.T) {
+			w := post(unauthenticated, test.query, test.body, test.contentType, "", "")
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.NotContains(t, w.Body.String(), "canary")
+			assert.True(t, <-usedGlobals, "options were parsed")
+		})
+	}
+
+	// Options work as normal with auth or with --rc-no-auth
+	for _, test := range []struct {
+		name       string
+		noAuth     bool
+		user, pass string
+	}{
+		{"noAuthFlag", true, "", ""},
+		{"withAuth", false, "user", "pass"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			handler := newServerForTest(test.noAuth, test.user, test.pass)
+			for _, query := range []url.Values{{"transfers": {"17"}}, {"max_size": {"1M"}}} {
+				w := post(handler, query, "", "", test.user, test.pass)
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				assert.False(t, <-usedGlobals, "options were not parsed")
+			}
+		})
+	}
+}
+
 func TestNoAuth(t *testing.T) {
 	tests := []testRun{{
 		Name:        "auth",
@@ -1122,6 +1226,236 @@ func TestNoAuth(t *testing.T) {
 	opt.Serve = false
 	opt.Files = ""
 	opt.NoAuth = true
+	testServer(t, tests, &opt)
+}
+
+// TestLoopbackHost checks that an rc server without auth refuses
+// requests over loopback with a Host name which could be a DNS
+// rebinding attack.
+func TestLoopbackHost(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		listen    string
+		user      string
+		allowHost []string
+		host      string
+		status    int
+	}{
+		{name: "IP", host: "127.0.0.1:1234", status: http.StatusOK},
+		{name: "localhost", host: "localhost:1234", status: http.StatusOK},
+		{name: "Rebind", host: "rebind.evil.example:1234", status: http.StatusForbidden},
+		{name: "RebindWildcard", listen: ":0", host: "rebind.evil.example:1234", status: http.StatusForbidden},
+		{name: "AllowHost", allowHost: []string{"myhost.example"}, host: "myhost.example:1234", status: http.StatusOK},
+		{name: "AllowHostOther", allowHost: []string{"myhost.example"}, host: "rebind.evil.example:1234", status: http.StatusForbidden},
+		{name: "AllowHostStar", allowHost: []string{"*"}, host: "rebind.evil.example:1234", status: http.StatusOK},
+		{name: "WithAuth", user: "user", host: "rebind.evil.example:1234", status: http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opt := newTestOpt()
+			opt.HTTP.ListenAddr = []string{"127.0.0.1:0"}
+			if test.listen != "" {
+				opt.HTTP.ListenAddr = []string{test.listen}
+			}
+			opt.NoAuth = true
+			opt.AllowHost = test.allowHost
+			opt.Auth.BasicUser = test.user
+			opt.Auth.BasicPass = test.user
+			rcServer, err := newServer(context.Background(), &opt, http.NewServeMux())
+			require.NoError(t, err)
+			require.NoError(t, rcServer.Serve())
+			defer func() {
+				assert.NoError(t, rcServer.Shutdown())
+				rcServer.Wait()
+			}()
+
+			_, port, err := net.SplitHostPort(rcServer.server.Addr().String())
+			require.NoError(t, err)
+			req, err := http.NewRequest("POST", "http://127.0.0.1:"+port+"/rc/noop", strings.NewReader("{}"))
+			require.NoError(t, err)
+			req.Host = test.host
+			req.Header.Set("Content-Type", "application/json")
+			if test.user != "" {
+				req.SetBasicAuth(test.user, test.user)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			assert.Equal(t, test.status, resp.StatusCode)
+		})
+	}
+}
+
+func TestCrossOrigin(t *testing.T) {
+	crossSite := map[string]string{
+		"Origin":         "http://evil.example",
+		"Sec-Fetch-Site": "cross-site",
+	}
+	tests := []testRun{{
+		Name:           "cross-site-form",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `a=b`,
+		ContentType:    "application/x-www-form-urlencoded",
+		RequestHeaders: crossSite,
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		Name:           "cross-site-origin-only",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		ContentType:    "multipart/form-data; boundary=x",
+		RequestHeaders: map[string]string{"Origin": "http://evil.example"},
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		// Browsers preflight this so it can't be from a web page
+		Name:           "cross-site-json",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `{}`,
+		ContentType:    "application/json; charset=utf-8",
+		RequestHeaders: crossSite,
+		Status:         http.StatusOK,
+		Expected:       "{}\n",
+	}, {
+		// Browsers treat this as text/plain and don't preflight it
+		Name:           "cross-site-fake-json",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `{}`,
+		ContentType:    "text/plain; application/json",
+		RequestHeaders: crossSite,
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		Name:           "cross-site-no-content-type",
+		URL:            "rc/noopauth?a=b",
+		Method:         "POST",
+		RequestHeaders: crossSite,
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		// Web pages can't have an origin with this scheme
+		Name:           "app-scheme-origin",
+		URL:            "rc/noopauth?a=b",
+		Method:         "POST",
+		RequestHeaders: map[string]string{"Origin": "tauri://localhost"},
+		Status:         http.StatusOK,
+		Expected:       "{\n\t\"a\": \"b\"\n}\n",
+	}, {
+		Name:           "app-scheme-origin-cross-site",
+		URL:            "rc/noopauth?a=b",
+		Method:         "POST",
+		RequestHeaders: map[string]string{"Origin": "chrome-extension://abcdefgh", "Sec-Fetch-Site": "cross-site"},
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		Name:           "null-origin",
+		URL:            "rc/noopauth?a=b",
+		Method:         "POST",
+		RequestHeaders: map[string]string{"Origin": "null"},
+		Status:         http.StatusForbidden,
+		Contains:       regexp.MustCompile(`cross-origin`),
+	}, {
+		Name:           "allowed-origin",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `{}`,
+		ContentType:    "application/json",
+		RequestHeaders: map[string]string{"Origin": "http://gui.example:5522", "Sec-Fetch-Site": "cross-site"},
+		Status:         http.StatusOK,
+		Expected:       "{}\n",
+	}, {
+		Name:           "same-origin",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `{}`,
+		ContentType:    "application/json",
+		RequestHeaders: map[string]string{"Origin": "http://1.2.3.4", "Sec-Fetch-Site": "same-origin"},
+		Status:         http.StatusOK,
+		Expected:       "{}\n",
+	}, {
+		Name:        "non-browser",
+		URL:         "rc/noopauth",
+		Method:      "POST",
+		Body:        `{}`,
+		ContentType: "application/json",
+		Status:      http.StatusOK,
+		Expected:    "{}\n",
+	}}
+	opt := newTestOpt()
+	opt.Serve = false
+	opt.Files = ""
+	opt.NoAuth = true
+	opt.HTTP.AllowOrigin = "http://gui.example:5522"
+	testServer(t, tests, &opt)
+}
+
+// TestCrossOriginServe checks that a GET which a browser marks as
+// cross-origin can't instantiate inline remotes or local paths, which
+// could run a command without the page needing to read the response.
+func TestCrossOriginServe(t *testing.T) {
+	crossSite := map[string]string{"Sec-Fetch-Site": "cross-site"}
+	forbidden := regexp.MustCompile(`"status": 403`)
+	tests := []testRun{{
+		Name:           "cross-site-inline-remote",
+		URL:            "[:local:" + testFs + "]/file.txt",
+		RequestHeaders: crossSite,
+		Status:         http.StatusForbidden,
+		Contains:       forbidden,
+	}, {
+		Name:           "cross-site-local-path",
+		URL:            remoteURL + "file.txt",
+		RequestHeaders: crossSite,
+		Status:         http.StatusForbidden,
+		Contains:       forbidden,
+	}, {
+		Name:           "cross-site-named-remote",
+		URL:            "[notfoundremote:]/",
+		RequestHeaders: crossSite,
+		Status:         http.StatusInternalServerError,
+		Contains:       regexp.MustCompile(`didn't find section in config file`),
+	}, {
+		Name:           "allowed-origin",
+		URL:            remoteURL + "file.txt",
+		RequestHeaders: map[string]string{"Origin": "http://gui.example:5522", "Sec-Fetch-Site": "cross-site"},
+		Status:         http.StatusOK,
+		Expected:       "this is file1.txt\n",
+	}, {
+		Name:           "same-origin",
+		URL:            remoteURL + "file.txt",
+		RequestHeaders: map[string]string{"Sec-Fetch-Site": "same-origin"},
+		Status:         http.StatusOK,
+		Expected:       "this is file1.txt\n",
+	}, {
+		Name:     "non-browser",
+		URL:      remoteURL + "file.txt",
+		Status:   http.StatusOK,
+		Expected: "this is file1.txt\n",
+	}}
+	opt := newTestOpt()
+	opt.Serve = true
+	opt.NoAuth = true
+	opt.HTTP.AllowOrigin = "http://gui.example:5522"
+	testServer(t, tests, &opt)
+}
+
+func TestCrossOriginAllowAll(t *testing.T) {
+	tests := []testRun{{
+		Name:           "cross-site",
+		URL:            "rc/noopauth",
+		Method:         "POST",
+		Body:           `{}`,
+		ContentType:    "application/json",
+		RequestHeaders: map[string]string{"Origin": "http://elsewhere.example", "Sec-Fetch-Site": "cross-site"},
+		Status:         http.StatusOK,
+		Expected:       "{}\n",
+	}}
+	opt := newTestOpt()
+	opt.Serve = false
+	opt.Files = ""
+	opt.NoAuth = true
+	opt.HTTP.AllowOrigin = "*"
 	testServer(t, tests, &opt)
 }
 

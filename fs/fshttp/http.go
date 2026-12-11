@@ -4,6 +4,7 @@ package fshttp
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -52,6 +53,7 @@ var (
 		Help:     "Path to a unix domain socket to dial to, instead of opening a TCP connection directly",
 		Advanced: true,
 		Default:  "",
+		IsPath:   true,
 	}
 )
 
@@ -85,7 +87,8 @@ func ResetTransport() {
 // string. The password should be an obscured string.
 //
 // On success, it returns a fully populated tls.Certificate struct, including the
-// Leaf certificate field.
+// Leaf certificate field. It returns an error if the key doesn't belong to the
+// certificate.
 func LoadKeyPair(certFile, keyFile, password string) (cert tls.Certificate, err error) {
 	certPEM, err := os.ReadFile(certFile)
 	if err != nil {
@@ -206,6 +209,16 @@ func LoadKeyPair(certFile, keyFile, password string) (cert tls.Certificate, err 
 	cert.Leaf, err = x509.ParseCertificate(cert.Certificate[0])
 	if err != nil {
 		return cert, fmt.Errorf("parse leaf: %w", err)
+	}
+
+	// Check the key belongs to the certificate as tls.X509KeyPair does
+	signer, ok := privKey.(crypto.Signer)
+	if !ok {
+		return cert, fmt.Errorf("unsupported private key type %T", privKey)
+	}
+	pub, ok := signer.Public().(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !pub.Equal(cert.Leaf.PublicKey) {
+		return cert, fmt.Errorf("private key in %s does not match certificate in %s", keyFile, certFile)
 	}
 
 	return cert, nil

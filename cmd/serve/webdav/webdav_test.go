@@ -565,6 +565,65 @@ func TestAuthProxyDownloadOutlivesCache(t *testing.T) {
 	assert.True(t, contents == string(start)+string(rest), "download corrupted")
 }
 
+// TestAuthProxyLocksPerUser checks that a WebDAV lock taken by one
+// auth proxy user can't block or be removed by another user.
+func TestAuthProxyLocksPerUser(t *testing.T) {
+	root := t.TempDir()
+	prog, err := filepath.Abs("../servetest/proxy_code.go")
+	require.NoError(t, err)
+	opt := Opt
+	opt.HTTP.ListenAddr = []string{testBindAddress}
+	proxyOpt := proxy.Opt
+	proxyOpt.AuthProxy = "go run " + prog + " " + root
+	w, err := newWebDAV(context.Background(), nil, &opt, &vfscommon.Opt, &proxyOpt)
+	require.NoError(t, err)
+	go func() {
+		require.NoError(t, w.Serve())
+	}()
+	defer func() { assert.NoError(t, w.Shutdown()) }()
+	fileURL := w.server.URLs()[0] + "file.txt"
+
+	do := func(user, method, body string, headers ...string) *http.Response {
+		req, err := http.NewRequest(method, fileURL, strings.NewReader(body))
+		require.NoError(t, err)
+		req.SetBasicAuth(user, "pass")
+		for i := 0; i < len(headers); i += 2 {
+			req.Header.Set(headers[i], headers[i+1])
+		}
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, resp.Body.Close())
+		return resp
+	}
+	const lockBody = `<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`
+
+	resp := do("alice", "LOCK", lockBody, "Timeout", "Second-600")
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	aliceToken := resp.Header.Get("Lock-Token")
+	require.NotEmpty(t, aliceToken)
+
+	// alice's lock still applies to alice
+	resp = do("alice", "PUT", "alice")
+	assert.Equal(t, http.StatusLocked, resp.StatusCode)
+
+	// bob is not affected by alice's lock
+	resp = do("bob", "LOCK", lockBody, "Timeout", "Second-600")
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	bobToken := resp.Header.Get("Lock-Token")
+	resp = do("bob", "UNLOCK", "", "Lock-Token", bobToken)
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	resp = do("bob", "PUT", "bob")
+	assert.Equal(t, http.StatusCreated, resp.StatusCode)
+
+	// bob can't remove alice's lock with her token
+	resp = do("bob", "UNLOCK", "", "Lock-Token", aliceToken)
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+	resp = do("alice", "UNLOCK", "", "Lock-Token", aliceToken)
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+}
+
 // TestWebDavPathTraversal checks that request paths with "." or ".."
 // components are rejected with 400 before they reach the VFS, so they
 // can't be joined with the Fs root to reach objects outside the
