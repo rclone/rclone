@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -235,5 +236,47 @@ func TestTitlecase(t *testing.T) {
 
 		got := Path(ctx, test.path, false)
 		assert.Equal(t, test.want, got)
+	}
+}
+
+func TestInvalidRegex(t *testing.T) {
+	for _, test := range []struct {
+		path  string
+		isDir bool
+		flags []string
+	}{
+		{"file.txt", false, []string{"regex=[/x"}},
+		{"dir/file.txt", false, []string{"all,regex=[/x"}},
+		{"dir/sub", true, []string{"all,regex=[/x"}},
+		{"file.txt", false, []string{"prefix=a_", "regex=[/x"}},
+	} {
+		ctx, _ := fs.AddConfig(context.Background())
+		require.NoError(t, SetOptions(ctx, test.flags...))
+
+		got := Path(ctx, test.path, test.isDir)
+		assert.Equal(t, test.path, got)
+	}
+}
+
+func TestParseErrorKeepsOriginalName(t *testing.T) {
+	for _, test := range []struct {
+		path  string
+		isDir bool
+		flags []string
+	}{
+		{"file.txt", false, []string{"prefix=a_", "index"}},
+		{"dir/file.txt", false, []string{"all,prefix=a_", "unknown"}},
+		{"dir/sub", true, []string{"all,prefix=a_", "index"}},
+	} {
+		ctx, _ := fs.AddConfig(context.Background())
+		err := SetOptions(ctx, test.flags...)
+		require.Error(t, err)
+
+		opt, err := getOptions(ctx)
+		require.Error(t, err)
+		assert.Nil(t, opt)
+
+		got := Path(ctx, test.path, test.isDir)
+		assert.Equal(t, test.path, got)
 	}
 }
