@@ -460,6 +460,123 @@ func TestNewFilterMakeListR(t *testing.T) {
 	assert.Equal(t, want, listRObjects)
 }
 
+func TestNewFilterMakeListRDir(t *testing.T) {
+	f, err := NewFilter(nil)
+	require.NoError(t, err)
+
+	for _, p := range []string{
+		"config",
+		"path/to/dir",
+		"path/to/dir/file1.png",
+		"/path/to/dir/file2.png",
+		"path/to/dir/sub/file5.png",
+		"/path/to/file3.png",
+		"/path/to/dir2/file4.png",
+		"notfound",
+	} {
+		require.NoError(t, f.AddFile(p))
+	}
+
+	var mu sync.Mutex
+	var newObjects FilesMap
+	var listRObjects FilesMap
+	reset := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		newObjects = FilesMap{}
+		listRObjects = FilesMap{}
+	}
+
+	NewObject := func(ctx context.Context, remote string) (fs.Object, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if remote == "notfound" {
+			return nil, fs.ErrorObjectNotFound
+		}
+		newObjects[remote] = struct{}{}
+		return mockobject.New(remote), nil
+	}
+
+	callback := func(entries fs.DirEntries) error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, entry := range entries {
+			listRObjects[entry.Remote()] = struct{}{}
+		}
+		return nil
+	}
+
+	listR := f.MakeListR(context.Background(), NewObject)
+
+	for _, tc := range []struct {
+		name string
+		dir  string
+		want FilesMap
+	}{
+		{
+			name: "subdirectory",
+			dir:  "path/to/dir",
+			want: FilesMap{
+				"path/to/dir/file1.png":     {},
+				"path/to/dir/file2.png":     {},
+				"path/to/dir/sub/file5.png": {},
+			},
+		},
+		{
+			name: "leading_and_trailing_slashes",
+			dir:  "/path/to/dir/",
+			want: FilesMap{
+				"path/to/dir/file1.png":     {},
+				"path/to/dir/file2.png":     {},
+				"path/to/dir/sub/file5.png": {},
+			},
+		},
+		{
+			name: "parent_directory",
+			dir:  "path/to",
+			want: FilesMap{
+				"path/to/dir":               {},
+				"path/to/dir/file1.png":     {},
+				"path/to/dir/file2.png":     {},
+				"path/to/dir/sub/file5.png": {},
+				"path/to/file3.png":         {},
+				"path/to/dir2/file4.png":    {},
+			},
+		},
+		{
+			name: "nonexistent_directory",
+			dir:  "nonexistent",
+			want: FilesMap{},
+		},
+		{
+			name: "file_name_not_directory",
+			dir:  "config",
+			want: FilesMap{},
+		},
+		{
+			name: "root_slash",
+			dir:  "/",
+			want: FilesMap{
+				"config":                    {},
+				"path/to/dir":               {},
+				"path/to/dir/file1.png":     {},
+				"path/to/dir/file2.png":     {},
+				"path/to/dir/sub/file5.png": {},
+				"path/to/file3.png":         {},
+				"path/to/dir2/file4.png":    {},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reset()
+			err := listR(context.Background(), tc.dir, callback)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, newObjects)
+			assert.Equal(t, tc.want, listRObjects)
+		})
+	}
+}
+
 func TestNewFilterMinSize(t *testing.T) {
 	f, err := NewFilter(nil)
 	require.NoError(t, err)
