@@ -580,6 +580,44 @@ func TestNotFoundInMultistatus(t *testing.T) {
 	assert.Equal(t, fs.ErrorDirNotFound, err)
 }
 
+// TestDirMoveDoesNotOverwrite checks that DirMove doesn't replace a
+// destination which is created after its existence check.
+func TestDirMoveDoesNotOverwrite(t *testing.T) {
+	var overwritten atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			// The destination doesn't exist when DirMove checks for it
+			w.WriteHeader(http.StatusNotFound)
+		case "MOVE":
+			// The destination exists by the time the MOVE arrives
+			if r.Header.Get("Overwrite") == "F" {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			overwritten.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer ts.Close()
+
+	configfile.Install()
+	m := configmap.Simple{
+		"type": "webdav",
+		"url":  ts.URL,
+	}
+	ctx := context.Background()
+	f, err := webdav.NewFs(ctx, remoteName, "", m)
+	require.NoError(t, err)
+
+	err = f.Features().DirMove(ctx, f, "src", "dst")
+	assert.ErrorIs(t, err, fs.ErrorDirExists)
+	assert.False(t, overwritten.Load(), "existing destination was overwritten")
+}
+
 // TestNextcloudPublicShareHeader checks X-Requested-With is sent for
 // Nextcloud public shares unless the user overrides it.
 func TestNextcloudPublicShareHeader(t *testing.T) {
