@@ -140,6 +140,9 @@ func AddConfig(ctx context.Context, in Params) (context.Context, error) {
 	if err := ParseOptions(in, "_config", ci); err != nil {
 		return ctx, err
 	}
+	if err := ci.Check(); err != nil {
+		return ctx, err
+	}
 	return ctx, nil
 }
 

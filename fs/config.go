@@ -739,6 +739,17 @@ var LogReload = func(*ConfigInfo) error { return nil }
 
 // Reload assumes the config has been edited and does what is necessary to make it live
 func (ci *ConfigInfo) Reload(ctx context.Context) error {
+	if err := ci.Check(); err != nil {
+		return err
+	}
+	return LogReload(ci)
+}
+
+// Check normalises the config and returns an error if it is invalid.
+//
+// Unlike Reload it has no process-wide effects, so it can be used on
+// a config made for a single call.
+func (ci *ConfigInfo) Check() error {
 	// Set -vv if --dump is in use
 	if ci.Dump != 0 && ci.LogLevel != LogLevelDebug {
 		Logf(nil, "Automatically setting -vv as --dump is enabled")
@@ -789,7 +800,7 @@ func (ci *ConfigInfo) Reload(ctx context.Context) error {
 	nonZero(&ci.Transfers)
 	nonZero(&ci.Checkers)
 
-	return LogReload(ci)
+	return nil
 }
 
 // InitialLogLevel performs a simple check for debug flags to enable

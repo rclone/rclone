@@ -130,14 +130,25 @@ func addConfigToContext(ctx context.Context, configName string, config configmap
 	if err != nil {
 		return ctx, fmt.Errorf("failed to set override config variables %q: %w", overrideKeys, err)
 	}
+	err = ci.Check()
+	if err != nil {
+		return ctx, fmt.Errorf("invalid override config variables %q: %w", overrideKeys, err)
+	}
 	Debugf(configName, "Set overridden config %q for backend startup", overrideKeys)
 	// Set the global context unless this Fs is being created for an rc request
 	if len(globalConfig) != 0 && !IsRCRequest(ctx) {
 		globalCI := GetConfig(context.Background())
-		err = configstruct.Set(globalConfig, globalCI)
+		// Check a copy so an invalid value leaves the global config alone
+		newGlobalCI := *globalCI
+		err = configstruct.Set(globalConfig, &newGlobalCI)
 		if err != nil {
 			return ctx, fmt.Errorf("failed to set global config variables %q: %w", globalKeys, err)
 		}
+		err = newGlobalCI.Check()
+		if err != nil {
+			return ctx, fmt.Errorf("invalid global config variables %q: %w", globalKeys, err)
+		}
+		*globalCI = newGlobalCI
 		Debugf(configName, "Set global config %q at backend startup", overrideKeys)
 	}
 	return newCtx, nil

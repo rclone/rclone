@@ -176,3 +176,22 @@ func TestOptionsDontChangeParent(t *testing.T) {
 		})
 	}
 }
+
+// AddConfig must check the config it makes, raising counts of zero or
+// less to 1 and refusing invalid combinations.
+func TestAddConfigCheck(t *testing.T) {
+	for _, in := range []Params{
+		{"_config": Params{"Transfers": 0, "Checkers": -1, "LowLevelRetries": 0}},
+		{"transfers": 0, "checkers": -1, "low_level_retries": 0},
+	} {
+		ctx, err := AddConfig(context.Background(), in)
+		require.NoError(t, err)
+		ci := fs.GetConfig(ctx)
+		assert.Equal(t, 1, ci.Transfers)
+		assert.Equal(t, 1, ci.Checkers)
+		assert.Equal(t, 1, ci.LowLevelRetries)
+	}
+
+	_, err := AddConfig(context.Background(), Params{"_config": Params{"CompareDest": []string{"a:"}, "CopyDest": []string{"b:"}}})
+	assert.ErrorContains(t, err, "compare-dest")
+}
