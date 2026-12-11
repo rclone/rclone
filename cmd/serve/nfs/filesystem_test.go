@@ -3,9 +3,11 @@
 package nfs
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	_ "github.com/rclone/rclone/backend/memory"
@@ -97,4 +99,76 @@ func TestPathTraversal(t *testing.T) {
 		fstest.NewItem("outside-secret.txt", "SECRET", modTime),
 		fstest.NewItem("served-root/inside.txt", "INSIDE", modTime),
 	}, []string{"served-root"}, fs.GetModifyWindow(ctx, outside))
+}
+
+// TestConcurrentWrites reproduces concurrent go-nfs WRITE RPCs (OpenFile,
+// Seek, Write, Close) targeting non-overlapping ranges of the same file.
+func TestConcurrentWrites(t *testing.T) {
+	ctx := t.Context()
+	f, err := fs.NewFs(ctx, t.TempDir())
+	require.NoError(t, err)
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	v := vfs.New(ctx, f, &opt)
+	defer v.Shutdown()
+	bfs := &FS{vfs: v}
+
+	const (
+		numChunks = 16
+		chunkSize = 32 * 1024
+	)
+
+	// Run several files so intermittent races show up reliably.
+	for fileIdx := range 10 {
+		name := "file" + string(rune('0'+fileIdx)) + ".bin"
+		created, err := bfs.Create(name)
+		require.NoError(t, err)
+		require.NoError(t, created.Close())
+
+		var wg sync.WaitGroup
+		errs := make(chan error, numChunks)
+		for i := range numChunks {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				fh, err := bfs.OpenFile(name, os.O_RDWR, 0666)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if _, err := fh.Seek(int64(idx*chunkSize), io.SeekStart); err != nil {
+					_ = fh.Close()
+					errs <- err
+					return
+				}
+				chunk := bytes.Repeat([]byte{byte(idx + 1)}, chunkSize)
+				if _, err := fh.Write(chunk); err != nil {
+					_ = fh.Close()
+					errs <- err
+					return
+				}
+				if err := fh.Close(); err != nil {
+					errs <- err
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err)
+		}
+
+		fh, err := bfs.Open(name)
+		require.NoError(t, err)
+		got, err := io.ReadAll(fh)
+		require.NoError(t, fh.Close())
+		require.NoError(t, err)
+
+		require.Len(t, got, numChunks*chunkSize, "file %s truncated", name)
+		for i := range numChunks {
+			want := bytes.Repeat([]byte{byte(i + 1)}, chunkSize)
+			chunk := got[i*chunkSize : (i+1)*chunkSize]
+			require.True(t, bytes.Equal(chunk, want), "file %s chunk %d corrupted", name, i)
+		}
+	}
 }

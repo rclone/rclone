@@ -58,8 +58,17 @@ func (s *Server) Shutdown() error {
 	return s.listener.Close()
 }
 
+// concurrentHandlers limits how many RPC requests on a single connection
+// can run concurrently. macOS reads ahead up to 16 READs per file, so this
+// needs headroom to avoid blocked reads filling every slot.
+const concurrentHandlers = 64
+
 // Serve starts the server
 func (s *Server) Serve() (err error) {
 	fs.Logf(nil, "NFS Server running at %s\n", s.listener.Addr())
-	return nfs.Serve(s.listener, s.handler)
+	srv := &nfs.Server{
+		Handler:            s.handler,
+		ConcurrentHandlers: concurrentHandlers,
+	}
+	return srv.Serve(s.listener)
 }
