@@ -257,6 +257,9 @@ func makeTestState(t *testing.T) testState {
 		server: &server{
 			reader: bufio.NewReader(stdinR),
 			writer: stdoutW,
+
+			// The fstest remote may be a backend or include options.
+			allowConnectionStrings: true,
 		},
 		mockStdinW:       stdinW,
 		mockStdoutReader: bufio.NewReader(stdoutR),
@@ -1401,6 +1404,115 @@ func TestReadLineHasShortDeadline(t *testing.T) {
 	}
 
 	require.EventuallyWithT(t, idempotentConditionFunc, timeoutForTest, tickDuration)
+}
+
+// git-annex only sends INITREMOTE when a remote is set up, so check the remote
+// name is validated by the requests which use it.
+func TestRemoteNameValidatedOnUse(t *testing.T) {
+	srcFile := filepath.Join(t.TempDir(), "file.txt")
+	require.NoError(t, os.WriteFile(srcFile, []byte("HELLO"), 0600))
+
+	for _, request := range []struct {
+		send string
+		want string
+	}{
+		{"TRANSFER STORE Key " + srcFile, "TRANSFER-FAILURE STORE Key "},
+		{"TRANSFER RETRIEVE Key " + srcFile, "TRANSFER-FAILURE RETRIEVE Key "},
+		// CHECKPRESENT-FAILURE would tell git-annex that the key is missing.
+		{"CHECKPRESENT Key", "CHECKPRESENT-UNKNOWN Key "},
+		{"REMOVE Key", "REMOVE-FAILURE Key "},
+	} {
+		t.Run(request.want, func(t *testing.T) {
+			h := makeTestState(t)
+			h.remoteName = "notARemote,type=memory:"
+			h.remotePrefix = "prefix"
+			h.preconfigureServer()
+
+			serverErrorChan := make(chan error, 1)
+			go func() { serverErrorChan <- h.server.run() }()
+
+			h.requireReadLineExact("VERSION 1")
+			h.requireWriteLine(request.send)
+			line := h.requireReadLine()
+			require.NoError(t, h.mockStdinW.Close())
+
+			assert.True(t, strings.HasPrefix(line, request.want), line)
+			assert.ErrorContains(t, <-serverErrorChan, "remote name is not valid")
+		})
+	}
+}
+
+func TestConnectionStringsRefused(t *testing.T) {
+	t.Setenv("RCLONE_CONFIG_FAKE_REMOTE_TYPE", "memory")
+
+	for _, test := range []struct {
+		remoteName string
+		ok         bool
+	}{
+		{"fake_remote", true},
+		{"fake_remote:", true},
+		{"Fake_Remote", true},
+		{"Fake_Remote:", true},
+		{"Fake_Remote,type=local:", false},
+		{":memory:", false},
+		{":local:", false},
+		{":memory,description=banana:", false},
+		{":alias,remote=':memory:':", false},
+		{"fake_remote,description=banana:", false},
+		{"fake_remote,type=local:", false},
+		{"fake_remote,global.dry_run:", false},
+		{"fake_remote,description=banana", false},
+		{"not_a_remote,type=memory:", false},
+		{"fake_remote:path", false},
+		{":", false},
+		{"", false},
+	} {
+		t.Run(test.remoteName, func(t *testing.T) {
+			err := validateRemoteName(test.remoteName, false)
+			if test.ok {
+				assert.NoError(t, err)
+			} else {
+				assert.Error(t, err)
+			}
+		})
+	}
+}
+
+// Connection strings must be refused by each request in the configuration
+// that the gitannex command uses.
+func TestConnectionStringsRefusedOnUse(t *testing.T) {
+	srcFile := filepath.Join(t.TempDir(), "file.txt")
+	require.NoError(t, os.WriteFile(srcFile, []byte("HELLO"), 0600))
+
+	for _, request := range []struct {
+		send string
+		want string
+	}{
+		{"INITREMOTE", "INITREMOTE-FAILURE "},
+		{"TRANSFER STORE Key " + srcFile, "TRANSFER-FAILURE STORE Key "},
+		{"TRANSFER RETRIEVE Key " + srcFile, "TRANSFER-FAILURE RETRIEVE Key "},
+		{"CHECKPRESENT Key", "CHECKPRESENT-UNKNOWN Key "},
+		{"REMOVE Key", "REMOVE-FAILURE Key "},
+	} {
+		t.Run(request.want, func(t *testing.T) {
+			h := makeTestState(t)
+			h.server.allowConnectionStrings = false
+			h.remoteName = ":memory:"
+			h.remotePrefix = "prefix"
+			h.preconfigureServer()
+
+			serverErrorChan := make(chan error, 1)
+			go func() { serverErrorChan <- h.server.run() }()
+
+			h.requireReadLineExact("VERSION 1")
+			h.requireWriteLine(request.send)
+			line := h.requireReadLine()
+			require.NoError(t, h.mockStdinW.Close())
+
+			assert.True(t, strings.HasPrefix(line, request.want), line)
+			assert.ErrorContains(t, <-serverErrorChan, "must be the name of a configured remote")
+		})
+	}
 }
 
 // TestMain drives the tests

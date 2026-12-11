@@ -13,6 +13,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	chi "github.com/go-chi/chi/v5"
@@ -239,6 +240,11 @@ type WebDAV struct {
 	webdavhandler *webdav.Handler
 	ctx           context.Context // for global config
 	etagHashType  hash.Type
+
+	// With an auth proxy each user gets their own handler so that
+	// locks are kept apart as the users' files are.
+	userHandlersMu sync.Mutex
+	userHandlers   map[string]*webdav.Handler
 }
 
 func webDAVCompressMiddleware() func(http.Handler) http.Handler {
@@ -266,6 +272,7 @@ func newWebDAV(ctx context.Context, f fs.Fs, opt *Options, vfsOpt *vfscommon.Opt
 		opt:          *opt,
 		provider:     proxy.NewProvider(ctx, f, vfsOpt, proxyOpt),
 		etagHashType: hash.None,
+		userHandlers: make(map[string]*webdav.Handler),
 	}
 	defer func() {
 		if err != nil {
@@ -335,6 +342,39 @@ func newWebDAV(ctx context.Context, f fs.Fs, opt *Options, vfsOpt *vfscommon.Opt
 	}
 
 	return w, nil
+}
+
+// handler returns the webdav handler for the backend serving the request.
+//
+// When using an auth proxy each backend gets its own lock system, as
+// lock names and tokens from one user's backend must not apply to
+// another's.
+func (w *WebDAV) handler(r *http.Request) *webdav.Handler {
+	if !w.provider.IsProxy() {
+		return w.webdavhandler
+	}
+	VFS, err := w.getVFS(r.Context())
+	if err != nil {
+		// No locks can be kept without a VFS as every file
+		// operation will fail, so the shared handler is safe here.
+		return w.webdavhandler
+	}
+	// The proxy names the backend after the user, credentials and
+	// client IP, so this is stable across VFS cache expiry.
+	key := fs.ConfigString(VFS.Fs())
+	w.userHandlersMu.Lock()
+	defer w.userHandlersMu.Unlock()
+	h := w.userHandlers[key]
+	if h == nil {
+		h = &webdav.Handler{
+			Prefix:     w.webdavhandler.Prefix,
+			FileSystem: w.webdavhandler.FileSystem,
+			LockSystem: webdav.NewMemLS(),
+			Logger:     w.webdavhandler.Logger,
+		}
+		w.userHandlers[key] = h
+	}
+	return h
 }
 
 // Gets the VFS in use for this request
@@ -433,7 +473,7 @@ func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	// return absolute references.
 	r.URL.Path = w.opt.HTTP.BaseURL + r.URL.Path
 	wrw := &webdavRW{ResponseWriter: rw}
-	w.webdavhandler.ServeHTTP(wrw, r)
+	w.handler(r).ServeHTTP(wrw, r)
 
 	if wrw.isSuccessfull() {
 		w.postprocess(r, remote)

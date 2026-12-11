@@ -242,6 +242,10 @@ type Option struct {
 	Advanced   bool             // set if this is an advanced config option
 	Exclusive  bool             // set if the answer can only be one of the examples (empty string allowed unless Required or Default is set)
 	Sensitive  bool             // set if this option should be redacted when using rclone config redacted
+	Global     bool             `json:",omitempty"` // set if only the global value is used, so the option must be set with options/set and not per call
+	Exec       bool             `json:",omitempty"` // set if the value is a program which rclone runs on this machine
+	IsPath     bool             `json:",omitempty"` // set if the value is a path on this machine which rclone reads or writes
+	Written    bool             `json:",omitempty"` // set if the backend may write a new value to the config while it runs, e.g. a refreshed token
 }
 
 // BaseOption is an alias for Option used internally

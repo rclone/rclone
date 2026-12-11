@@ -3,9 +3,11 @@ package configfile
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -271,7 +273,43 @@ func (s *Storage) GetValue(section string, key string) (value string, found bool
 	return value, true
 }
 
+var (
+	errNewline   = errors.New("contains a newline")
+	errQuoted    = errors.New(`starts with """`)
+	errReference = errors.New("contains a %(key)s reference")
+
+	// matches what goconfig expands when reading a value
+	referenceRe = regexp.MustCompile(`%\([^)]+\)s`)
+)
+
+// CheckValue returns an error if it isn't safe to store value in the
+// config file.
+//
+// The error doesn't include the value as it may be secret.
+func CheckValue(value string) error {
+	// Values may come from the server so must not be able to make
+	// extra keys and sections, make the config file unreadable, read
+	// other keys or use up all the memory when expanded.
+	if strings.Contains(value, "\n") {
+		return errNewline
+	}
+	// goconfig doesn't escape these on writing unless there is a
+	// backtick, and reads them as quoted if there is room for both quotes.
+	trimmed := strings.TrimSpace(value)
+	if len(trimmed) >= 6 && strings.HasPrefix(trimmed, `"""`) && !strings.Contains(trimmed, "`") {
+		return errQuoted
+	}
+	if referenceRe.MatchString(value) {
+		return errReference
+	}
+	return nil
+}
+
 // SetValue sets the value under key in section
+//
+// Trailing line endings are removed from value. If section or key
+// contain a newline or value doesn't pass CheckValue then an error is
+// logged and the value is not set.
 func (s *Storage) SetValue(section string, key string, value string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -279,6 +317,15 @@ func (s *Storage) SetValue(section string, key string, value string) {
 	s._check()
 	if strings.HasPrefix(section, ":") {
 		fs.Logf(nil, "Can't save config %q for on the fly backend %q", key, section)
+		return
+	}
+	value = strings.TrimRight(value, "\r\n")
+	err := CheckValue(value)
+	if strings.Contains(section, "\n") || strings.Contains(key, "\n") {
+		err = errNewline
+	}
+	if err != nil {
+		fs.Errorf(nil, "Not saving config %q in section %q: %v", key, section, err)
 		return
 	}
 	s.gc.SetValue(section, key, value)

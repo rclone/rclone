@@ -119,6 +119,7 @@ func init() {
 			Name:     "bearer_token_command",
 			Help:     "Command to run to get a bearer token.",
 			Advanced: true,
+			Exec:     true,
 		}, {
 			Name:     config.ConfigEncoding,
 			Help:     configEncodingHelp,

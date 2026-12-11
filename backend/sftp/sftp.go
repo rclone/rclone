@@ -96,8 +96,9 @@ This will generate the single line correctly:
 If specified, it will override the key_file parameter.`,
 			Sensitive: true,
 		}, {
-			Name: "key_file",
-			Help: "Path to PEM-encoded private key file.\n\nLeave blank or set key-use-agent to use ssh-agent." + env.ShellExpandHelp,
+			Name:   "key_file",
+			Help:   "Path to PEM-encoded private key file.\n\nLeave blank or set key-use-agent to use ssh-agent." + env.ShellExpandHelp,
+			IsPath: true,
 		}, {
 			Name: "key_file_pass",
 			Help: `The passphrase to decrypt the PEM-encoded private key file.
@@ -116,6 +117,7 @@ If specified will override pubkey_file.`,
 			Help: `Optional path to public key file.
 
 Set this if you have a signed certificate you want to use for authentication.` + env.ShellExpandHelp,
+			IsPath: true,
 		}, {
 			Name: "known_hosts_file",
 			Help: `Optional path to known_hosts file.
@@ -126,6 +128,7 @@ Set this value to enable server host key validation. Set to ` + "`none`" + ` to 
 				Value: "~/.ssh/known_hosts",
 				Help:  "Use OpenSSH's known_hosts file.",
 			}},
+			IsPath: true,
 		}, {
 			Name:    "pin_host_key",
 			Default: false,
@@ -169,6 +172,7 @@ value directly.
 
 At most ` + strconv.Itoa(maxHostKeys) + ` entries may be pinned.`,
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name: "key_use_agent",
 			Help: `When set forces the usage of the ssh-agent.
@@ -276,6 +280,7 @@ E.g. the second example above should be rewritten as:
 					Help:  "Windows Command Prompt",
 				},
 			},
+			Written: true,
 		}, {
 			Name:     "hashes",
 			Help:     `Comma separated list of supported checksum types.`,
@@ -286,36 +291,43 @@ E.g. the second example above should be rewritten as:
 			Default:  "",
 			Help:     "The command used to read MD5 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "sha1sum_command",
 			Default:  "",
 			Help:     "The command used to read SHA-1 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "crc32sum_command",
 			Default:  "",
 			Help:     "The command used to read CRC-32 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "sha256sum_command",
 			Default:  "",
 			Help:     "The command used to read SHA-256 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "blake3sum_command",
 			Default:  "",
 			Help:     "The command used to read BLAKE3 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "xxh3sum_command",
 			Default:  "",
 			Help:     "The command used to read XXH3 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "xxh128sum_command",
 			Default:  "",
 			Help:     "The command used to read XXH128 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:    "skip_links",
 			Default: false,
@@ -583,6 +595,7 @@ An example setting might be:
 Note that when using an external ssh binary rclone makes a new ssh
 connection for every hash it calculates.
 `,
+			Exec: true,
 		}, {
 			Name:    "socks_proxy",
 			Default: "",
