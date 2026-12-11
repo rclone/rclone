@@ -6,6 +6,7 @@ package sftp
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -1113,6 +1114,29 @@ func pinnedHostKeyAlgorithms(keys map[string][][]byte) []string {
 	return algos
 }
 
+// knownHostsKeyAlgorithms returns host-key algorithms for the known keys at address.
+func knownHostsKeyAlgorithms(callback ssh.HostKeyCallback, address string) []string {
+	// Probe with a zero key to obtain the matching entries, including hashed hosts.
+	key, _ := ssh.NewPublicKey(make(ed25519.PublicKey, ed25519.PublicKeySize))
+	err := callback(address, &net.TCPAddr{}, key)
+	var keyErr *knownhosts.KeyError
+	if !errors.As(err, &keyErr) || len(keyErr.Want) == 0 {
+		return nil
+	}
+	keys := make(map[string][][]byte)
+	for _, knownKey := range keyErr.Want {
+		keys[knownKey.Key.Type()] = nil
+	}
+	// A trusted certificate authority can sign host keys of any type.
+	var algos []string
+	for _, algo := range append(ssh.SupportedAlgorithms().HostKeys, ssh.InsecureAlgorithms().HostKeys...) {
+		if strings.Contains(algo, "-cert-") {
+			algos = append(algos, algo)
+		}
+	}
+	return append(algos, pinnedHostKeyAlgorithms(keys)...)
+}
+
 // formatPinnedFingerprints returns a comma-separated list of SHA256
 // fingerprints for the supplied marshalled public keys, suitable for
 // inclusion in user-facing error messages.
@@ -1344,6 +1368,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			return nil, fmt.Errorf("couldn't parse known_hosts_file: %w", err)
 		}
 		sshConfig.HostKeyCallback = hostcallback
+		if len(opt.HostKeyAlgorithms) == 0 {
+			sshConfig.HostKeyAlgorithms = knownHostsKeyAlgorithms(hostcallback, net.JoinHostPort(opt.Host, opt.Port))
+		}
 		if opt.PinHostKey || len(opt.HostKeys) > 0 {
 			fs.Logf(name, "known_hosts_file is set; ignoring pin_host_key and host_keys")
 		}
