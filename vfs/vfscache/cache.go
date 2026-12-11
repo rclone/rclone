@@ -316,6 +316,17 @@ func (c *Cache) put(name string, item *Item) (oldItem *Item) {
 	return oldItem
 }
 
+// nameReused reports whether name is currently mapped to a different item.
+//
+// Must not be called with Item.mu held.
+func (c *Cache) nameReused(name string, item *Item) bool {
+	name = clean(name)
+	c.mu.Lock()
+	existing := c.item[name]
+	c.mu.Unlock()
+	return existing != nil && existing != item
+}
+
 // InUse returns whether the name is in use in the cache
 //
 // name should be a remote path not an osPath
