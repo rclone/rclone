@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -147,7 +148,17 @@ func (rx *resumableUpload) transferChunk(ctx context.Context, start int64, chunk
 	}
 	defer googleapi.CloseBody(res)
 	if res.StatusCode == statusResumeIncomplete {
-		rx.committed = parseCommitted(res.Header.Get("Range"))
+		committed, err := parseCommitted(res.Header.Get("Range"))
+		if err != nil {
+			// Not statusResumeIncomplete: the pacer closures in Upload
+			// nil the error for 308/200/201, which would silently treat
+			// an unparseable Range as "everything committed" — the same
+			// corruption applying a missing Range here is meant to fix,
+			// via a garbled header instead. 598 matches the decode-error
+			// path below.
+			return 598, err
+		}
+		rx.committed = committed
 		return res.StatusCode, nil
 	}
 	err = googleapi.CheckResponse(res)
@@ -299,18 +310,24 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
 const maxPartialRounds = 5
 
 // parseCommitted returns the number of bytes the server has committed
-// from a resumable upload "Range: bytes=0-N" header, or -1 if the
-// header is missing or not understood.
-func parseCommitted(rangeHeader string) int64 {
+// from a resumable upload "Range: bytes=0-N" header. A missing header
+// returns -1 with no error (callers assume the chunk was fully received,
+// the long-standing behaviour). A present but unparseable header is an
+// error: treating it like a missing one would advance past bytes the
+// server may only partly have committed.
+func parseCommitted(rangeHeader string) (int64, error) {
+	if rangeHeader == "" {
+		return -1, nil
+	}
 	after, ok := strings.CutPrefix(rangeHeader, "bytes=0-")
 	if !ok {
-		return -1
+		return -1, fmt.Errorf("drive: resumable upload: unrecognised Range header %q", rangeHeader)
 	}
 	end, err := strconv.ParseInt(after, 10, 64)
-	if err != nil || end < 0 {
-		return -1
+	if err != nil || end < 0 || end == math.MaxInt64 {
+		return -1, fmt.Errorf("drive: resumable upload: unparseable Range header %q", rangeHeader)
 	}
-	return end + 1
+	return end + 1, nil
 }
 
 // offsetReadSeeker presents rs from offset off onwards, so that

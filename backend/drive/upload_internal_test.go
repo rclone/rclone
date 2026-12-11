@@ -183,6 +183,30 @@ func TestResumableUploadMissingRange(t *testing.T) {
 	assert.Equal(t, content, received)
 }
 
+// TestResumableUploadMalformedRange checks that a 308 with a present but
+// unparseable Range header fails instead of advancing as if the whole
+// chunk had been committed (unlike a missing Range header).
+func TestResumableUploadMalformedRange(t *testing.T) {
+	content := bytes.Repeat([]byte("x"), 1000)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		calls.Add(1)
+		w.Header().Set("Range", "bytes=0-abc") // garbled committed range
+		w.WriteHeader(statusResumeIncomplete)
+	}))
+	defer server.Close()
+
+	f := &Fs{pacer: fs.NewPacer(context.Background(), pacer.NewGoogleDrive()), client: server.Client()}
+	f.opt.ChunkSize = 1000
+	rx := &resumableUpload{f: f, remote: "remote", URI: server.URL, Media: bytes.NewReader(content),
+		MediaType: "application/octet-stream", ContentLength: int64(len(content))}
+
+	_, err := rx.Upload(context.Background())
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "unparseable Range header")
+}
+
 // TestResumableUploadOverCommitted checks that a Range claiming more bytes
 // than were sent for the chunk is rejected rather than silently accepted.
 func TestResumableUploadOverCommitted(t *testing.T) {
@@ -261,9 +285,29 @@ func TestResumableUploadPartialRoundsExhausted(t *testing.T) {
 }
 
 func TestParseCommitted(t *testing.T) {
-	assert.Equal(t, int64(1000), parseCommitted("bytes=0-999"))
-	assert.Equal(t, int64(1), parseCommitted("bytes=0-0"))
-	assert.Equal(t, int64(-1), parseCommitted(""))
-	assert.Equal(t, int64(-1), parseCommitted("bytes=5-9"))
-	assert.Equal(t, int64(-1), parseCommitted("bytes=0-x"))
+	for header, want := range map[string]int64{
+		"bytes=0-999": 1000,
+		"bytes=0-0":   1,
+		// A missing header keeps the assume-fully-committed behaviour.
+		"": -1,
+	} {
+		got, err := parseCommitted(header)
+		require.NoError(t, err, "header %q", header)
+		assert.Equal(t, want, got, "header %q", header)
+	}
+
+	// Present but unparseable headers must error, not silently read as
+	// "missing" — including a non-zero start, trailing junk, a negative
+	// or unparseable end, and MaxInt64 (whose +1 would wrap negative).
+	for _, header := range []string{
+		"bytes=5-9",
+		"bytes=0-x",
+		"bytes=0-999junk",
+		"bytes=0--1",
+		"bytes=0-9223372036854775807",
+		"nonsense",
+	} {
+		_, err := parseCommitted(header)
+		assert.Error(t, err, "header %q", header)
+	}
 }
