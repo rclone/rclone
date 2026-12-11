@@ -344,6 +344,27 @@ func TestOptionsSetInteractive(t *testing.T) {
 	ci.Interactive = false
 }
 
+// options/set can't set a name transform which runs a program
+func TestOptionsSetNameTransformCommand(t *testing.T) {
+	ci := fs.GetConfig(context.Background())
+	require.Empty(t, ci.NameTransform)
+	call := Calls.Get("options/set")
+	_, err := call.Fn(context.Background(), Params{
+		"main": Params{"NameTransform": []string{"all,command=sh"}},
+	})
+	assert.ErrorContains(t, err, `"all,command=sh" runs a program`)
+	assert.Empty(t, ci.NameTransform)
+	ci.NameTransform = nil
+
+	// One which doesn't is fine
+	_, err = call.Fn(context.Background(), Params{
+		"main": Params{"NameTransform": []string{"prefix=x"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"prefix=x"}, ci.NameTransform)
+	ci.NameTransform = nil
+}
+
 func TestDeepCopy(t *testing.T) {
 	type inner struct {
 		List []string

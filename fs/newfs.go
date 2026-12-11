@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -62,7 +61,7 @@ func NewFs(ctx context.Context, path string) (Fs, error) {
 		return nil, err
 	}
 	if IsRCRequest(ctx) {
-		err = CheckRCRemoteConfig(fsInfo, connectionStringConfig, OptionSourceRCRemote)
+		err = CheckRCRemoteConfig(ctx, fsInfo, connectionStringConfig, OptionSourceRCRemote)
 		if err != nil {
 			return nil, err
 		}
@@ -181,10 +180,11 @@ func ConfigFs(path string) (fsInfo *RegInfo, configName, fsPath string, config *
 
 // CheckRCRemoteConfig returns an error if config for a remote of type
 // fsInfo, set by an rc call from source, sets options which can't be
-// set that way, either the backend's own or main options in override.
-// and global. keys.
-func CheckRCRemoteConfig(fsInfo *RegInfo, config configmap.Simple, source OptionSource) error {
+// set that way, either the backend's own options or main options in
+// override.* and global.* keys.
+func CheckRCRemoteConfig(ctx context.Context, fsInfo *RegInfo, config configmap.Simple, source OptionSource) error {
 	keys := slices.Sorted(maps.Keys(config))
+	parent := GetConfig(ctx)
 	for _, key := range keys {
 		var opt *Option
 		isMain := true
@@ -202,10 +202,18 @@ func CheckRCRemoteConfig(fsInfo *RegInfo, config configmap.Simple, source Option
 		if err := opt.CheckSource(source); err != nil {
 			return err
 		}
-		if isMain && opt.Name == "interactive" {
-			if interactive, _ := strconv.ParseBool(config[key]); interactive {
-				return ErrInteractiveRC
-			}
+		if !isMain {
+			continue
+		}
+		// Check each key on its own as override.* and global.*
+		// keys for the same option are both used, global.* when
+		// the remote is used outside the rc.
+		_, ci := AddConfig(ctx)
+		if err := configstruct.Set(configmap.Simple{opt.Name: config[key]}, ci); err != nil {
+			continue // addConfigToContext reports this
+		}
+		if err := ci.CheckRC(parent); err != nil {
+			return err
 		}
 	}
 	return nil

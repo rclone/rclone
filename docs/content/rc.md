@@ -151,7 +151,8 @@ option, are programs which rclone runs. A remote used by an rc call
 can't set them in its connection string, either directly (e.g.
 `:sftp,ssh='...':`) or in `override.*` and `global.*` keys. Nor can
 `_config`, [options/set](#options-set) or the option parameters of calls
-such as `serve/start` (e.g. `auth_proxy`) set them.
+such as `serve/start` (e.g. `auth_proxy`) set them. The same goes
+for a `name_transform` entry which uses `command=` to run a program.
 
 Nor can [config/create](#config-create), [config/update](#config-update)
 or [config/password](#config-password) write them to the config file,

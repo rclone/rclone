@@ -669,7 +669,7 @@ func checkRCParams(ctx context.Context, ri *fs.RegInfo, keyValues rc.Params) err
 	for k, v := range keyValues {
 		config[k] = fmt.Sprint(v)
 	}
-	return fs.CheckRCRemoteConfig(ri, config, fs.OptionSourceRCConfigFile)
+	return fs.CheckRCRemoteConfig(ctx, ri, config, fs.OptionSourceRCConfigFile)
 }
 
 // UpdateRemote adds the keyValues passed in to the remote of name.

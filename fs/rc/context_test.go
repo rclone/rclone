@@ -212,6 +212,8 @@ func TestAddConfigRefused(t *testing.T) {
 		{Params{"_config": Params{"PaſswordCommand": []string{"sh"}}}, `"password_command" runs a program`},
 		{Params{"_config": Params{"Interactive": true}}, `"interactive" can't be set over the rc`},
 		{Params{"interactive": true}, `"interactive" can't be set over the rc`},
+		{Params{"_config": Params{"NameTransform": []string{"prefix=x", "command=sh"}}}, `"command=sh" runs a program`},
+		{Params{"name_transform": []string{"file,Command=sh"}}, `"file,Command=sh" runs a program`},
 	} {
 		_, err := AddConfig(context.Background(), test.in)
 		assert.ErrorContains(t, err, test.want, test.in)

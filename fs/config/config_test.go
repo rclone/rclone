@@ -135,6 +135,9 @@ func TestUpdateRemoteRCRefusesExec(t *testing.T) {
 		{"command": "sh"},
 		{"override.metadata_mapper": "sh"},
 		{"global.password_command": "sh"},
+		{"override.name_transform": "command=sh"},
+		{"override.interactive": "true"},
+		{"global.name_transform": "command=sh", "override.name_transform": "prefix=x"},
 	} {
 		_, err := config.CreateRemote(rcCtx, "exec", backendName, params, config.UpdateRemoteOpt{NonInteractive: true})
 		assert.Error(t, err, params)

@@ -222,13 +222,13 @@ func AddConfig(ctx context.Context, in Params) (context.Context, error) {
 	if !hasOption(in, "_config", &fs.ConfigInfo{}) {
 		return ctx, nil
 	}
+	parent := fs.GetConfig(ctx)
 	ctx, ci := fs.AddConfig(ctx)
-	interactive := ci.Interactive
 	if err := ParseOptions(in, "_config", ci); err != nil {
 		return ctx, err
 	}
-	if ci.Interactive && !interactive {
-		return ctx, fs.ErrInteractiveRC
+	if err := ci.CheckRC(parent); err != nil {
+		return ctx, err
 	}
 	if err := ci.Check(); err != nil {
 		return ctx, err

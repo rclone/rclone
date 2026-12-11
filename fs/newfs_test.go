@@ -131,8 +131,18 @@ func TestNewFsRCConnectionString(t *testing.T) {
 		assert.ErrorContains(t, err, `"interactive" can't be set over the rc`, remote)
 	}
 
+	// A name transform which runs a program can't be set over the rc
+	for _, remote := range []string{
+		":exectest,override.name_transform='command=sh':",
+		`:exectest,global.name_transform='"file,prefix=x","COMMAND=sh"':`,
+	} {
+		_, err := fs.NewFs(rcCtx, remote)
+		assert.ErrorContains(t, err, "name_transform", remote)
+		assert.ErrorContains(t, err, "runs a program", remote)
+	}
+
 	// Other options are allowed over the rc
-	_, err := fs.NewFs(rcCtx, ":exectest,user='potato',override.interactive=false:")
+	_, err := fs.NewFs(rcCtx, ":exectest,user='potato',override.interactive=false,override.name_transform='prefix=x':")
 	require.NoError(t, err)
 
 	// Options which run a program are allowed outside the rc

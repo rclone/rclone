@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -759,6 +760,38 @@ func (ci *ConfigInfo) Reload(ctx context.Context) error {
 		return err
 	}
 	return LogReload(ci)
+}
+
+// CheckRC returns an error if ci, set by an rc call starting from
+// parent, turns on something an rc call can't: interactive, which has
+// no terminal to ask on, or a name_transform entry which runs a
+// program.
+func (ci *ConfigInfo) CheckRC(parent *ConfigInfo) error {
+	if ci.Interactive && !parent.Interactive {
+		return ErrInteractiveRC
+	}
+	for _, entry := range ci.NameTransform {
+		if NameTransformRunsProgram(entry) && !slices.Contains(parent.NameTransform, entry) {
+			return fmt.Errorf("option \"name_transform\" entry %q runs a program so can't be set over the rc: set it on the command line, in the environment or in the config file", entry)
+		}
+	}
+	return nil
+}
+
+// NameTransformRunsProgram reports whether a --name-transform entry
+// runs a program.
+//
+// It must agree with how lib/transform parses entries, which its tests
+// check.
+func NameTransformRunsProgram(entry string) bool {
+	for _, tag := range []string{"file,", "dir,", "all,"} {
+		if rest, ok := strings.CutPrefix(entry, tag); ok {
+			entry = rest
+			break
+		}
+	}
+	key, _, _ := strings.Cut(entry, "=")
+	return strings.EqualFold(key, "command")
 }
 
 // Check normalises the config and returns an error if it is invalid.
