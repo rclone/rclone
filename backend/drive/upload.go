@@ -15,9 +15,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
@@ -47,6 +49,9 @@ type resumableUpload struct {
 	ContentLength int64
 	// Return value
 	ret *drive.File
+	// committed is the byte count the server reported in its last
+	// 308 response, or -1 if it sent no Range header.
+	committed int64
 }
 
 // Upload the io.Reader in of size bytes with contentType and info
@@ -143,6 +148,17 @@ func (rx *resumableUpload) transferChunk(ctx context.Context, start int64, chunk
 	}
 	defer googleapi.CloseBody(res)
 	if res.StatusCode == statusResumeIncomplete {
+		committed, err := parseCommitted(res.Header.Get("Range"))
+		if err != nil {
+			// Not statusResumeIncomplete: the pacer closures in Upload
+			// nil the error for 308/200/201, which would silently treat
+			// an unparseable Range as "everything committed" — the same
+			// corruption applying a missing Range here is meant to fix,
+			// via a garbled header instead. 598 matches the decode-error
+			// path below.
+			return 598, err
+		}
+		rx.committed = committed
 		return res.StatusCode, nil
 	}
 	err = googleapi.CheckResponse(res)
@@ -214,6 +230,44 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
 			}
 			return again, err
 		})
+		// If the server committed less than the whole chunk, send the rest.
+		for round := 0; err == nil && StatusCode == statusResumeIncomplete && round < maxPartialRounds; round++ {
+			committed := rx.committed
+			if committed < 0 || committed >= start+reqSize {
+				break // no Range header (assume all received) or all committed
+			}
+			if committed < start {
+				err = fmt.Errorf("drive: resumable upload: server committed %d bytes, before chunk start %d", committed, start)
+				break
+			}
+			off := committed - start
+			fs.Debugf(rx.remote, "Server committed %d of %d bytes of chunk at %d: resending the rest", off, reqSize, start)
+			rest := &offsetReadSeeker{rs: rw, off: off}
+			err = rx.f.pacer.Call(func() (bool, error) {
+				StatusCode, err = rx.transferChunk(ctx, committed, rest, reqSize-off)
+				again, err := rx.f.shouldRetry(ctx, err)
+				if StatusCode == statusResumeIncomplete || StatusCode == http.StatusCreated || StatusCode == http.StatusOK {
+					again = false
+					err = nil
+				}
+				return again, err
+			})
+			if err == nil && StatusCode == statusResumeIncomplete && rx.committed >= 0 && rx.committed <= committed {
+				err = fserrors.RetryErrorf("drive: resumable upload made no progress at byte %d", committed)
+			}
+		}
+		if err == nil && StatusCode == statusResumeIncomplete && rx.committed >= 0 {
+			committed := rx.committed
+			chunkEnd := start + reqSize
+			switch {
+			case committed < start:
+				err = fmt.Errorf("drive: resumable upload: server committed %d bytes, before chunk start %d", committed, start)
+			case committed > chunkEnd:
+				err = fmt.Errorf("drive: resumable upload: server committed %d bytes, beyond chunk end %d", committed, chunkEnd)
+			case committed < chunkEnd:
+				err = fserrors.RetryErrorf("drive: resumable upload: chunk at %d not fully committed after %d attempts", start, maxPartialRounds+1)
+			}
+		}
 		closeErr := rw.Close()
 		if err != nil {
 			return nil, err
@@ -248,4 +302,48 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
 		return nil, fserrors.RetryErrorf("Incomplete upload - retry, last error %d", StatusCode)
 	}
 	return rx.ret, nil
+}
+
+// maxPartialRounds limits how many times the rest of a partly committed
+// chunk is resent before giving up. Slow but steady progress is not enough;
+// the chunk must be fully committed within these resends.
+const maxPartialRounds = 5
+
+// parseCommitted returns the number of bytes the server has committed
+// from a resumable upload "Range: bytes=0-N" header. A missing header
+// returns -1 with no error (callers assume the chunk was fully received,
+// the long-standing behaviour). A present but unparseable header is an
+// error: treating it like a missing one would advance past bytes the
+// server may only partly have committed.
+func parseCommitted(rangeHeader string) (int64, error) {
+	if rangeHeader == "" {
+		return -1, nil
+	}
+	after, ok := strings.CutPrefix(rangeHeader, "bytes=0-")
+	if !ok {
+		return -1, fmt.Errorf("drive: resumable upload: unrecognised Range header %q", rangeHeader)
+	}
+	end, err := strconv.ParseInt(after, 10, 64)
+	if err != nil || end < 0 || end == math.MaxInt64 {
+		return -1, fmt.Errorf("drive: resumable upload: unparseable Range header %q", rangeHeader)
+	}
+	return end + 1, nil
+}
+
+// offsetReadSeeker presents rs from offset off onwards, so that
+// transferChunk's Seek(0, io.SeekStart) rewinds to off.
+type offsetReadSeeker struct {
+	rs  io.ReadSeeker
+	off int64
+}
+
+func (o *offsetReadSeeker) Read(p []byte) (int, error) { return o.rs.Read(p) }
+
+func (o *offsetReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	// Only io.SeekStart is supported; currently callers only use Seek(0, io.SeekStart).
+	if whence == io.SeekStart {
+		offset += o.off
+	}
+	n, err := o.rs.Seek(offset, whence)
+	return n - o.off, err
 }
