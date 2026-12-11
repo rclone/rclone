@@ -2183,6 +2183,14 @@ func (f *Fs) updateRegionForBucket(ctx context.Context, bucket string) error {
 	return nil
 }
 
+// sameOptString reports whether two optional strings are both nil or have equal values.
+func sameOptString(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 // Common interface for bucket listers
 type bucketLister interface {
 	List(ctx context.Context) (resp *s3.ListObjectsV2Output, versionIDs []*string, err error)
@@ -2214,23 +2222,28 @@ func (ls *v1List) List(ctx context.Context) (resp *s3.ListObjectsV2Output, versi
 	}
 
 	// Set up the request for next time
-	ls.req.Marker = respv1.NextMarker
-	if deref(respv1.IsTruncated) && ls.req.Marker == nil {
-		if len(respv1.Contents) == 0 {
+	nextMarker := respv1.NextMarker
+	if deref(respv1.IsTruncated) && nextMarker == nil {
+		if len(respv1.Contents) == 0 || respv1.Contents[len(respv1.Contents)-1].Key == nil {
 			return nil, nil, errors.New("s3 protocol error: received listing v1 with IsTruncated set, no NextMarker and no Contents")
 		}
 		// Use the last Key received if no NextMarker and isTruncated
-		ls.req.Marker = respv1.Contents[len(respv1.Contents)-1].Key
-
+		nextMarker = respv1.Contents[len(respv1.Contents)-1].Key
 	}
 
 	// If we are URL encoding then must decode the marker
-	if ls.req.Marker != nil && ls.req.EncodingType == types.EncodingTypeUrl {
-		*ls.req.Marker, err = url.QueryUnescape(*ls.req.Marker)
+	if nextMarker != nil && ls.req.EncodingType == types.EncodingTypeUrl {
+		decoded, err := url.QueryUnescape(*nextMarker)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to URL decode Marker %q: %w", *ls.req.Marker, err)
+			return nil, nil, fmt.Errorf("failed to URL decode Marker %q: %w", *nextMarker, err)
 		}
+		nextMarker = &decoded
 	}
+	// Reject an immediate repeat (matching AWS botocore); multi-page cycles are out of scope.
+	if deref(respv1.IsTruncated) && ls.req.Marker != nil && nextMarker != nil && *ls.req.Marker == *nextMarker {
+		return nil, nil, errors.New("s3 protocol error: received listing v1 with repeated Marker")
+	}
+	ls.req.Marker = nextMarker
 
 	// convert v1 resp into v2 resp
 	resp = new(s3.ListObjectsV2Output)
@@ -2269,8 +2282,14 @@ func (ls *v2List) List(ctx context.Context) (resp *s3.ListObjectsV2Output, versi
 	if err != nil {
 		return nil, nil, err
 	}
-	if deref(resp.IsTruncated) && (resp.NextContinuationToken == nil || *resp.NextContinuationToken == "") {
-		return nil, nil, errors.New("s3 protocol error: received listing v2 with IsTruncated set and no NextContinuationToken. Should you be using `--s3-list-version 1`?")
+	if deref(resp.IsTruncated) {
+		if resp.NextContinuationToken == nil || *resp.NextContinuationToken == "" {
+			return nil, nil, errors.New("s3 protocol error: received listing v2 with IsTruncated set and no NextContinuationToken. Should you be using `--s3-list-version 1`?")
+		}
+		// Reject an immediate repeat (matching AWS botocore); multi-page cycles are out of scope.
+		if ls.req.ContinuationToken != nil && *ls.req.ContinuationToken == *resp.NextContinuationToken {
+			return nil, nil, errors.New("s3 protocol error: received listing v2 with repeated NextContinuationToken")
+		}
 	}
 	ls.req.ContinuationToken = resp.NextContinuationToken
 	return resp, nil, nil
@@ -2406,19 +2425,27 @@ func (ls *versionsList) List(ctx context.Context) (resp *s3.ListObjectsV2Output,
 	}
 
 	// Set up the request for next time
-	ls.req.KeyMarker = respVersions.NextKeyMarker
-	ls.req.VersionIdMarker = respVersions.NextVersionIdMarker
-	if deref(respVersions.IsTruncated) && ls.req.KeyMarker == nil {
+	nextKeyMarker := respVersions.NextKeyMarker
+	nextVersionIDMarker := respVersions.NextVersionIdMarker
+	if deref(respVersions.IsTruncated) && (nextKeyMarker == nil || *nextKeyMarker == "") {
 		return nil, nil, errors.New("s3 protocol error: received versions listing with IsTruncated set with no NextKeyMarker")
 	}
 
 	// If we are URL encoding then must decode the marker
-	if ls.req.KeyMarker != nil && ls.req.EncodingType == types.EncodingTypeUrl {
-		*ls.req.KeyMarker, err = url.QueryUnescape(*ls.req.KeyMarker)
+	if nextKeyMarker != nil && ls.req.EncodingType == types.EncodingTypeUrl {
+		decoded, err := url.QueryUnescape(*nextKeyMarker)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to URL decode KeyMarker %q: %w", *ls.req.KeyMarker, err)
+			return nil, nil, fmt.Errorf("failed to URL decode KeyMarker %q: %w", *nextKeyMarker, err)
 		}
+		nextKeyMarker = &decoded
 	}
+	// Reject an immediate repeat (matching AWS botocore); multi-page cycles are out of scope.
+	if deref(respVersions.IsTruncated) && ls.req.KeyMarker != nil && nextKeyMarker != nil &&
+		*ls.req.KeyMarker == *nextKeyMarker && sameOptString(ls.req.VersionIdMarker, nextVersionIDMarker) {
+		return nil, nil, errors.New("s3 protocol error: received versions listing with repeated key and version ID markers")
+	}
+	ls.req.KeyMarker = nextKeyMarker
+	ls.req.VersionIdMarker = nextVersionIDMarker
 
 	// convert Versions resp into v2 resp
 	resp = new(s3.ListObjectsV2Output)

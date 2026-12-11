@@ -10,6 +10,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -669,5 +670,240 @@ func TestHashCRC32C(t *testing.T) {
 				assert.ElementsMatch(t, wantHeads, resetHeads())
 			})
 		}
+	})
+}
+
+func TestListRepeatedToken(t *testing.T) {
+	ctx := context.Background()
+
+	listV2XML := func(key string, truncated bool, nextToken string) string {
+		tok := ""
+		if nextToken != "" {
+			tok = "<NextContinuationToken>" + nextToken + "</NextContinuationToken>"
+		}
+		return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>bucket</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys>
+  <IsTruncated>%t</IsTruncated>%s
+  <Contents><Key>%s</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag><Size>1</Size></Contents>
+</ListBucketResult>`, truncated, tok, key)
+	}
+
+	listV1XML := func(key string, truncated bool, nextMarker string) string {
+		marker := ""
+		if nextMarker != "" {
+			marker = "<NextMarker>" + nextMarker + "</NextMarker>"
+		}
+		return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>bucket</Name><MaxKeys>1</MaxKeys>
+  <IsTruncated>%t</IsTruncated>%s
+  <Contents><Key>%s</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag><Size>1</Size></Contents>
+</ListBucketResult>`, truncated, marker, key)
+	}
+
+	listVersionsXML := func(key, versionID, modTime string, latest, truncated bool, nextKey, nextVersionID string, includeEmptyVersionID bool) string {
+		markers := ""
+		if nextKey != "" {
+			markers += "<NextKeyMarker>" + nextKey + "</NextKeyMarker>"
+		}
+		if nextVersionID != "" {
+			markers += "<NextVersionIdMarker>" + nextVersionID + "</NextVersionIdMarker>"
+		} else if includeEmptyVersionID {
+			markers += "<NextVersionIdMarker></NextVersionIdMarker>"
+		}
+		return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>bucket</Name><MaxKeys>1</MaxKeys>
+  <IsTruncated>%t</IsTruncated>%s
+  <Version><Key>%s</Key><VersionId>%s</VersionId><IsLatest>%t</IsLatest><LastModified>%s</LastModified><ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag><Size>1</Size></Version>
+</ListVersionsResult>`, truncated, markers, key, versionID, latest, modTime)
+	}
+
+	newTestFs := func(t *testing.T, serverURL, extraOpts string) fs.Fs {
+		t.Helper()
+		f, err := fs.NewFs(ctx, fmt.Sprintf(":s3,provider=Other,endpoint='%s',access_key_id=key,secret_access_key=secret,force_path_style,no_check_bucket,list_chunk=1%s:bucket", serverURL, extraOpts))
+		require.NoError(t, err)
+		return f
+	}
+
+	t.Run("V2Repeated", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := requests.Add(1)
+			if n == 2 {
+				assert.Equal(t, "stuck-token", r.URL.Query().Get("continuation-token"))
+			}
+			if n > 2 {
+				t.Errorf("unexpected request %d", n)
+				http.Error(w, "loop guard", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(listV2XML("a", true, "stuck-token")))
+		}))
+		defer server.Close()
+
+		f := newTestFs(t, server.URL, ",list_version=2")
+		_, err := f.List(ctx, "")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "repeated NextContinuationToken")
+		assert.Equal(t, int32(2), requests.Load())
+	})
+
+	t.Run("V2FinalPageEchoesToken", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			switch requests.Add(1) {
+			case 1:
+				_, _ = w.Write([]byte(listV2XML("a", true, "tok1")))
+			case 2:
+				assert.Equal(t, "tok1", r.URL.Query().Get("continuation-token"))
+				_, _ = w.Write([]byte(listV2XML("b", false, "tok1")))
+			default:
+				http.Error(w, "unexpected request", http.StatusBadRequest)
+			}
+		}))
+		defer server.Close()
+
+		f := newTestFs(t, server.URL, ",list_version=2")
+		entries, err := f.List(ctx, "")
+		require.NoError(t, err)
+		assert.Len(t, entries, 2)
+		assert.Equal(t, int32(2), requests.Load())
+	})
+
+	t.Run("V1RepeatedURLEncoded", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := requests.Add(1)
+			if n == 2 {
+				assert.Equal(t, "a+b", r.URL.Query().Get("marker"))
+			}
+			if n > 2 {
+				t.Errorf("unexpected request %d", n)
+				http.Error(w, "loop guard", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(listV1XML("a%2Bb", true, "a%2Bb")))
+		}))
+		defer server.Close()
+
+		f := newTestFs(t, server.URL, ",list_version=1,list_url_encode=true")
+		_, err := f.List(ctx, "")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "repeated Marker")
+		assert.Equal(t, int32(2), requests.Load())
+	})
+
+	t.Run("V1FallbackURLEncodedNoDoubleDecode", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			switch requests.Add(1) {
+			case 1:
+				_, _ = w.Write([]byte(listV1XML("a%2Bb", true, "")))
+			case 2:
+				assert.Equal(t, "a+b", r.URL.Query().Get("marker"))
+				_, _ = w.Write([]byte(listV1XML("c", false, "")))
+			default:
+				http.Error(w, "unexpected request", http.StatusBadRequest)
+			}
+		}))
+		defer server.Close()
+
+		f := newTestFs(t, server.URL, ",list_version=1,list_url_encode=true")
+		entries, err := f.List(ctx, "")
+		require.NoError(t, err)
+		require.Len(t, entries, 2)
+		assert.Equal(t, "a+b", entries[0].Remote())
+		assert.Equal(t, "c", entries[1].Remote())
+		assert.Equal(t, int32(2), requests.Load())
+	})
+
+	t.Run("VersionsRepeated", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := requests.Add(1)
+			if n == 2 {
+				assert.Equal(t, "a+b", r.URL.Query().Get("key-marker"))
+				assert.Equal(t, "v+1%25", r.URL.Query().Get("version-id-marker"))
+			}
+			if n > 2 {
+				t.Errorf("unexpected request %d", n)
+				http.Error(w, "loop guard", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(listVersionsXML("a%2Bb", "v+1%25", "2026-01-01T00:00:00.000Z", true, true, "a%2Bb", "v+1%25", false)))
+		}))
+		defer server.Close()
+
+		f := newTestFs(t, server.URL, ",versions,list_url_encode=true")
+		_, err := f.List(ctx, "")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "repeated key and version ID markers")
+		assert.Equal(t, int32(2), requests.Load())
+	})
+
+	t.Run("VersionsProgressAndOptionalVersionID", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			q := r.URL.Query()
+			switch requests.Add(1) {
+			case 1:
+				_, _ = w.Write([]byte(listVersionsXML("a%2Bb", "v3", "2026-01-03T00:00:00.000Z", true, true, "a%2Bb", "", false)))
+			case 2:
+				assert.Equal(t, "a+b", q.Get("key-marker"))
+				assert.False(t, q.Has("version-id-marker"))
+				_, _ = w.Write([]byte(listVersionsXML("a%2Bb", "v2", "2026-01-02T00:00:00.000Z", false, true, "a%2Bb", "", true)))
+			case 3:
+				assert.Equal(t, "a+b", q.Get("key-marker"))
+				assert.True(t, q.Has("version-id-marker"))
+				assert.Equal(t, "", q.Get("version-id-marker"))
+				_, _ = w.Write([]byte(listVersionsXML("a%2Bb", "v+1%25", "2026-01-01T00:00:00.000Z", false, true, "a%2Bb", "v+1%25", false)))
+			case 4:
+				assert.Equal(t, "a+b", q.Get("key-marker"))
+				assert.Equal(t, "v+1%25", q.Get("version-id-marker"))
+				_, _ = w.Write([]byte(listVersionsXML("c", "v1", "2026-01-01T00:00:00.000Z", true, false, "", "", false)))
+			default:
+				http.Error(w, "unexpected request", http.StatusBadRequest)
+			}
+		}))
+		defer server.Close()
+
+		f := newTestFs(t, server.URL, ",versions,list_url_encode=true")
+		entries, err := f.List(ctx, "")
+		require.NoError(t, err)
+		assert.Len(t, entries, 4)
+		assert.Equal(t, int32(4), requests.Load())
+	})
+
+	t.Run("VersionsTruncatedEmptyKeyMarker", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if n := requests.Add(1); n > 1 {
+				t.Errorf("unexpected request %d", n)
+				http.Error(w, "loop guard", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>bucket</Name><MaxKeys>1</MaxKeys>
+  <IsTruncated>true</IsTruncated><NextKeyMarker></NextKeyMarker>
+  <Version><Key>a</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag><Size>1</Size></Version>
+</ListVersionsResult>`))
+		}))
+		defer server.Close()
+
+		f := newTestFs(t, server.URL, ",versions")
+		_, err := f.List(ctx, "")
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "with no NextKeyMarker")
+		assert.Equal(t, int32(1), requests.Load())
 	})
 }
