@@ -55,7 +55,7 @@ func NewFs(ctx context.Context, path string) (Fs, error) {
 	if ConfigFileHasSection(path) {
 		Logf(nil, "%q refers to a local folder, use %q to refer to your remote or %q to hide this warning", path, path+":", "./"+path)
 	}
-	fsInfo, configName, fsPath, config, err := ConfigFs(path)
+	fsInfo, configName, fsPath, config, err := configFs(path, true)
 	if err != nil {
 		return nil, err
 	}
@@ -150,12 +150,18 @@ func addConfigToContext(ctx context.Context, configName string, config configmap
 // Remotes are looked up in the config file.  If the remote isn't
 // found then NotFoundInConfigFile will be returned.
 func ConfigFs(path string) (fsInfo *RegInfo, configName, fsPath string, config *configmap.Map, err error) {
+	return configFs(path, false)
+}
+
+// configFs is ConfigFs with running set if the config is for a running
+// backend rather than one being configured.
+func configFs(path string, running bool) (fsInfo *RegInfo, configName, fsPath string, config *configmap.Map, err error) {
 	// Parse the remote path
 	fsInfo, configName, fsPath, connectionStringConfig, err := ParseRemote(path)
 	if err != nil {
 		return
 	}
-	config = ConfigMap(fsInfo.Prefix, fsInfo.Options, configName, connectionStringConfig)
+	config = configMap(fsInfo.Prefix, fsInfo.Options, configName, connectionStringConfig, running)
 	return
 }
 

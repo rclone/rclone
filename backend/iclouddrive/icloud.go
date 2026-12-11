@@ -298,6 +298,7 @@ func init() {
 			Required:   false,
 			Sensitive:  true,
 			Hide:       fs.OptionHideBoth,
+			Written:    true,
 		}, {
 			Name:     configRegion,
 			Help:     "Region for iCloud accounts. China Mainland (GCBD) accounts are normally detected automatically.",
@@ -310,6 +311,7 @@ func init() {
 				Value: regionChina,
 				Help:  "China Mainland (GCBD).",
 			}},
+			Written: true,
 		}, {
 			Name:      configCookies,
 			Help:      "Session cookies.",
@@ -317,11 +319,13 @@ func init() {
 			Advanced:  false,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:      configAuthSession,
 			Help:      "Authentication session in progress - set automatically.",
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:     configClientID,
 			Help:     "Client ID for iCloud API access.",

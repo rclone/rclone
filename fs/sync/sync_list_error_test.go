@@ -112,27 +112,17 @@ func testSyncUnlistableSrcDir(t *testing.T, mode fs.DeleteMode, permDenied bool)
 	}
 
 	err := Sync(ctx, r.Fremote, fsrc, false)
-	statsErr := accounting.GlobalStats().GetLastError()
-
-	if permDenied {
-		// The local backend counts the permission error and does not
-		// return it, so Sync itself succeeds and the command fails
-		// from the stats error. The copy pass of --delete-before still runs.
-		require.NoError(t, err)
-		require.Error(t, statsErr)
-	} else {
-		require.Error(t, err)
-	}
+	require.Error(t, err)
+	require.Error(t, accounting.GlobalStats().GetLastError())
 
 	if permDenied {
 		require.NoError(t, os.Chmod(path.Join(r.LocalName, "z"), 0700))
 	}
 
 	wantRemote := []fstest.Item{fileOld, fileKeep}
-	// --delete-before stops after the delete pass when List returns an
-	// error, so the readable file is not copied. A counted permission
-	// error does not abort that second pass.
-	if mode == fs.DeleteModeDuring || permDenied {
+	// --delete-before stops after the delete pass when listing failed,
+	// so the readable file is not copied. --delete-during still copies it.
+	if mode == fs.DeleteModeDuring {
 		wantRemote = append(wantRemote, fileOK)
 	}
 	r.CheckRemoteItems(t, wantRemote...)
@@ -203,7 +193,7 @@ func TestSyncUnlistableSrcDirPartialListing(t *testing.T) {
 
 	accounting.GlobalStats().ResetCounters()
 	fsrc := &partialErrorListFs{Fs: r.Flocal, dir: "z"}
-	require.NoError(t, Sync(ctx, r.Fremote, fsrc, false))
+	require.Error(t, Sync(ctx, r.Fremote, fsrc, false))
 	require.Error(t, accounting.GlobalStats().GetLastError())
 
 	r.CheckRemoteItems(t, fileOK, fileSrcZ, fileKeep)

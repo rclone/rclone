@@ -1,8 +1,12 @@
 package rc
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -121,4 +125,54 @@ func TestCheckParamsUsed(t *testing.T) {
 		assert.Error(t, err)
 		assert.Equal(t, "unknown parameters: a, z", err.Error())
 	})
+}
+
+// Options in an rc call must only apply to that call
+func TestOptionsDontChangeParent(t *testing.T) {
+	newParent := func(t *testing.T) (context.Context, *fs.ConfigInfo, *filter.Filter) {
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.MetadataMapper = fs.SpaceSepList{"mapper", "arg"}
+		ci.CaCert = append(make([]string, 0, 4), "ca")
+		ci.Headers = []*fs.HTTPOption{{Key: "X-Orig", Value: "1"}}
+		opt := filter.Opt
+		opt.ExcludeRule = []string{"orig"}
+		opt.MetaRules.ExcludeRule = []string{"meta=orig"}
+		fi, err := filter.NewFilter(&opt)
+		require.NoError(t, err)
+		return filter.ReplaceConfig(ctx, fi), ci, fi
+	}
+	for _, test := range []struct{ name, in string }{
+		{"Nested", `{
+			"_config": {"MetadataMapper": ["evil", "x"], "CaCert": ["evil", "evil2"], "Headers": [{"Key": "X-Evil", "Value": "2"}]},
+			"_filter": {"ExcludeRule": ["evil"], "MetaRules": {"ExcludeRule": ["meta=evil"]}}
+		}`},
+		{"NestedString", `{
+			"_config": "{\"MetadataMapper\": [\"evil\", \"x\"], \"Headers\": [{\"Key\": \"X-Evil\"}]}",
+			"_filter": "{\"ExcludeRule\": [\"evil\"], \"MetaRules\": {\"ExcludeRule\": [\"meta=evil\"]}}"
+		}`},
+		{"Flat", `{"metadata_mapper": "evil x", "exclude": ["evil"], "metadata_exclude": ["meta=evil"]}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, ci, fi := newParent(t)
+			var in Params
+			require.NoError(t, json.Unmarshal([]byte(test.in), &in))
+			newCtx, err := AddConfig(ctx, in)
+			require.NoError(t, err)
+			newCtx, err = AddFilter(newCtx, in)
+			require.NoError(t, err)
+
+			// Check the options were set in the call
+			assert.Equal(t, fs.SpaceSepList{"evil", "x"}, fs.GetConfig(newCtx).MetadataMapper)
+			newFilter := filter.GetConfig(newCtx)
+			assert.Equal(t, []string{"evil"}, newFilter.Opt.ExcludeRule)
+			assert.Equal(t, []string{"meta=evil"}, newFilter.Opt.MetaRules.ExcludeRule)
+
+			// Check the parent is unchanged
+			assert.Equal(t, fs.SpaceSepList{"mapper", "arg"}, ci.MetadataMapper)
+			assert.Equal(t, []string{"ca", "", "", ""}, ci.CaCert[:4])
+			assert.Equal(t, []*fs.HTTPOption{{Key: "X-Orig", Value: "1"}}, ci.Headers)
+			assert.Equal(t, []string{"orig"}, fi.Opt.ExcludeRule)
+			assert.Equal(t, []string{"meta=orig"}, fi.Opt.MetaRules.ExcludeRule)
+		})
+	}
 }
