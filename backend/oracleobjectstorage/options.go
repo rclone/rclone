@@ -67,6 +67,7 @@ type Options struct {
 	LeavePartsOnError    bool                 `config:"leave_parts_on_error"`
 	AttemptResumeUpload  bool                 `config:"attempt_resume_upload"`
 	NoCheckBucket        bool                 `config:"no_check_bucket"`
+	DirectoryMarkers     bool                 `config:"directory_markers"`
 	SSEKMSKeyID          string               `config:"sse_kms_key_id"`
 	SSECustomerAlgorithm string               `config:"sse_customer_algorithm"`
 	SSECustomerKey       string               `config:"sse_customer_key"`
@@ -154,6 +155,20 @@ func newOptions() []fs.Option {
 			Value: "Archive",
 			Help:  "Archive storage tier",
 		}},
+	}, {
+		Name:     "directory_markers",
+		Default:  false,
+		Advanced: true,
+		Help: `Store directory markers to preserve empty directories and their modification times.
+
+Rclone represents a directory with a zero-byte object whose name ends in "/".
+When copying or syncing a directory tree, use --create-empty-src-dirs to
+include empty directories.
+
+Rclone can preserve source directory modification times in marker metadata.
+With --use-server-modtime, rclone reports the marker object's OCI
+modification time instead of the stored source time.
+`,
 	}, {
 		Name: "upload_cutoff",
 		Help: `Cutoff for switching to chunked upload.

@@ -133,6 +133,12 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		GetTier:           true,
 		SlowModTime:       true,
 	}).Fill(ctx, f)
+	if opt.DirectoryMarkers {
+		f.features.CanHaveEmptyDirectories = true
+		f.features.WriteDirSetModTime = true
+	} else {
+		f.features.DirSetModTime = nil
+	}
 	if f.rootBucket != "" && f.rootDirectory != "" && !strings.HasSuffix(root, "/") {
 		// Check to see if the (bucket,directory) is actually an existing file
 		oldRoot := f.root
@@ -244,7 +250,11 @@ func parsePath(path string) (root string) {
 // split returns bucket and bucketPath from the rootRelativePath
 // relative to f.root
 func (f *Fs) split(rootRelativePath string) (bucketName, bucketPath string) {
-	bucketName, bucketPath = bucket.Split(path.Join(f.root, rootRelativePath))
+	fullPath := path.Join(f.root, rootRelativePath)
+	if f.opt.DirectoryMarkers && strings.HasSuffix(rootRelativePath, "/") {
+		fullPath += "/"
+	}
+	bucketName, bucketPath = bucket.Split(fullPath)
 	return f.opt.Enc.FromStandardName(bucketName), f.opt.Enc.FromStandardPath(bucketPath)
 }
 
@@ -313,7 +323,7 @@ type listFn func(remote string, object *objectstorage.ObjectSummary, isDirectory
 // If addBucket is set then it adds the bucket to the start of the remotes generated
 // If recurse is set the function will recursively list
 // If limit is > 0 then it limits to that many files (must be less than 1000)
-// includeDirectoryMarkers includes zero-length objects with names ending in a slash.
+// includeDirectoryMarkers also includes slash-suffixed objects hidden from normal listings.
 // fn receives each listed object.
 func (f *Fs) list(
 	ctx context.Context,
@@ -352,6 +362,7 @@ func (f *Fs) list(
 		request.Delimiter = new(delimiter)
 	}
 
+	foundItems := 0
 	for {
 		var resp objectstorage.ListObjectsResponse
 		err = f.pacer.Call(func() (bool, error) {
@@ -380,6 +391,25 @@ func (f *Fs) list(
 			return err
 		}
 		if !recurse {
+			foundItems += len(resp.ListObjects.Prefixes)
+			markerDirs := make(map[string]struct{})
+			if f.opt.DirectoryMarkers {
+				for i := range resp.Objects {
+					object := &resp.Objects[i]
+					if object.Name == nil || !strings.HasSuffix(*object.Name, "/") {
+						continue
+					}
+					remote := f.opt.Enc.ToStandardPath(*object.Name)
+					if !strings.HasPrefix(remote, prefix) {
+						continue
+					}
+					remote = strings.TrimSuffix(remote[len(prefix):], "/")
+					if addBucket {
+						remote = path.Join(bucket, remote)
+					}
+					markerDirs[remote] = struct{}{}
+				}
+			}
 			for _, commonPrefix := range resp.ListObjects.Prefixes {
 				if commonPrefix == "" {
 					fs.Logf(f, "Nil common prefix received")
@@ -396,12 +426,22 @@ func (f *Fs) list(
 					remote = path.Join(bucket, remote)
 				}
 				remote = strings.TrimSuffix(remote, "/")
-				err = fn(remote, &objectstorage.ObjectSummary{Name: &remote}, true)
+				// Use the marker object entry when available so directory metadata is retained.
+				if _, ok := markerDirs[remote]; ok {
+					continue
+				}
+				if f.opt.DirectoryMarkers {
+					markerName := remote + "/"
+					err = fn(remote, &objectstorage.ObjectSummary{Name: &markerName}, true)
+				} else {
+					err = fn(remote, &objectstorage.ObjectSummary{Name: &remote}, true)
+				}
 				if err != nil {
 					return err
 				}
 			}
 		}
+		foundItems += len(resp.Objects)
 		for i := range resp.Objects {
 			object := &resp.Objects[i]
 			// Finish if file name no longer has prefix
@@ -409,6 +449,10 @@ func (f *Fs) list(
 			//	return nil
 			//}
 			remote := *object.Name
+			// Don't insert the marker for the directory being listed.
+			if remote == directory && !includeDirectoryMarkers {
+				continue
+			}
 			remote = f.opt.Enc.ToStandardPath(remote)
 			if !strings.HasPrefix(remote, prefix) {
 				continue
@@ -416,15 +460,15 @@ func (f *Fs) list(
 			remote = remote[len(prefix):]
 			// Check for directory
 			isDirectory := remote == "" || strings.HasSuffix(remote, "/")
-			if addBucket {
-				remote = path.Join(bucket, remote)
-			}
 			// is this a directory marker?
-			if isDirectory && object.Size != nil && *object.Size == 0 && !includeDirectoryMarkers {
+			if isDirectory && !f.opt.DirectoryMarkers && !includeDirectoryMarkers && object.Size != nil && *object.Size == 0 {
 				continue // skip directory marker
 			}
 			if isDirectory && len(remote) > 1 {
 				remote = remote[:len(remote)-1]
+			}
+			if addBucket {
+				remote = path.Join(bucket, remote)
 			}
 			err = fn(remote, object, isDirectory)
 			if err != nil {
@@ -437,6 +481,35 @@ func (f *Fs) list(
 		}
 		request.Start = resp.NextStartWith
 	}
+	if f.opt.DirectoryMarkers && foundItems == 0 && directory != "" {
+		err := f.markerExists(ctx, bucket, directory)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// markerExists returns ErrorDirNotFound if directory has no directory marker.
+func (f *Fs) markerExists(ctx context.Context, bucket, directory string) error {
+	req := objectstorage.HeadObjectRequest{
+		NamespaceName: new(f.opt.Namespace),
+		BucketName:    new(bucket),
+		ObjectName:    new(directory),
+	}
+	useBYOKHeadObject(f, &req)
+	var resp objectstorage.HeadObjectResponse
+	err := f.pacer.Call(func() (bool, error) {
+		var err error
+		resp, err = f.srv.HeadObject(ctx, req)
+		return shouldRetry(ctx, resp.HTTPResponse(), err)
+	})
+	if err != nil {
+		if svcErr, ok := err.(common.ServiceError); ok && svcErr.GetHTTPStatusCode() == http.StatusNotFound {
+			return fs.ErrorDirNotFound
+		}
+		return err
+	}
 	return nil
 }
 
@@ -447,14 +520,33 @@ func (f *Fs) itemToDirEntry(ctx context.Context, remote string, object *objectst
 		if object.Size != nil {
 			size = *object.Size
 		}
-		d := fs.NewDir(remote, time.Time{}).SetSize(size)
-		return d, nil
+		if f.opt.DirectoryMarkers && object.Name != nil && strings.HasSuffix(*object.Name, "/") {
+			marker := &Object{fs: f, remote: remote + "/"}
+			if object.TimeModified != nil {
+				marker.lastModified = object.TimeModified.Time
+			}
+			return newDirectory(remote, size, marker), nil
+		}
+		return fs.NewDir(remote, time.Time{}).SetSize(size), nil
 	}
 	o, err := f.newObjectWithInfo(ctx, remote, object)
 	if err != nil {
 		return nil, err
 	}
 	return o, nil
+}
+
+// DirSetModTime sets the modification time on a directory marker.
+func (f *Fs) DirSetModTime(ctx context.Context, dir string, modTime time.Time) error {
+	bucketName, bucketPath := f.split(dir)
+	if bucketPath == "" {
+		return nil
+	}
+	if bucketName == "" {
+		return fs.ErrorListBucketRequired
+	}
+	o := &Object{fs: f, remote: dir + "/"}
+	return o.setMarkerModTime(ctx, dir, modTime)
 }
 
 // listDir lists a single directory
@@ -569,10 +661,87 @@ func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 	return f.Put(ctx, bufio.NewReader(in), src, options...)
 }
 
-// Mkdir creates the bucket if it doesn't exist
+// createDirectoryMarkerObject conditionally creates o, returning nil if it already exists.
+func (f *Fs) createDirectoryMarkerObject(ctx context.Context, o *Object) error {
+	ui, err := o.prepareUpload(ctx, o, nil)
+	if err != nil {
+		return fmt.Errorf("failed to prepare directory marker: %w", err)
+	}
+	ui.req.IfNoneMatch = new("*")
+	var resp objectstorage.PutObjectResponse
+	err = f.pacer.Call(func() (bool, error) {
+		ui.req.PutObjectBody = io.NopCloser(strings.NewReader(""))
+		resp, err = f.srv.PutObject(ctx, *ui.req)
+		return shouldRetry(ctx, resp.HTTPResponse(), err)
+	})
+	if err == nil {
+		return nil
+	}
+	if svcErr, ok := err.(common.ServiceError); ok {
+		if svcErr.GetHTTPStatusCode() == http.StatusPreconditionFailed {
+			return nil
+		}
+		if svcErr.GetCode() == "ConcurrentObjectUpdate" {
+			_, headErr := o.headObject(ctx)
+			if headErr == nil {
+				return nil
+			}
+		}
+	}
+	return err
+}
+
+// createDirectoryMarker creates a directory marker and its parents.
+func (f *Fs) createDirectoryMarker(ctx context.Context, bucketName, dir string) error {
+	if !f.opt.DirectoryMarkers || bucketName == "" {
+		return nil
+	}
+
+	o := &Object{
+		fs: f,
+		meta: map[string]string{
+			metaMtime: swift.TimeToFloatString(time.Now()),
+		},
+	}
+	for {
+		_, bucketPath := f.split(dir)
+		if bucketPath == "" {
+			break
+		}
+		o.remote = dir + "/"
+		fs.Debugf(o, "Creating directory marker")
+		if err := f.createDirectoryMarkerObject(ctx, o); err != nil {
+			return fmt.Errorf("creating directory marker failed: %w", err)
+		}
+		dir = path.Dir(dir)
+		if dir == "/" || dir == "." {
+			break
+		}
+	}
+	return nil
+}
+
+// Mkdir creates the bucket if it doesn't exist.
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
 	bucketName, _ := f.split(dir)
-	return f.makeBucket(ctx, bucketName)
+	err := f.makeBucket(ctx, bucketName)
+	if err != nil {
+		return err
+	}
+	return f.createDirectoryMarker(ctx, bucketName, dir)
+}
+
+// mkdirParent creates the parent bucket/directory if it doesn't exist.
+func (f *Fs) mkdirParent(ctx context.Context, remote string) error {
+	if !f.opt.DirectoryMarkers {
+		return nil
+	}
+	remote, _ = strings.CutSuffix(remote, "/")
+	dir := path.Dir(remote)
+	if dir == "/" || dir == "." {
+		dir = ""
+	}
+	return f.Mkdir(ctx, dir)
 }
 
 // makeBucket creates the bucket if it doesn't exist
@@ -632,9 +801,12 @@ func (f *Fs) bucketExists(ctx context.Context, bucketName string) (bool, error) 
 	return false, err
 }
 
-// Rmdir delete an empty bucket. if bucket is not empty this is will fail with appropriate error
+// Rmdir removes an empty directory or bucket.
 func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 	bucketName, directory := f.split(dir)
+	if f.opt.DirectoryMarkers && bucketName != "" && directory != "" {
+		return f.removeDirectoryMarker(ctx, bucketName, directory)
+	}
 	if bucketName == "" || directory != "" {
 		return nil
 	}
@@ -710,6 +882,9 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 	}
 	if err = deleteObjects(); err != nil {
 		return err
+	}
+	if directory != "" {
+		return nil // The batch already removed the directory marker.
 	}
 	return f.Rmdir(ctx, dir)
 }
@@ -801,13 +976,44 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) (
 	bucketName, directory := f.split(dir)
 	list := list.NewHelper(callback)
 	listR := func(bucket, directory, prefix string, addBucket bool) error {
-		return f.list(ctx, bucket, directory, prefix, addBucket, true, 0, false, func(remote string, object *objectstorage.ObjectSummary, isDirectory bool) error {
+		// Track parents that the recursive object listing didn't return as markers.
+		var dirs map[string]bool
+		if f.opt.DirectoryMarkers {
+			dirs = make(map[string]bool)
+			dirs[dir] = true
+			if addBucket {
+				dirs[f.opt.Enc.ToStandardName(bucket)] = true
+			}
+		}
+		err := f.list(ctx, bucket, directory, prefix, addBucket, true, 0, false, func(remote string, object *objectstorage.ObjectSummary, isDirectory bool) error {
 			entry, err := f.itemToDirEntry(ctx, remote, object, isDirectory)
 			if err != nil {
 				return err
 			}
+			if dirs != nil {
+				if isDirectory {
+					dirs[remote] = true
+				}
+				for parent := path.Dir(remote); parent != "." && parent != "/"; parent = path.Dir(parent) {
+					if _, seen := dirs[parent]; seen {
+						break
+					}
+					dirs[parent] = false
+				}
+			}
 			return list.Add(entry)
 		})
+		if err != nil {
+			return err
+		}
+		for remote, hasMarker := range dirs {
+			if !hasMarker {
+				if err := list.Add(fs.NewDir(remote, time.Time{}).SetSize(0)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
 	if bucketName == "" {
 		entries, err := f.listBuckets(ctx)
@@ -882,6 +1088,7 @@ var (
 	_ fs.CleanUpper      = &Fs{}
 	_ fs.Purger          = &Fs{}
 	_ fs.OpenChunkWriter = &Fs{}
+	_ fs.DirSetModTimer  = &Fs{}
 
 	_ fs.Object    = &Object{}
 	_ fs.MimeTyper = &Object{}

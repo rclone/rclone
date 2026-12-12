@@ -52,6 +52,9 @@ type objectChunkWriter struct {
 }
 
 func (o *Object) uploadMultipart(ctx context.Context, src fs.ObjectInfo, in io.Reader, options ...fs.OpenOption) error {
+	if src.Remote() != o.remote {
+		src = fs.NewOverrideRemote(src, o.remote)
+	}
 	_, err := multipart.UploadMultipart(ctx, src, in, multipart.UploadMultipartOptions{
 		Open:        o.fs,
 		OpenOptions: options,
@@ -76,6 +79,11 @@ func (f *Fs) OpenChunkWriter(
 	ui, err := o.prepareUpload(ctx, src, options)
 	if err != nil {
 		return info, nil, fmt.Errorf("failed to prepare upload: %w", err)
+	}
+	if !strings.HasSuffix(remote, "/") {
+		if err := f.mkdirParent(ctx, remote); err != nil {
+			return info, nil, err
+		}
 	}
 
 	uploadParts := f.opt.MaxUploadParts
