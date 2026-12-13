@@ -94,6 +94,11 @@ var OptionsInfo = fs.Options{{
 	Default: fs.Duration(10 * time.Second),
 	Help:    "Interval to check for expired async jobs",
 	Groups:  "RC",
+}, {
+	Name:    "rc_max_jobs",
+	Default: 0,
+	Help:    "Maximum number of async jobs to run at once, 0 for unlimited",
+	Groups:  "RC",
 }}.
 	AddPrefix(libhttp.ConfigInfo, "rc", "RC").
 	AddPrefix(libhttp.AuthConfigInfo, "rc", "RC").
@@ -130,6 +135,7 @@ type Options struct {
 	MetricsTemplate     libhttp.TemplateConfig `config:"metrics"`
 	JobExpireDuration   fs.Duration            `config:"rc_job_expire_duration"`
 	JobExpireInterval   fs.Duration            `config:"rc_job_expire_interval"`
+	MaxJobs             int                    `config:"rc_max_jobs"`
 }
 
 // Opt is the default values used for Options
