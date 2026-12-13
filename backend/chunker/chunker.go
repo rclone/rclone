@@ -1735,7 +1735,8 @@ func (f *Fs) copyOrMove(ctx context.Context, o *Object, remote string, do copyMo
 			break
 		}
 		chunkSuffix := chunkRemote[len(mainRemote):]
-		chunkResult, err := do(ctx, chunk, remote+chunkSuffix)
+		var chunkResult fs.Object
+		chunkResult, err = do(ctx, chunk, remote+chunkSuffix)
 		if err != nil {
 			break
 		}
@@ -1749,8 +1750,14 @@ func (f *Fs) copyOrMove(ctx context.Context, o *Object, remote string, do copyMo
 		metaObject, err = do(ctx, o.main, remote)
 	}
 	if err != nil {
-		for _, chunk := range newChunks {
-			silentlyRemove(ctx, chunk)
+		for i, chunk := range newChunks {
+			if opName == "move" {
+				if _, rbErr := do(ctx, chunk, o.chunks[i].Remote()); rbErr != nil {
+					fs.Errorf(chunk, "Failed to roll back moved chunk: %v", rbErr)
+				}
+			} else {
+				silentlyRemove(ctx, chunk)
+			}
 		}
 		return nil, err
 	}

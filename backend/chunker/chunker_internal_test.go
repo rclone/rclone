@@ -3,13 +3,17 @@ package chunker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	_ "github.com/rclone/rclone/backend/memory"
 	"github.com/rclone/rclone/fs"
@@ -24,6 +28,112 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// Test that Copy and Move propagate errors when a chunk transfer fails partway
+// through, without leaving a truncated object or losing already-moved chunks.
+func TestChunkerCopyOrMoveChunkError(t *testing.T) {
+	ctx := context.Background()
+	contents := "abcdefghi"
+
+	t.Run("Move", func(t *testing.T) {
+		dir := t.TempDir()
+		f, err := fs.NewFs(ctx, fmt.Sprintf(":chunker,remote='%s',chunk_size=3B:", filepath.ToSlash(dir)))
+		require.NoError(t, err)
+
+		srcInfo := object.NewStaticObjectInfo("src", time.Now(), int64(len(contents)), true, nil, nil)
+		srcObj, err := f.Put(ctx, bytes.NewReader([]byte(contents)), srcInfo)
+		require.NoError(t, err)
+
+		// Block the second chunk path at the destination with a non-empty directory.
+		blocker := filepath.Join(dir, "dst.rclone_chunk.002")
+		require.NoError(t, os.MkdirAll(blocker, 0o777))
+		require.NoError(t, os.WriteFile(filepath.Join(blocker, "keep"), []byte("x"), 0o666))
+
+		_, err = f.(fs.Mover).Move(ctx, srcObj, "dst")
+		require.Error(t, err)
+		_, err = os.Stat(filepath.Join(dir, "dst.rclone_chunk.001"))
+		assert.True(t, os.IsNotExist(err), "failed move must roll back partial destination chunks")
+
+		// Source object and all of its chunks must remain intact after failed Move.
+		gotObj, err := f.NewObject(ctx, "src")
+		require.NoError(t, err)
+		r, err := gotObj.Open(ctx)
+		require.NoError(t, err)
+		gotBytes, err := io.ReadAll(r)
+		_ = r.Close()
+		require.NoError(t, err)
+		assert.Equal(t, contents, string(gotBytes))
+	})
+
+	t.Run("Copy", func(t *testing.T) {
+		f, err := fs.NewFs(ctx, ":chunker,remote=':memory:copyerr',chunk_size=3B:")
+		require.NoError(t, err)
+		chunkFs := f.(*Fs)
+		defer func() { _ = operations.Purge(ctx, chunkFs.base, "") }()
+
+		srcInfo := object.NewStaticObjectInfo("src", time.Now(), int64(len(contents)), true, nil, nil)
+		srcObj, err := chunkFs.Put(ctx, bytes.NewReader([]byte(contents)), srcInfo)
+		require.NoError(t, err)
+
+		memObj, md5, sha1, ok := chunkFs.okForServerSide(ctx, srcObj, "copy")
+		require.True(t, ok)
+		baseCopy := chunkFs.base.Features().Copy
+		require.NotNil(t, baseCopy)
+
+		calls := 0
+		failingCopy := func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+			calls++
+			if calls == 2 {
+				return nil, errors.New("injected chunk copy failure")
+			}
+			return baseCopy(ctx, src, remote)
+		}
+
+		_, err = chunkFs.copyOrMove(ctx, memObj, "dst", failingCopy, md5, sha1, "copy")
+		require.Error(t, err)
+
+		_, err = chunkFs.base.NewObject(ctx, "dst.rclone_chunk.001")
+		assert.Equal(t, fs.ErrorObjectNotFound, err, "failed copy must roll back partial destination chunks")
+		_, err = chunkFs.base.NewObject(ctx, "dst")
+		assert.Equal(t, fs.ErrorObjectNotFound, err, "failed copy must not create destination metadata")
+	})
+
+	t.Run("MoveRollbackFailure", func(t *testing.T) {
+		f, err := fs.NewFs(ctx, ":chunker,remote=':memory:moverollbackerr',chunk_size=3B:")
+		require.NoError(t, err)
+		chunkFs := f.(*Fs)
+		defer func() { _ = operations.Purge(ctx, chunkFs.base, "") }()
+
+		srcInfo := object.NewStaticObjectInfo("src", time.Now(), int64(len(contents)), true, nil, nil)
+		srcObj, err := chunkFs.Put(ctx, bytes.NewReader([]byte(contents)), srcInfo)
+		require.NoError(t, err)
+
+		memObj, md5, sha1, ok := chunkFs.okForServerSide(ctx, srcObj, "move")
+		require.True(t, ok)
+		baseMove := func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+			return chunkFs.baseMove(ctx, src, remote, delNever)
+		}
+
+		origErr := errors.New("injected chunk move failure")
+		rbErr := errors.New("injected rollback failure")
+		calls := 0
+		failingMove := func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+			calls++
+			switch calls {
+			case 2:
+				return nil, origErr
+			case 3:
+				return nil, rbErr
+			default:
+				return baseMove(ctx, src, remote)
+			}
+		}
+
+		_, err = chunkFs.copyOrMove(ctx, memObj, "dst", failingMove, md5, sha1, "move")
+		require.ErrorIs(t, err, origErr)
+		assert.NotErrorIs(t, err, rbErr)
+	})
+}
 
 // Command line flags
 var (
