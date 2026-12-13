@@ -160,6 +160,14 @@ func TestUpdateRemoteRCRefusesExec(t *testing.T) {
 	assert.ErrorContains(t, err, `"command" runs a program`)
 	assert.Equal(t, "", config.GetValue("exec", "command"))
 
+	// Sending a value back unchanged or clearing it is allowed
+	_, err = config.UpdateRemote(ctx, "exec", rc.Params{"command": "sh"}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.NoError(t, err)
+	_, err = config.UpdateRemote(rcCtx, "exec", rc.Params{"type": backendName, "command": "sh", "user": "x"}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.NoError(t, err)
+	_, err = config.UpdateRemote(rcCtx, "exec", rc.Params{"command": ""}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.NoError(t, err)
+
 	// Leaving the answer unchanged steps past the question
 	_, err = config.UpdateRemote(rcCtx, "exec", rc.Params{}, config.UpdateRemoteOpt{Continue: true, State: "*all-set,0,false", Result: ""})
 	require.NoError(t, err)

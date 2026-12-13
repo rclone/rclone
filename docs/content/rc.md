@@ -151,12 +151,15 @@ option, are programs which rclone runs. A remote used by an rc call
 can't set them in its connection string, either directly (e.g.
 `:sftp,ssh='...':`) or in `override.*` and `global.*` keys. Nor can
 `_config`, [options/set](#options-set) or the option parameters of calls
-such as `serve/start` (e.g. `auth_proxy`) set them. The same goes
-for a `name_transform` entry which uses `command=` to run a program.
+such as `serve/start` (e.g. `auth_proxy`) change them, though they
+can send the current value back unchanged, as a client returning a
+block from [options/get](#options-get) does. The same goes for a
+`name_transform` entry which uses `command=` to run a program.
 
 Nor can [config/create](#config-create), [config/update](#config-update)
 or [config/password](#config-password) write them to the config file,
-either directly or in `override.*` and `global.*` keys.
+either directly or in `override.*` and `global.*` keys, though
+`config/update` can send the current value back unchanged or clear it.
 
 Set them on the command line, in the environment or by editing the
 config file, for example with `rclone config`.
@@ -629,8 +632,8 @@ only, for example to debug a single call.
 Note that not all of rclone's logs support this yet. In particular the
 backends log at the global log level.
 
-Some options can't be set per call, and an rc call which sets them in
-`_config` or as flat parameters returns an error:
+Some options can't be set per call, and an rc call which changes them
+in `_config` or as flat parameters returns an error:
 
 - Options marked `Global` in [options/info](#options-info), such as
   `bwlimit` and `tpslimit`, only take effect process-wide. Set them

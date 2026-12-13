@@ -565,14 +565,22 @@ func updateRemote(ctx context.Context, name string, keyValues rc.Params, opt Upd
 	if err != nil {
 		return nil, fmt.Errorf("couldn't find backend for type %q", fsType)
 	}
-	err = checkRCParams(ctx, ri, keyValues)
+	// Sending a value back unchanged, or clearing it, sets nothing
+	changed := rc.Params{}
+	for k, v := range keyValues {
+		value := fmt.Sprint(v)
+		if old, found := LoadedData().GetValue(name, k); value != "" && (!found || old != value) {
+			changed[k] = v
+		}
+	}
+	err = checkRCParams(ctx, ri, changed)
 	if err != nil {
 		return nil, err
 	}
 	// The values are set for the new type if this changes it
-	if newType, ok := keyValues["type"]; ok {
+	if newType, ok := changed["type"]; ok {
 		if newRI, err := fs.Find(fmt.Sprint(newType)); err == nil {
-			err = checkRCParams(ctx, newRI, keyValues)
+			err = checkRCParams(ctx, newRI, changed)
 			if err != nil {
 				return nil, err
 			}

@@ -3,7 +3,9 @@ package rc
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -90,13 +92,11 @@ func unshare(v reflect.Value) {
 //
 // opt may be a shallow copy of another struct, which won't be changed.
 //
-// It returns an error if the parameters set options which can't be set
-// per call, such as those marked Global or Exec in the option block
+// It returns an error if the parameters change options which can't be
+// set per call, such as those marked Global or Exec in the option block
 // registered for opt's type.
 func ParseOptions(in Params, key string, opt any) error {
-	if err := checkParams(in, key, opt); err != nil {
-		return err
-	}
+	old := deepCopy(reflect.ValueOf(opt).Elem()).Addr().Interface()
 	items, err := configstruct.Items(opt)
 	if err != nil {
 		return err
@@ -121,6 +121,10 @@ func ParseOptions(in Params, key string, opt any) error {
 		return err
 	}
 	delete(in, key)
+	if err := checkChanged(old, opt, fs.OptionSourceRCConfig); err != nil {
+		reflect.ValueOf(opt).Elem().Set(reflect.ValueOf(old).Elem())
+		return err
+	}
 	return nil
 }
 
@@ -138,37 +142,30 @@ func CheckParamsUsed(in Params) error {
 	return fmt.Errorf("unknown parameters: %s", strings.Join(keys, ", "))
 }
 
-// checkSource returns an error if keys set any of options which can't
-// be set from source.
-//
-// keys are the option names, or the field names of opt which JSON
-// matches without regard to case if fieldNames is set.
-func checkSource(options fs.Options, opt any, keys []string, fieldNames bool, source fs.OptionSource) error {
-	items, err := configstruct.Items(opt)
+// checkChanged returns an error if newOpt changes any options from
+// oldOpt which can't be set from source, as found in the option blocks
+// registered for their type. oldOpt and newOpt must be pointers to
+// structs of the same type.
+func checkChanged(oldOpt, newOpt any, source fs.OptionSource) error {
+	oldItems, err := configstruct.Items(oldOpt)
 	if err != nil {
 		return err
 	}
-	names := make(map[string]string, len(items))
-	for _, item := range items {
-		names[item.Name] = item.Name
+	newItems, err := configstruct.Items(newOpt)
+	if err != nil {
+		return err
 	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		name, ok := names[key]
-		if !ok && fieldNames {
-			// JSON folds Unicode case, so "ſ" matches "s", which
-			// strings.ToLower doesn't
-			for _, item := range items {
-				if strings.EqualFold(key, item.Field) {
-					name, ok = item.Name, true
-					break
-				}
-			}
-		}
-		if !ok {
+	optType := reflect.TypeOf(oldOpt)
+	for _, name := range slices.Sorted(maps.Keys(fs.OptionsRegistry)) {
+		info := fs.OptionsRegistry[name]
+		if reflect.TypeOf(info.Opt) != optType || info.Options == nil {
 			continue
 		}
-		if o := options.Get(name); o != nil {
+		for i, item := range newItems {
+			o := info.Options.Get(item.Name)
+			if o == nil || sameValue(oldItems[i].Value, item.Value) {
+				continue
+			}
 			if err := o.CheckSource(source); err != nil {
 				return err
 			}
@@ -177,44 +174,14 @@ func checkSource(options fs.Options, opt any, keys []string, fieldNames bool, so
 	return nil
 }
 
-// checkParams returns an error if in sets any options in opt which
-// can't be set per call, either as flat parameters or in the nested
-// block under key.
-//
-// The options are found from the option blocks registered with opt's
-// type, so options in other structs aren't checked.
-func checkParams(in Params, key string, opt any) error {
-	var blocks []fs.Options
-	optType := reflect.TypeOf(opt)
-	for _, info := range fs.OptionsRegistry {
-		if reflect.TypeOf(info.Opt) == optType && info.Options != nil {
-			blocks = append(blocks, info.Options)
-		}
+// sameValue returns true if a and b are the same option value, counting
+// nil and empty slices as the same as JSON makes empty slices.
+func sameValue(a, b any) bool {
+	if reflect.DeepEqual(a, b) {
+		return true
 	}
-	if len(blocks) == 0 {
-		return nil
-	}
-	var flatKeys, nestedKeys []string
-	for k, v := range in {
-		if !isMap(v) {
-			flatKeys = append(flatKeys, k)
-		}
-	}
-	var nested map[string]any
-	if in.GetStructMissingOK(key, &nested) == nil {
-		for k := range nested {
-			nestedKeys = append(nestedKeys, k)
-		}
-	} // otherwise ParseOptions reports the error
-	for _, options := range blocks {
-		if err := checkSource(options, opt, flatKeys, false, fs.OptionSourceRCConfig); err != nil {
-			return err
-		}
-		if err := checkSource(options, opt, nestedKeys, true, fs.OptionSourceRCConfig); err != nil {
-			return err
-		}
-	}
-	return nil
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	return va.Kind() == reflect.Slice && vb.Kind() == reflect.Slice && va.Len() == 0 && vb.Len() == 0
 }
 
 // AddConfig parses any config options from the parameters and returns a new context with the configuration.

@@ -168,8 +168,9 @@ invalid or a block fails to reload, the call returns an error and no
 options are changed.
 
 Options marked Exec in options/info, which are programs rclone runs,
-can't be set with this call, nor can a name_transform entry which uses
-command= to run a program. Nor can interactive be turned on, as the rc
+can't be changed with this call, though the current value can be sent
+back unchanged, nor can a name_transform entry which uses command= to
+run a program. Nor can interactive be turned on, as the rc
 has no terminal to ask its questions on.
 
 For example:
@@ -192,35 +193,23 @@ And this sets NOTICE level logs (normal without -v)
 
 // Set an option in an option block
 func rcOptionsSet(ctx context.Context, in Params) (out Params, err error) {
-	// Check every block before setting any of them
-	for name, options := range in {
-		opt, ok := fs.OptionsRegistry[name]
-		if !ok {
-			return nil, fmt.Errorf("unknown option block %q", name)
-		}
-		var values map[string]any
-		if Reshape(&values, options) != nil {
-			continue // Reshape below reports the error
-		}
-		keys := make([]string, 0, len(values))
-		for key := range values {
-			keys = append(keys, key)
-		}
-		err := checkSource(opt.Options, opt.Opt, keys, true, fs.OptionSourceRCOptionsSet)
-		if err != nil {
-			return nil, fmt.Errorf("can't set options in block %q: %w", name, err)
-		}
-	}
 	// Parse every block into a copy of its options so a bad value
 	// changes nothing. Do them in order so errors are repeatable.
 	names := slices.Sorted(maps.Keys(in))
 	newOpts := make([]reflect.Value, len(names))
 	for i, name := range names {
-		opt := fs.OptionsRegistry[name]
+		opt, ok := fs.OptionsRegistry[name]
+		if !ok {
+			return nil, fmt.Errorf("unknown option block %q", name)
+		}
 		newOpt := deepCopy(reflect.ValueOf(opt.Opt).Elem())
 		err := Reshape(newOpt.Addr().Interface(), in[name])
 		if err != nil {
 			return nil, fmt.Errorf("failed to write options from block %q: %w", name, err)
+		}
+		err = checkChanged(opt.Opt, newOpt.Addr().Interface(), fs.OptionSourceRCOptionsSet)
+		if err != nil {
+			return nil, fmt.Errorf("can't set options in block %q: %w", name, err)
 		}
 		if ci, ok := newOpt.Addr().Interface().(*fs.ConfigInfo); ok {
 			if err := ci.CheckRC(opt.Opt.(*fs.ConfigInfo)); err != nil {

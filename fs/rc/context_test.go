@@ -253,4 +253,9 @@ func TestParseOptionsRefusesExec(t *testing.T) {
 	}
 	require.NoError(t, ParseOptions(Params{"block": Params{"Other": "x"}, "other": "y"}, "block", &opt))
 	assert.Equal(t, "x", opt.Other)
+
+	// Sending a value unchanged is allowed
+	opt.Command = "sh"
+	require.NoError(t, ParseOptions(Params{"block": Params{"Command": "sh", "Other": "z"}}, "block", &opt))
+	assert.Equal(t, "z", opt.Other)
 }

@@ -227,6 +227,30 @@ func TestOptionsSetExecCaseFold(t *testing.T) {
 	ci.ExecDisable = false
 }
 
+// options/set accepts the whole main block from options/get with an
+// option which can't be set over the rc left unchanged
+func TestOptionsSetUnchanged(t *testing.T) {
+	ci := fs.GetConfig(context.Background())
+	old := *ci
+	t.Cleanup(func() { *ci = old })
+	ci.MetadataMapper = fs.SpaceSepList{"sh"}
+	out, err := Calls.Get("options/get").Fn(context.Background(), Params{"blocks": "main"})
+	require.NoError(t, err)
+	var main Params
+	require.NoError(t, out.GetStruct("main", &main))
+	// TODO: an empty BwTimetable doesn't round trip through JSON
+	delete(main, "BwLimit")
+	delete(main, "BwLimitFile")
+	main["Transfers"] = ci.Transfers + 1
+	_, err = Calls.Get("options/set").Fn(context.Background(), Params{"main": main})
+	require.NoError(t, err)
+	assert.Equal(t, old.Transfers+1, ci.Transfers)
+
+	main["MetadataMapper"] = []string{"bash"}
+	_, err = Calls.Get("options/set").Fn(context.Background(), Params{"main": main})
+	assert.ErrorContains(t, err, `"metadata_mapper" runs a program`)
+}
+
 // options/set changes every block or none of them
 func TestOptionsSetAllOrNothing(t *testing.T) {
 	defer clearOptionBlock()()
