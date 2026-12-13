@@ -1251,6 +1251,43 @@ func TestMoveFileBackupDir(t *testing.T) {
 	r.CheckRemoteItems(t, file1old, file1)
 }
 
+// lookupErrorFs is an fs.Fs whose NewObject always returns err
+type lookupErrorFs struct {
+	fs.Fs
+	err error
+}
+
+func (f *lookupErrorFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	return nil, f.err
+}
+
+func TestMoveBackupDirLookupError(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+	if !operations.CanServerSideMove(r.Fremote) {
+		t.Skip("Skipping test as remote does not support server-side move or copy")
+	}
+
+	file1 := r.WriteObject(ctx, "dst/file1", "file1 contents", t1)
+	r.CheckRemoteItems(t, file1)
+
+	backupDir, err := fs.NewFs(ctx, r.FremoteName+"/backup")
+	require.NoError(t, err)
+	dst, err := r.Fremote.NewObject(ctx, file1.Path)
+	require.NoError(t, err)
+
+	lookupErr := errors.New("lookup failed")
+	err = operations.MoveBackupDir(ctx, &lookupErrorFs{Fs: backupDir, err: lookupErr}, dst)
+	assert.ErrorIs(t, err, lookupErr)
+	r.CheckRemoteItems(t, file1)
+
+	notFound := fmt.Errorf("wrapped: %w", fs.ErrorObjectNotFound)
+	err = operations.MoveBackupDir(ctx, &lookupErrorFs{Fs: backupDir, err: notFound}, dst)
+	require.NoError(t, err)
+	file1.Path = "backup/dst/file1"
+	r.CheckRemoteItems(t, file1)
+}
+
 // testFsInfo is for unit testing fs.Info
 type testFsInfo struct {
 	name      string
