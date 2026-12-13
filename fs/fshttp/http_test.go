@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -208,6 +209,40 @@ func TestCertificates(t *testing.T) {
 	// The new cert should be auto-loaded before we make this request
 	_, err = client.Get(ts.URL)
 	assert.NoError(t, err)
+}
+
+// Requests in parallel can reload an expired client certificate
+// without a data race
+func TestCertificatesParallel(t *testing.T) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	ts.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	ts.StartTLS()
+	defer ts.Close()
+
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.InsecureSkipVerify = true
+	dir := t.TempDir()
+	ci.ClientCert = filepath.Join(dir, "client.cert")
+	ci.ClientKey = filepath.Join(dir, "client.key")
+	// Inside the expiry window so every request reloads it
+	keyPEM, certPEM, err := createTestCert(-time.Second)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(ci.ClientCert, certPEM, 0666))
+	require.NoError(t, os.WriteFile(ci.ClientKey, keyPEM, 0666))
+
+	var wg sync.WaitGroup
+	for range 4 {
+		client := NewClient(ctx)
+		wg.Go(func() {
+			for range 5 {
+				resp, err := client.Get(ts.URL)
+				if assert.NoError(t, err) {
+					_ = resp.Body.Close()
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // Bad TLS options give a fatal error from each request rather than

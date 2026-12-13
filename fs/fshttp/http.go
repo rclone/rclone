@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -223,9 +224,48 @@ func LoadKeyPair(certFile, keyFile, password string) (cert tls.Certificate, err 
 // config share, so they share its connections.
 type sharedTransport struct {
 	*http.Transport
-	tlsErr error
-	// Mutex for serializing attempts at reloading the certificates
-	reloadMutex sync.Mutex
+	tlsErr     error
+	clientCert *clientCert // nil if there isn't one
+}
+
+// clientCert is the client certificate, which is reloaded when it
+// expires.
+type clientCert struct {
+	reloadMutex sync.Mutex // serializes reloads
+	cert        atomic.Pointer[tls.Certificate]
+}
+
+// get returns the certificate for tls.Config.GetClientCertificate. As
+// crypto/tls does for tls.Config.Certificates, it returns no
+// certificate if the server won't accept it.
+func (c *clientCert) get(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	cert := c.cert.Load()
+	if cri.SupportsCertificate(cert) != nil {
+		return new(tls.Certificate), nil
+	}
+	return cert, nil
+}
+
+// expired returns true if the certificate has expired or soon will.
+func (c *clientCert) expired() bool {
+	leaf := c.cert.Load().Leaf
+	return leaf != nil && time.Until(leaf.NotAfter) < expireWindow
+}
+
+// reload loads the certificate from the files in ci if it has expired.
+func (c *clientCert) reload(ci *fs.ConfigInfo) error {
+	c.reloadMutex.Lock()
+	defer c.reloadMutex.Unlock()
+	// It might have been reloaded while we were waiting for the lock
+	if !c.expired() {
+		return nil
+	}
+	cert, err := LoadKeyPair(ci.ClientCert, ci.ClientKey, ci.ClientPass)
+	if err != nil {
+		return fserrors.FatalError(fmt.Errorf("failed to load --client-cert/--client-key pair: %w", err))
+	}
+	c.cert.Store(&cert)
+	return nil
 }
 
 // transports holds a sharedTransport for each config
@@ -285,7 +325,15 @@ func newSharedTransport(ctx context.Context, ci *fs.ConfigInfo, customize func(*
 	// Load client certs and CA certs. An error is returned from
 	// every request made with the transport.
 	certs, rootCAs, tlsErr := loadTLS(ci)
-	t.TLSClientConfig.Certificates = certs
+	var cc *clientCert
+	if len(certs) > 0 {
+		// The certificate is reloaded when it expires, so it is
+		// supplied by GetClientCertificate rather than by
+		// Certificates, which can't be changed once in use.
+		cc = new(clientCert)
+		cc.cert.Store(&certs[0])
+		t.TLSClientConfig.GetClientCertificate = cc.get
+	}
 	t.TLSClientConfig.RootCAs = rootCAs
 
 	t.DisableCompression = ci.NoGzip
@@ -310,7 +358,7 @@ func newSharedTransport(ctx context.Context, ci *fs.ConfigInfo, customize func(*
 		customize(t)
 	}
 
-	shared := &sharedTransport{Transport: t}
+	shared := &sharedTransport{Transport: t, clientCert: cc}
 	if tlsErr != nil {
 		shared.tlsErr = fserrors.FatalError(tlsErr)
 	}
@@ -402,8 +450,7 @@ type Transport struct {
 	userAgent     string
 	headers       []*fs.HTTPOption
 	metrics       *Metrics
-	// Mutex for serializing attempts at reloading the certificates
-	reloadMutex *sync.Mutex
+	clientCert    *clientCert // nil if there isn't one
 	// If set, every request returns this error
 	err error
 }
@@ -412,14 +459,14 @@ type Transport struct {
 // roundtrips including the body if logBody is set.
 func newTransport(ci *fs.ConfigInfo, shared *sharedTransport) *Transport {
 	return &Transport{
-		Transport:   shared.Transport,
-		reloadMutex: &shared.reloadMutex,
-		err:         shared.tlsErr,
-		ci:          ci,
-		dump:        ci.Dump,
-		userAgent:   ci.UserAgent,
-		headers:     ci.Headers,
-		metrics:     DefaultMetrics,
+		Transport:  shared.Transport,
+		clientCert: shared.clientCert,
+		err:        shared.tlsErr,
+		ci:         ci,
+		dump:       ci.Dump,
+		userAgent:  ci.UserAgent,
+		headers:    ci.Headers,
+		metrics:    DefaultMetrics,
 	}
 }
 
@@ -518,26 +565,6 @@ func cleanCurl(cmd *http2curl.CurlCommand) {
 }
 
 var expireWindow = 30 * time.Second
-
-func isCertificateExpired(cc *tls.Config) bool {
-	return len(cc.Certificates) > 0 && cc.Certificates[0].Leaf != nil && time.Until(cc.Certificates[0].Leaf.NotAfter) < expireWindow
-}
-
-func (t *Transport) reloadCertificates() error {
-	t.reloadMutex.Lock()
-	defer t.reloadMutex.Unlock()
-	// Check that the certificate is expired before trying to reload it
-	// it might have been reloaded while we were waiting to lock the mutex
-	if !isCertificateExpired(t.TLSClientConfig) {
-		return nil
-	}
-	cert, err := LoadKeyPair(t.ci.ClientCert, t.ci.ClientKey, t.ci.ClientPass)
-	if err != nil {
-		return fserrors.FatalError(fmt.Errorf("failed to load --client-cert/--client-key pair: %w", err))
-	}
-	t.TLSClientConfig.Certificates = []tls.Certificate{cert}
-	return nil
-}
 
 // isRetryableResponse reports whether a round trip failed in a way which
 // would trigger a low level retry - a transport error, HTTP 429 or HTTP 5xx.
@@ -708,8 +735,8 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	}
 
 	// Check if certificates are being used and the certificates are expired
-	if isCertificateExpired(t.TLSClientConfig) {
-		if err := t.reloadCertificates(); err != nil {
+	if t.clientCert != nil && t.clientCert.expired() {
+		if err := t.clientCert.reload(t.ci); err != nil {
 			if req.Body != nil {
 				_ = req.Body.Close()
 			}
