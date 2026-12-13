@@ -231,6 +231,24 @@ func TestStatsGroupOperations(t *testing.T) {
 	})
 }
 
+// Regression for #10615: names() must return a copy of the group order,
+// otherwise delete() compacting the order slice in place changes the
+// returned slice while a caller (e.g. core/group-list) still uses it.
+func TestStatsGroupsNamesIsACopy(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	sg := newStatsGroups()
+	sg.set(ctx, "a", NewStats(ctx))
+	sg.set(ctx, "b", NewStats(ctx))
+	sg.set(ctx, "c", NewStats(ctx))
+
+	names := sg.names()
+	sg.delete("a")
+
+	assert.Equal(t, []string{"a", "b", "c"}, names)
+	assert.Equal(t, []string{"b", "c"}, sg.names())
+}
+
 func TestCountError(t *testing.T) {
 	ctx := context.Background()
 	Start(ctx)
