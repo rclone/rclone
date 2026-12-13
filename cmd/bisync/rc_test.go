@@ -3,6 +3,8 @@ package bisync_test
 import (
 	"context"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,6 +49,11 @@ func newRcBisyncCtx(ctx context.Context, t *testing.T, n int) (path1, path2 stri
 		in["path2"] = path2
 		if _, ok := in["workdir"]; !ok {
 			in["workdir"] = workdir
+		}
+		if !isVerbose() {
+			oldWriter := log.Writer()
+			log.SetOutput(io.Discard)
+			defer log.SetOutput(oldWriter)
 		}
 		_, _, err := jobs.NewJob(ctx, call.Fn, in)
 		return err
