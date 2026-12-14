@@ -350,6 +350,8 @@ func startPasvFTPServer(t *testing.T) string {
 				_, _ = fmt.Fprint(dataConn, "-rw-r--r-- 1 user group 5 Jan 01 00:00 file.txt\r\n")
 				_ = dataConn.Close()
 				_, _ = fmt.Fprint(conn, "226 done\r\n")
+			case "DELE":
+				_, _ = fmt.Fprint(conn, "550 permission denied\r\n")
 			case "QUIT":
 				_, _ = fmt.Fprint(conn, "221 bye\r\n")
 				return
@@ -370,35 +372,46 @@ func startPasvFTPServer(t *testing.T) string {
 	return fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
 }
 
+func newPasvFs(t *testing.T, trust bool) fs.Fs {
+	t.Helper()
+	ctx := context.Background()
+	f, err := NewFs(ctx, t.Name(), "", configmap.Simple{
+		"host":          "127.0.0.1",
+		"port":          startPasvFTPServer(t),
+		"user":          "user",
+		"pass":          obscure.MustObscure("pass"),
+		"trust_pasv_ip": fmt.Sprint(trust),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Features().Shutdown(ctx) })
+	return f
+}
+
 // TestTrustPasvIP checks that the PASV reply IP is only used with
 // trust_pasv_ip and that the error suggests it when it isn't set.
 func TestTrustPasvIP(t *testing.T) {
 	ctx := context.Background()
-	port := startPasvFTPServer(t)
-	newFs := func(trust bool) fs.Fs {
-		f, err := NewFs(ctx, "TestTrustPasvIP", "", configmap.Simple{
-			"host":          "127.0.0.1",
-			"port":          port,
-			"user":          "user",
-			"pass":          obscure.MustObscure("pass"),
-			"trust_pasv_ip": fmt.Sprint(trust),
-		})
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = f.Features().Shutdown(ctx) })
-		return f
-	}
-
 	t.Run("untrusted", func(t *testing.T) {
-		_, err := newFs(false).List(ctx, "")
+		_, err := newPasvFs(t, false).List(ctx, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "127.0.0.2")
 		assert.Contains(t, err.Error(), "--ftp-trust-pasv-ip")
 	})
 
 	t.Run("trusted", func(t *testing.T) {
-		entries, err := newFs(true).List(ctx, "")
+		entries, err := newPasvFs(t, true).List(ctx, "")
 		require.NoError(t, err)
 		require.Len(t, entries, 1)
 		assert.Equal(t, "file.txt", entries[0].Remote())
 	})
+}
+
+// TestRemoveError checks that Remove returns the server's DELE error.
+func TestRemoveError(t *testing.T) {
+	ctx := context.Background()
+	obj, err := newPasvFs(t, true).NewObject(ctx, "file.txt")
+	require.NoError(t, err)
+	var ftpErr *textproto.Error
+	require.ErrorAs(t, obj.Remove(ctx), &ftpErr)
+	assert.Equal(t, ftp.StatusFileUnavailable, ftpErr.Code)
 }
