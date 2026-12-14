@@ -1743,6 +1743,33 @@ func (f *Fs) copyOrMove(ctx context.Context, o *Object, remote string, do copyMo
 		newChunks = append(newChunks, chunkResult)
 	}
 
+	rollback := func(meta fs.Object) {
+		if opName == "move" {
+			if meta != nil && o.main != nil {
+				if _, rbErr := do(ctx, meta, o.main.Remote()); rbErr != nil {
+					fs.Errorf(meta, "Failed to roll back moved metadata: %v", rbErr)
+				}
+			}
+			for i, chunk := range newChunks {
+				if chunk == nil {
+					continue
+				}
+				if _, rbErr := do(ctx, chunk, o.chunks[i].Remote()); rbErr != nil {
+					fs.Errorf(chunk, "Failed to roll back moved chunk: %v", rbErr)
+				}
+			}
+			return
+		}
+		if meta != nil {
+			silentlyRemove(ctx, meta)
+		}
+		for _, chunk := range newChunks {
+			if chunk != nil {
+				silentlyRemove(ctx, chunk)
+			}
+		}
+	}
+
 	// Copy or move old metadata.
 	// There are no known control chunks to move/copy atm.
 	var metaObject fs.Object
@@ -1750,15 +1777,7 @@ func (f *Fs) copyOrMove(ctx context.Context, o *Object, remote string, do copyMo
 		metaObject, err = do(ctx, o.main, remote)
 	}
 	if err != nil {
-		for i, chunk := range newChunks {
-			if opName == "move" {
-				if _, rbErr := do(ctx, chunk, o.chunks[i].Remote()); rbErr != nil {
-					fs.Errorf(chunk, "Failed to roll back moved chunk: %v", rbErr)
-				}
-			} else {
-				silentlyRemove(ctx, chunk)
-			}
-		}
+		rollback(nil)
 		return nil, err
 	}
 
@@ -1766,7 +1785,7 @@ func (f *Fs) copyOrMove(ctx context.Context, o *Object, remote string, do copyMo
 	newObj := f.newObject(remote, metaObject, newChunks)
 	err = newObj.validate()
 	if err != nil {
-		silentlyRemove(ctx, newObj)
+		rollback(metaObject)
 		return nil, err
 	}
 
@@ -1787,7 +1806,7 @@ func (f *Fs) copyOrMove(ctx context.Context, o *Object, remote string, do copyMo
 
 	// Return the composite object
 	if err != nil {
-		silentlyRemove(ctx, newObj)
+		rollback(metaObject)
 		return nil, err
 	}
 	if oldObject != nil {
