@@ -864,6 +864,23 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 	return f, nil
 }
 
+// replacedObject returns the remote object of the file at leaf which
+// renaming f to leaf replaces, or nil if there is none.
+func (d *Dir) replacedObject(leaf string, f *File) fs.Object {
+	node, err := d.stat(leaf)
+	if err != nil {
+		return nil
+	}
+	dst, ok := node.(*File)
+	// stat also matches a name differing in case or normalization only,
+	// which may be another object on the remote
+	if !ok || dst == f || dst.Name() != leaf {
+		return nil
+	}
+	o, _ := dst.DirEntry().(fs.Object)
+	return o
+}
+
 // stat a single item in the directory
 //
 // returns ENOENT if not found.
