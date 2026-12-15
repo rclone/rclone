@@ -244,7 +244,14 @@ var retryErrorCodes = []int{
 // shouldRetry returns a boolean as to whether this response and err
 // deserve to be retried. It returns the err as a convenience.
 // Retries password authorization (once) in a special case of access denied.
+// Rewinds the request body, so that a retry sends it again instead of an
+// empty one.
 func shouldRetry(ctx context.Context, res *http.Response, err error, f *Fs, opts *rest.Opts) (bool, error) {
+	if opts != nil {
+		if body, ok := opts.Body.(io.Seeker); ok {
+			_, _ = body.Seek(0, io.SeekStart)
+		}
+	}
 	if fserrors.ContextError(ctx, &err) {
 		return false, err
 	}
@@ -762,7 +769,13 @@ func (f *Fs) listM1(ctx context.Context, dirPath string, offset int, limit int, 
 		)
 		err = f.pacer.Call(func() (bool, error) {
 			res, err = f.srv.CallJSON(ctx, &opts, nil, &info)
-			return shouldRetry(ctx, res, err, f, &opts)
+			retry, err := shouldRetry(ctx, res, err, f, &opts)
+			// The server now and then answers a folder listing with a 400
+			// that names no reason; the same folder lists fine moments later.
+			if apiErr, ok := err.(*api.FileErrorResponse); ok && apiErr.Status == 400 && apiErr.Body.Home.Error == "" {
+				return true, err
+			}
+			return retry, err
 		})
 
 		if err != nil {
