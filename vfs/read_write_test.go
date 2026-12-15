@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -791,4 +792,66 @@ func TestRWCacheUpdate(t *testing.T) {
 		assert.Equal(t, int64(len(contents)), fi.Size())
 		fstest.AssertTimeEqualWithPrecision(t, filename, modTime, fi.ModTime(), r.Fremote.Precision())
 	}
+}
+
+// committingFs is a remote whose uploads take a while and complete even
+// when the client gives up on them: Put takes the data, signals started,
+// waits for release, then stores the object whatever happened to ctx,
+// and reports the cancellation if there was one.
+type committingFs struct {
+	fs.Fs
+	started chan struct{}
+	release chan struct{}
+}
+
+// Features turns off partial uploads: like most cloud remotes, an
+// upload creates the object under its own name.
+func (f *committingFs) Features() *fs.Features {
+	features := *f.Fs.Features()
+	features.PartialUploads = false
+	return &features
+}
+
+func (f *committingFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	data, err := io.ReadAll(in)
+	if err != nil {
+		return nil, err
+	}
+	f.started <- struct{}{}
+	<-f.release
+	o, err := f.Fs.Put(context.Background(), bytes.NewReader(data), src, options...)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return o, err
+}
+
+// Test removing a file while its upload is in progress. The upload is
+// not cancelled, since the remote may complete it anyway: the removal
+// waits for it and removes the object it created.
+func TestRWCacheRemoveDuringUpload(t *testing.T) {
+	r := fstest.NewRun(t)
+	f := &committingFs{Fs: r.Fremote, started: make(chan struct{}, 1), release: make(chan struct{})}
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeWrites
+	opt.WriteBack = writeBackDelay
+	vfs := New(context.Background(), f, &opt)
+	t.Cleanup(func() { cleanupVFS(t, vfs) })
+
+	h, err := vfs.OpenFile("file", os.O_WRONLY|os.O_CREATE, 0777)
+	require.NoError(t, err)
+	_, err = h.WriteString("uploading")
+	require.NoError(t, err)
+	require.NoError(t, h.Close())
+	<-f.started
+
+	removed := make(chan error)
+	go func() { removed <- vfs.Remove("file") }()
+	time.Sleep(100 * time.Millisecond)
+	close(f.release)
+	require.NoError(t, <-removed)
+
+	r.CheckRemoteItems(t)
+	_, err = vfs.Stat("file")
+	assert.True(t, errors.Is(err, os.ErrNotExist), "stat after remove: %v", err)
 }

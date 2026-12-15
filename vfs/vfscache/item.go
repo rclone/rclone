@@ -986,9 +986,11 @@ func (item *Item) _removeMeta(reason string) {
 //
 // call with lock held
 func (item *Item) _remove(reason string) (wasWriting bool) {
-	// Cancel writeback, if any
+	// Drop the writeback, if any. An upload in progress is waited for
+	// rather than cancelled, so the object it creates reaches the file
+	// and goes with it.
 	item.mu.Unlock()
-	wasWriting = item.c.writeback.Remove(item.writeBackID)
+	wasWriting = item.c.writeback.RemoveDeleted(item.writeBackID)
 	item.mu.Lock()
 	item.info.clean()
 	item._removeFile(reason)
