@@ -244,6 +244,8 @@ func TestTitlecase(t *testing.T) {
 // variables. Transform.Path is called from concurrent walkers, so the cache
 // is read concurrently while it may be written for a different flag set.
 // Run with -race this fails if the read side is not synchronised.
+// Leaving the package-level cache populated after the test is harmless because
+// callers with different flags miss slices.Equal and reparse.
 func TestOptionsCacheConcurrent(t *testing.T) {
 	ctxA, ciA := fs.AddConfig(context.Background())
 	ciA.NameTransform = []string{"all,prefix=aaa"}
