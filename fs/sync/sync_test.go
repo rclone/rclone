@@ -3286,3 +3286,33 @@ func TestSyncDoesNotDeleteWhenSourceIsMissing(t *testing.T) {
 		})
 	}
 }
+
+// Test that a directory holding an exclude file is left alone in the
+// destination rather than being deleted - see #4523
+func TestSyncExcludeIfPresent(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+
+	fi, err := filter.NewFilter(nil)
+	require.NoError(t, err)
+	fi.Opt.ExcludeFile = []string{".ignore"}
+	filterCtx := filter.ReplaceConfig(ctx, fi)
+
+	// One directory gets an exclude file, the other doesn't. The exclude
+	// file is only in the source, as when it is added to a tree which has
+	// already been synced.
+	r.WriteFile("keep/.ignore", "", t1)
+	keep := r.WriteBoth(ctx, "keep/file.txt", "hello", t1)
+	other := r.WriteBoth(ctx, "other/file.txt", "hello", t1)
+
+	// The excluded directory must survive the sync untouched
+	accounting.GlobalStats().ResetCounters()
+	require.NoError(t, Sync(filterCtx, r.Fremote, r.Flocal, false))
+	r.CheckRemoteItems(t, keep, other)
+
+	// --delete-excluded still deletes it
+	fi.Opt.DeleteExcluded = true
+	accounting.GlobalStats().ResetCounters()
+	require.NoError(t, Sync(filterCtx, r.Fremote, r.Flocal, false))
+	r.CheckRemoteItems(t, other)
+}
