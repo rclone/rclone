@@ -38,7 +38,7 @@ func TestLsfWriteError(t *testing.T) {
 	require.NoError(t, err)
 	r, w := io.Pipe()
 	require.NoError(t, r.Close())
-	defer w.Close()
+	t.Cleanup(func() { assert.NoError(t, w.Close()) })
 
 	require.ErrorIs(t, Lsf(context.Background(), f, w), io.ErrClosedPipe)
 }
