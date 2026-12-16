@@ -1898,6 +1898,11 @@ for more info.
 
 If the file exists, then rclone will append to it.
 
+If rclone stops with a critical error, or the command fails, the error
+is also printed to the console so you can see why rclone stopped. As
+without `--log-file`, `-q` hides the "Failed to" and "Fatal error"
+messages but not critical errors.
+
 Note that if you are using the `logrotate` program to manage rclone's
 logs, then you should use the `copytruncate` option as rclone doesn't
 have a signal to rotate logs.

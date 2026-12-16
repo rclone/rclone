@@ -2,6 +2,7 @@
 package log
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -202,6 +203,41 @@ func init() {
 	fs.LogReload = logReload
 }
 
+// consoleOutput is the user's console.
+//
+// On unix redirectStderr points stderr at the log file, so it changes
+// this to a copy of the original stderr. On Windows os.Stderr keeps
+// the console handle after redirectStderr, and other platforms don't
+// redirect stderr.
+var consoleOutput io.Writer = os.Stderr
+
+// loggingToFile is set once InitLogging has sent the log to a file
+// and added consoleCritical to the Handler.
+var loggingToFile bool
+
+// PrintToConsole writes text to the console as a NOTICE log line if
+// the log is going to a file, so the user sees it even though the log
+// isn't on screen. It does nothing if the log level hides NOTICE.
+//
+// The line is always text, even with --use-json-log, to match
+// consoleCritical.
+func PrintToConsole(text string) {
+	if !loggingToFile || !Handler.Enabled(context.Background(), fs.SlogLevelNotice) {
+		return
+	}
+	var buf bytes.Buffer
+	r := slog.NewRecord(time.Now(), fs.SlogLevelNotice, text, 0)
+	_ = Handler.textLog(context.Background(), &buf, Handler.getFormat(), r)
+	_, _ = consoleOutput.Write(buf.Bytes())
+}
+
+// consoleCritical writes critical and more severe log messages to the console
+func consoleCritical(level slog.Level, text string) {
+	if level >= fs.SlogLevelCritical {
+		_, _ = io.WriteString(consoleOutput, text)
+	}
+}
+
 // InitLogging start the logging as per the command line flags
 //
 // This is called explicitly from the CLI, the librclone wrapper and
@@ -256,6 +292,11 @@ func InitLogging() {
 			w = f
 		}
 		Handler.setWriter(w)
+		// Otherwise rclone exits without telling the user why
+		if !loggingToFile {
+			Handler.AddOutput(false, consoleCritical)
+			loggingToFile = true
+		}
 	}
 
 	// --use-json-log implies JSON formatting
