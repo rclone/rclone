@@ -11,11 +11,12 @@
 //  2. Add support for the ASYNC protocol extension. This may improve performance.
 //  3. Support the [simple export interface]. This will enable `git-annex
 //     export` functionality.
-//  4. Once the draft is finalized, support import/export interface.
+//  4. ✅ Support importing trees with the [import interface].
 //
 // [git-annex]: https://git-annex.branchable.com/
 // [external special remote protocol]: https://git-annex.branchable.com/design/external_special_remote_protocol/
 // [simple export interface]: https://git-annex.branchable.com/design/external_special_remote_protocol/export_and_import_appendix/
+// [import interface]: https://git-annex.branchable.com/design/external_special_remote_protocol/export_and_import_appendix/
 // [issue #7625]: https://github.com/rclone/rclone/issues/7625
 package gitannex
 
@@ -124,11 +125,16 @@ type server struct {
 	extensionAsync               bool
 	extensionGetGitRemoteName    bool
 	extensionUnavailableResponse bool
+	extensionImportKey           bool
 
 	configsDone            bool
 	configPrefix           string
+	configPrefixIsDefault  bool
 	configRcloneRemoteName string
 	configRcloneLayout     string
+
+	importer   *importer
+	importName string // from the last IMPORT
 }
 
 func (s *server) sendMsg(msg string) {
@@ -208,7 +214,7 @@ func (s *server) run() error {
 		//
 		case "EXTENSIONS":
 			// Git-annex just told us which protocol extensions it supports.
-			// Respond with the list of extensions that we want to use (none).
+			// Respond with the list of extensions that we want to use.
 			err = s.handleExtensions(message)
 		case "LISTCONFIGS":
 			s.handleListConfigs()
@@ -223,6 +229,23 @@ func (s *server) run() error {
 			s.sendMsg("AVAILABILITY GLOBAL")
 		case "CLAIMURL", "CHECKURL", "WHEREIS", "GETINFO":
 			s.sendMsg("UNSUPPORTED-REQUEST")
+
+		//
+		// These requests are for remotes set up with importtree=yes.
+		//
+		case "IMPORTSUPPORTED":
+			s.sendMsg("IMPORTSUPPORTED-SUCCESS")
+		case "LISTIMPORTABLECONTENTS":
+			s.handleListImportableContents(context.TODO())
+		case "IMPORTKEY":
+			s.handleImportKey(message)
+		case "IMPORT":
+			s.importName = message.finalParameter()
+		case "RETRIEVEIMPORT":
+			s.handleRetrieveImport(context.TODO(), message)
+		case "CHECKPRESENTIMPORT":
+			s.handleCheckPresentImport(context.TODO(), message)
+
 		default:
 			s.sendMsg("UNSUPPORTED-REQUEST")
 		}
@@ -308,6 +331,9 @@ queryNextConfig:
 			return fmt.Errorf("did not receive a non-empty config value for %q", config.getCanonicalName())
 		}
 		s.mustSetConfigValue(config.id, config.defaultValue)
+		if config.id == configPrefix {
+			s.configPrefixIsDefault = true
+		}
 	}
 
 	s.configsDone = true
@@ -548,9 +574,15 @@ func (s *server) handleExtensions(message *messageParser) error {
 			s.extensionGetGitRemoteName = true
 		case "UNAVAILABLERESPONSE":
 			s.extensionUnavailableResponse = true
+		case "IMPORTKEY":
+			s.extensionImportKey = true
 		}
 	}
-	s.sendMsg("EXTENSIONS")
+	if s.extensionImportKey {
+		s.sendMsg("EXTENSIONS IMPORTKEY")
+	} else {
+		s.sendMsg("EXTENSIONS")
+	}
 	return nil
 }
 

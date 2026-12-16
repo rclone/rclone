@@ -176,6 +176,7 @@ func TestConfigInfoCheckExecAllow(t *testing.T) {
 func TestExecIsChecked(t *testing.T) {
 	notChecked := map[string]string{
 		"cmd/cmd.go":                   "lsof for debugging, from the command line",
+		"cmd/gitannex/extension.go":    "git, to read git-annex's settings, from the command line",
 		"cmd/nfsmount/nfsmount.go":     "mount, umount and sudo, which nfsmount needs to work",
 		"cmd/selfupdate/selfupdate.go": "the package manager, from the command line",
 		"lib/daemonize/daemon_unix.go": "rclone itself, from the command line",
