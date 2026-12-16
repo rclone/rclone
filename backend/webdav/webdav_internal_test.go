@@ -23,7 +23,31 @@ import (
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	dav "golang.org/x/net/webdav"
 )
+
+func TestCopyWithTruncatedPutResponse(t *testing.T) {
+	ctx, ci := fs.AddConfig(t.Context())
+	ci.LowLevelRetries = 1
+	handler := &dav.Handler{FileSystem: dav.NewMemFS(), LockSystem: dav.NewMemLS()}
+	require.NoError(t, handler.FileSystem.Mkdir(ctx, "/existing", 0755))
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			w.Header().Set("Content-Length", "100")
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	f, err := webdav.NewFs(ctx, remoteName, "existing", configmap.Simple{"url": ts.URL})
+	require.NoError(t, err)
+	src := object.NewMemoryObject("file.txt", time.Now(), []byte("payload"))
+	dst, err := operations.Copy(ctx, f, nil, src.Remote(), src)
+	require.NoError(t, err)
+	got, err := operations.ReadFile(ctx, dst)
+	require.NoError(t, err)
+	assert.Equal(t, "payload", string(got))
+}
 
 func TestChunkedUploadRetriesOnlyFailedChunk(t *testing.T) {
 	tests := []struct {

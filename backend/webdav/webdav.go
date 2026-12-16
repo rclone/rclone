@@ -1793,6 +1793,10 @@ func (o *Object) updateSimple(ctx context.Context, body io.Reader, getBody func(
 	}
 	err = o.fs.pacer.CallNoRetry(func() (bool, error) {
 		resp, err = o.fs.srv.Call(ctx, &opts)
+		if err != nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			fs.Debugf(o, "Ignoring error draining successful PUT response: %v", err)
+			err = nil
+		}
 		return o.fs.shouldRetry(ctx, resp, err)
 	})
 	if err != nil {
