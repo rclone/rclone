@@ -163,7 +163,7 @@ func (e *e2eTestingContext) runInRepo(t *testing.T, command string, args ...stri
 	cmd.Dir = e.ephemeralRepoDir
 	cmd.Env = []string{
 		"HOME=" + e.homeDir,
-		"PATH=" + os.Getenv("PATH") + ":" + e.binDir,
+		"PATH=" + e.binDir + ":" + os.Getenv("PATH"),
 	}
 	buf, err := cmd.CombinedOutput()
 	require.NoError(t, err, fmt.Sprintf("+ %s %v failed:\n%s\n", command, args, buf))
