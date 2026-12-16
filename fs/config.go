@@ -89,6 +89,11 @@ var ConfigOptionsInfo = Options{{
 	Help:     "Check for changes with size & checksum (if available, or fallback to size only)",
 	Groups:   "Copy",
 }, {
+	Name:    "checksum_fallback_modtime",
+	Default: false,
+	Help:    "With --checksum, fall back to size & modtime instead of size only when a checksum is unavailable",
+	Groups:  "Copy",
+}, {
 	Name:    "size_only",
 	Default: false,
 	Help:    "Skip based on size only, not modtime or checksum",
@@ -615,6 +620,7 @@ type ConfigInfo struct {
 	Interactive                bool              `config:"interactive"`
 	Links                      bool              `config:"links"`
 	CheckSum                   bool              `config:"checksum"`
+	CheckSumFallbackModTime    bool              `config:"checksum_fallback_modtime"`
 	SizeOnly                   bool              `config:"size_only"`
 	IgnoreTimes                bool              `config:"ignore_times"`
 	IgnoreExisting             bool              `config:"ignore_existing"`

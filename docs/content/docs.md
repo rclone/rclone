@@ -1287,6 +1287,24 @@ quicker than without the `--checksum` flag.
 When using this flag, rclone won't update mtimes of remote files if
 they are incorrect as it would normally.
 
+If a hash isn't available for either file, rclone falls back to
+comparing size only, unless `--checksum-fallback-modtime` is set.
+
+### --checksum-fallback-modtime
+
+When used with `--checksum`, if a hash isn't available for either the
+source or destination file, compare size and modification time instead
+of size only.
+
+This is useful for objects which don't have an MD5 hash, e.g. Google
+Cloud Storage composite objects or S3 multipart uploads without an
+`md5chksum` metadata entry. Files which do have hashes are still
+compared by hash and size.
+
+If the source and destination have no hash types in common, or the
+remote doesn't support modification times, then rclone still falls
+back to comparing size only.
+
 ### --color AUTO|NEVER|ALWAYS
 
 Specify when colors (and other ANSI codes) should be added to the output.
