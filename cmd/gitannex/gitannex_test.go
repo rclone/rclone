@@ -1364,6 +1364,16 @@ var fstestTestCases = []testCase{
 			require.NoError(t, h.mockStdinW.Close())
 		},
 	},
+	{
+		label: "UnknownRequest",
+		testProtocolFunc: func(t *testing.T, h *testState) {
+			h.requireReadLineExact("VERSION 1")
+			h.requireWriteLine("POTATO chips")
+			h.requireReadLineExact("UNSUPPORTED-REQUEST")
+
+			require.NoError(t, h.mockStdinW.Close())
+		},
+	},
 }
 
 // TestReadLineHasShortDeadline verifies that [testState.readLineWithTimeout]
