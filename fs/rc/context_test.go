@@ -3,6 +3,9 @@ package rc
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/rclone/rclone/fs"
@@ -194,6 +197,29 @@ func TestAddConfigCheck(t *testing.T) {
 
 	_, err := AddConfig(context.Background(), Params{"_config": Params{"CompareDest": []string{"a:"}, "CopyDest": []string{"b:"}}})
 	assert.ErrorContains(t, err, "compare-dest")
+}
+
+// AddConfig accepts a program allowed by --exec-allow, as a host
+// running a program of its own does.
+func TestAddConfigExecAllow(t *testing.T) {
+	prog := filepath.Join(t.TempDir(), "prog")
+	if runtime.GOOS == "windows" {
+		prog += ".exe"
+	}
+	require.NoError(t, os.WriteFile(prog, nil, 0o755))
+	prog, err := filepath.EvalSymlinks(prog)
+	require.NoError(t, err)
+	ci := fs.GetConfig(context.Background())
+	oldAllow := ci.ExecAllow
+	ci.ExecAllow = []string{prog}
+	defer func() { ci.ExecAllow = oldAllow }()
+
+	ctx, err := AddConfig(context.Background(), Params{"_config": Params{"MetadataMapper": []string{prog, "--flag"}}})
+	require.NoError(t, err)
+	assert.Equal(t, fs.SpaceSepList{prog, "--flag"}, fs.GetConfig(ctx).MetadataMapper)
+
+	_, err = AddConfig(context.Background(), Params{"_config": Params{"MetadataMapper": []string{prog + "-other"}}})
+	assert.ErrorContains(t, err, `"metadata_mapper" runs a program`)
 }
 
 // AddConfig must refuse options which only take effect globally or

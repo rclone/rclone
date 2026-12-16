@@ -772,7 +772,10 @@ func (ci *ConfigInfo) CheckRC(parent *ConfigInfo) error {
 	}
 	for _, entry := range ci.NameTransform {
 		if NameTransformRunsProgram(entry) && !slices.Contains(parent.NameTransform, entry) {
-			return fmt.Errorf("option \"name_transform\" entry %q runs a program so can't be set over the rc: set it on the command line, in the environment or in the config file", entry)
+			_, program, _ := strings.Cut(entry, "=")
+			if err := checkExecPerCall(program); err != nil {
+				return fmt.Errorf("option \"name_transform\" entry %q runs a program so can't be set over the rc: %w", entry, err)
+			}
 		}
 	}
 	return nil

@@ -164,6 +164,12 @@ either directly or in `override.*` and `global.*` keys, though
 Set them on the command line, in the environment or by editing the
 config file, for example with `rclone config`.
 
+If rclone was started with [--exec-allow](/docs/#exec-allow), an rc
+call can set any of these, in all the ways above, to run a program
+which `--exec-allow` allows. This lets a host which runs rclone set
+them to programs of its own per call. `--exec-allow`, `--exec-disable`
+and `--rc-enable-command` themselves can never be set over the rc.
+
 These checks stop a value passed in an rc call from making rclone run
 a program. They don't protect against an rc caller which means harm:
 it can, for example, write files with the local backend, including

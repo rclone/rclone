@@ -199,7 +199,7 @@ func CheckRCRemoteConfig(ctx context.Context, fsInfo *RegInfo, config configmap.
 		if opt == nil {
 			continue
 		}
-		if err := opt.CheckSource(source); err != nil {
+		if err := opt.CheckSource(source, config[key]); err != nil {
 			return err
 		}
 		if !isMain {

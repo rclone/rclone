@@ -465,7 +465,7 @@ func configAll(ctx context.Context, name string, m configmap.Mapper, ri *RegInfo
 		if currentValue != in.Result {
 			// Only refuse a change so the rc can step past the question
 			if IsRCRequest(ctx) {
-				if err := option.CheckSource(OptionSourceRCConfigFile); err != nil {
+				if err := option.CheckSource(OptionSourceRCConfigFile, in.Result); err != nil {
 					return nil, err
 				}
 			}

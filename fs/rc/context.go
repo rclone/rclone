@@ -166,7 +166,11 @@ func checkChanged(oldOpt, newOpt any, source fs.OptionSource) error {
 			if o == nil || sameValue(oldItems[i].Value, item.Value) {
 				continue
 			}
-			if err := o.CheckSource(source); err != nil {
+			value, err := configstruct.InterfaceToString(item.Value)
+			if err != nil {
+				return err
+			}
+			if err := o.CheckSource(source, value); err != nil {
 				return err
 			}
 		}

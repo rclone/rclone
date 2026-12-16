@@ -1600,6 +1600,11 @@ warning for each entry it can write to itself.
 `--exec-allow` and `--exec-disable` can only be set on the command
 line or in the environment, not [over the rc](/rc/).
 
+When `--exec-allow` is set, an rc call can set an option which runs a
+program, such as `metadata_mapper`, to a program it allows. Without
+it, the rc can't set those options at all. See
+[options which run a program and the rc](/rc/#options-which-run-a-program-and-the-rc).
+
 They control the programs which options, and the
 [core/command](/rc/#core-command) rc call, make rclone run. They don't
 control programs which a command runs as part of its own work:

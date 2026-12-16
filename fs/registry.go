@@ -427,13 +427,22 @@ func (source OptionSource) String() string {
 	return fmt.Sprintf("OptionSource(%d)", int(source))
 }
 
-// CheckSource returns an error if the option can't be set from source.
+// CheckSource returns an error if the option can't be set to value
+// from source.
 //
-// An option marked Exec can't be set from any of them, and one marked
-// Global can't be set per call.
-func (o *Option) CheckSource(source OptionSource) error {
+// An option marked Exec can't be set from any of them, unless rclone
+// was started with --exec-allow and it allows the program value runs,
+// and one marked Global can't be set per call. An option marked both
+// can't be set from any of them.
+func (o *Option) CheckSource(source OptionSource, value string) error {
 	if o.Exec {
-		return fmt.Errorf("option %q runs a program so can't be set %v: set it on the command line, in the environment or in the config file", o.Name, source)
+		err := errExecStartup
+		if !o.Global {
+			err = checkExecValuePerCall(value)
+		}
+		if err != nil {
+			return fmt.Errorf("option %q runs a program so can't be set %v: %w", o.Name, source, err)
+		}
 	}
 	if o.Global && source == OptionSourceRCConfig {
 		return fmt.Errorf("option %q only takes effect globally so can't be set per call: use options/set to set it", o.Name)

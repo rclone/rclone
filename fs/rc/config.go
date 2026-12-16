@@ -170,7 +170,7 @@ options are changed.
 Options marked Exec in options/info, which are programs rclone runs,
 can't be changed with this call, though the current value can be sent
 back unchanged, nor can a name_transform entry which uses command= to
-run a program. Nor can interactive be turned on, as the rc
+run a program, unless --exec-allow allows the program. Nor can interactive be turned on, as the rc
 has no terminal to ask its questions on.
 
 For example:

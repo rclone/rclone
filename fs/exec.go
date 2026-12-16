@@ -64,6 +64,39 @@ func CheckExec(cmd *exec.Cmd) error {
 	return fmt.Errorf("not running %q: %q doesn't match --exec-allow", name, path)
 }
 
+// errExecStartup is the advice for setting an option which runs a
+// program.
+var errExecStartup = errors.New("set it on the command line, in the environment or in the config file")
+
+// checkExecPerCall returns an error unless rclone was started with
+// --exec-allow and it allows program, which an rc call is setting.
+//
+// The program is checked again with CheckExec when it is run.
+func checkExecPerCall(program string) error {
+	ci := GetConfig(context.Background())
+	if len(ci.ExecAllow) == 0 || ci.ExecDisable {
+		return fmt.Errorf("%w, or allow the program with --exec-allow", errExecStartup)
+	}
+	if program == "" {
+		return nil
+	}
+	return CheckExec(exec.Command(program))
+}
+
+// checkExecValuePerCall is checkExecPerCall for the value of an option
+// which is a command line.
+func checkExecValuePerCall(value string) error {
+	var args SpaceSepList
+	if err := args.Set(value); err != nil {
+		return err
+	}
+	program := ""
+	if len(args) > 0 {
+		program = args[0]
+	}
+	return checkExecPerCall(program)
+}
+
 // The last compiled --exec-allow, as compiling it reads the disk
 var (
 	execAllowMu       sync.Mutex

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/rclone/rclone/backend/overview"
@@ -393,11 +394,42 @@ func TestOptionCheckSource(t *testing.T) {
 		{exec, OptionSourceRCOptionsSet, "with options/set"},
 		{exec, OptionSourceRCRemote, "in a remote name used over the rc"},
 	} {
-		err := test.opt.CheckSource(test.source)
+		err := test.opt.CheckSource(test.source, "sh")
 		if test.want == "" {
 			assert.NoError(t, err, test.opt.Name, test.source)
 		} else {
 			assert.ErrorContains(t, err, test.want, test.opt.Name, test.source)
 		}
 	}
+}
+
+func TestOptionCheckSourceExecAllow(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	prog := makeProgram(t, dir, "prog")
+	other := makeProgram(t, dir, "other")
+	exec := &Option{Name: "exec", Exec: true}
+	startup := &Option{Name: "startup", Exec: true, Global: true}
+	quoted := (SpaceSepList{prog, "--flag"}).String()
+
+	setExecPolicy(t, false, prog)
+	for _, source := range []OptionSource{OptionSourceRCConfig, OptionSourceRCOptionsSet, OptionSourceRCRemote, OptionSourceRCConfigFile} {
+		assert.NoError(t, exec.CheckSource(source, prog), source)
+		assert.NoError(t, exec.CheckSource(source, quoted), source)
+		assert.NoError(t, exec.CheckSource(source, ""), source)
+		assert.ErrorContains(t, exec.CheckSource(source, other), "doesn't match --exec-allow", source)
+		assert.ErrorContains(t, startup.CheckSource(source, prog), "set it on the command line", source)
+	}
+
+	// A name transform which runs an allowed program
+	ci := &ConfigInfo{NameTransform: []string{"file,command=" + prog}}
+	assert.NoError(t, ci.CheckRC(&ConfigInfo{}))
+	ci.NameTransform = []string{"command=" + other}
+	assert.ErrorContains(t, ci.CheckRC(&ConfigInfo{}), "doesn't match --exec-allow")
+
+	// --exec-disable wins
+	setExecPolicy(t, true, prog)
+	assert.ErrorContains(t, exec.CheckSource(OptionSourceRCConfig, prog), "--exec-allow")
+	ci.NameTransform = []string{"command=" + prog}
+	assert.ErrorContains(t, ci.CheckRC(&ConfigInfo{}), "runs a program")
 }
