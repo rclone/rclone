@@ -224,7 +224,7 @@ func (s *server) run() error {
 		case "CLAIMURL", "CHECKURL", "WHEREIS", "GETINFO":
 			s.sendMsg("UNSUPPORTED-REQUEST")
 		default:
-			err = fmt.Errorf("received unexpected message from git-annex: %s", message.line)
+			s.sendMsg("UNSUPPORTED-REQUEST")
 		}
 		if err != nil {
 			return err
