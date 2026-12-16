@@ -1365,6 +1365,10 @@ var fstestTestCases = []testCase{
 		},
 	},
 	{
+		label:            "Import",
+		testProtocolFunc: testImport,
+	},
+	{
 		label: "UnknownRequest",
 		testProtocolFunc: func(t *testing.T, h *testState) {
 			h.requireReadLineExact("VERSION 1")
