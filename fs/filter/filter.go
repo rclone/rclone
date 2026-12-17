@@ -175,7 +175,9 @@ var Opt = Options{
 // FilesMap describes the map of files to transfer
 type FilesMap map[string]struct{}
 
-// Filter describes any filtering in operation
+// Filter describes any filtering in operation. Its listing rules track explicit
+// directory matches from all rule sources, including programmatic Add/AddRule
+// callers, using the same semantics as Add.
 type Filter struct {
 	Opt               Options
 	ModTimeFrom       time.Time
@@ -514,9 +516,11 @@ func (f *Filter) IncludeDirectory(ctx context.Context, fs fs.Fs) func(string) (b
 // itself, rather than only being included to allow traversal.
 func (f *Filter) IncludeDirectoryForListing(ctx context.Context, fs fs.Fs, remote string) (include, excluded bool, err error) {
 	remote = strings.Trim(remote, "/")
-	excluded, err = f.DirContainsExcludeFile(ctx, fs, remote)
-	if err != nil || excluded {
-		return false, excluded, err
+	if len(f.Opt.ExcludeFile) != 0 {
+		excluded, err = f.DirContainsExcludeFile(ctx, fs, remote)
+		if err != nil || excluded {
+			return false, excluded, err
+		}
 	}
 	if f.files != nil {
 		_, include = f.dirs[remote]

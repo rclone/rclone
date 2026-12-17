@@ -71,6 +71,12 @@ func TestListJSONFilteredDirectories(t *testing.T) {
 		filterCtx := newContext(t, filter.RulesOpt{ExcludeRule: []string{"/excluded/**"}})
 		assert.Equal(t, []string{"included", "included/inside.keep", "matched.keep", "matched.keep/file.txt", "root.keep"}, list(t, filterCtx, operations.ListJSONOpt{Recurse: true}))
 	})
+	t.Run("ExcludeEverythingListsNoDirectories", func(t *testing.T) {
+		filterCtx := newContext(t, filter.RulesOpt{ExcludeRule: []string{"**"}})
+		// A bare ** exclusion matches directories in listing-only rules too,
+		// so ListJSON reports no directories.
+		assert.Empty(t, list(t, filterCtx, operations.ListJSONOpt{Recurse: true, DirsOnly: true}))
+	})
 	t.Run("IncludeKeepsOnlyMatchingAndNeededDirectories", func(t *testing.T) {
 		filterCtx := newContext(t, filter.RulesOpt{IncludeRule: []string{"*.keep"}})
 		assert.Equal(t, []string{"included", "included/inside.keep", "matched.keep", "root.keep"}, list(t, filterCtx, operations.ListJSONOpt{Recurse: true}))
@@ -82,6 +88,17 @@ func TestListJSONFilteredDirectories(t *testing.T) {
 	t.Run("FilesOnly", func(t *testing.T) {
 		filterCtx := newContext(t, filter.RulesOpt{IncludeRule: []string{"*.keep"}})
 		assert.Equal(t, []string{"included/inside.keep", "root.keep"}, list(t, filterCtx, operations.ListJSONOpt{Recurse: true, FilesOnly: true}))
+	})
+	t.Run("NonRecursive", func(t *testing.T) {
+		filterCtx := newContext(t, filter.RulesOpt{IncludeRule: []string{"*.keep"}})
+		assert.Equal(t, []string{"matched.keep", "root.keep"}, list(t, filterCtx, operations.ListJSONOpt{}))
+	})
+	t.Run("FilesFrom", func(t *testing.T) {
+		f, err := filter.NewFilter(nil)
+		require.NoError(t, err)
+		require.NoError(t, f.AddFile("included/inside.keep"))
+		filterCtx := filter.ReplaceConfig(ctx, f)
+		assert.Equal(t, []string{"included", "included/inside.keep"}, list(t, filterCtx, operations.ListJSONOpt{Recurse: true}))
 	})
 }
 
