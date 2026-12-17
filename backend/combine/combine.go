@@ -1109,6 +1109,11 @@ func (o *Object) Remote() string {
 	return newPath
 }
 
+// Update in to the object with the modTime given of the given size
+func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
+	return o.Object.Update(ctx, in, fs.NewOverrideRemote(src, o.Object.Remote()), options...)
+}
+
 // MimeType returns the content type of the Object if known
 func (o *Object) MimeType(ctx context.Context) (mimeType string) {
 	if do, ok := o.Object.(fs.MimeTyper); ok {
