@@ -239,6 +239,11 @@ func init() {
 		NewFs:       NewServiceFs,
 		MetadataInfo: &fs.MetadataInfo{
 			System: map[string]fs.MetadataHelp{
+				"btime": {
+					Help:    "Time of file creation (birth), stored as dateCreated. iCloud Drive only.",
+					Type:    "RFC 3339",
+					Example: "2006-01-02T15:04:05Z",
+				},
 				"width": {
 					Help:     "Image width in pixels",
 					Type:     "int",
@@ -266,7 +271,7 @@ func init() {
 					ReadOnly: true,
 				},
 			},
-			Help: "Metadata is read-only and available for the Photos service only.",
+			Help: "iCloud Drive files support btime (creation time). Photos metadata is read-only.",
 		},
 		Options: []fs.Option{{
 			Name:     configService,
