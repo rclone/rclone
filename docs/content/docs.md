@@ -1165,12 +1165,25 @@ running, you can toggle the limiter like this:
 kill -SIGUSR2 $(pidof rclone)
 ```
 
-If you configure rclone with a [remote control](/rc) then you can use
-change the bwlimit dynamically:
+If you configure rclone with a [remote control](/rc) then you can
+change `--bwlimit` while rclone is running with
+[options/set](/rc/#options-set), which accepts a timetable too:
+
+```console
+rclone rc options/set --json '{"main": {"BwLimit": "08:00,512k 19:00,off"}}'
+```
+
+You can also override the limit in force without changing `--bwlimit`
+with [core/bwlimit](/rc/#core-bwlimit), which also returns the limit
+in force:
 
 ```console
 rclone rc core/bwlimit rate=1M
 ```
+
+The override lasts until the `--bwlimit` timetable next changes or
+`--bwlimit` is changed with `options/set`. Changing other options with
+`options/set` leaves it alone.
 
 ### --bwlimit-file BwTimetable
 
