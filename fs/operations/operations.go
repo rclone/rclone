@@ -2113,6 +2113,17 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 	if ci.NoCheckDest && ci.Immutable {
 		return errors.New("can't use --no-check-dest with --immutable")
 	}
+	// --name-transform renames the destination, so it is applied before the
+	// destination is looked up: otherwise the lookup, the checks against an
+	// existing destination and the write all disagree about which file is the
+	// destination, and the untransformed file gets deleted or overwritten
+	// (issue #10338). The transform is switched off for the rest of the call
+	// so Copy and move don't apply it a second time.
+	if transform.Transforming(ctx) {
+		dstFileName = transform.Path(ctx, dstFileName, false)
+		ctx, ci = fs.AddConfig(ctx)
+		ci.NameTransform = nil
+	}
 	logger, usingLogger := GetLogger(ctx)
 	dstFilePath := path.Join(fdst.Root(), dstFileName)
 	srcFilePath := path.Join(fsrc.Root(), srcFileName)
