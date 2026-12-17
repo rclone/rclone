@@ -4,6 +4,8 @@ package config_test
 
 import (
 	"context"
+	"errors"
+	"os"
 	"testing"
 
 	"github.com/rclone/rclone/fs"
@@ -33,6 +35,72 @@ func TestConfigLoad(t *testing.T) {
 	keys := config.Data().GetKeyList("nounc")
 	expect = []string{"type", "nounc"}
 	assert.Equal(t, expect, keys)
+}
+
+func TestCreateRemoteInvalidTypePreservesExistingConfig(t *testing.T) {
+	defer testConfigFile(t, simpleOptions, "create-invalid-type.conf")()
+	ctx := context.Background()
+
+	config.FileSetValue("old", "type", "local")
+	config.FileSetValue("old", "foo", "bar")
+
+	_, err := config.CreateRemote(ctx, "old", "nosuchbackend", rc.Params{}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.Error(t, err)
+	assert.ElementsMatch(t, []string{"foo", "type"}, config.Data().GetKeyList("old"))
+	value, found := config.Data().GetValue("old", "type")
+	assert.True(t, found)
+	assert.Equal(t, "local", value)
+	value, found = config.Data().GetValue("old", "foo")
+	assert.True(t, found)
+	assert.Equal(t, "bar", value)
+}
+
+func TestCreateRemoteFailureRestoresExistingConfig(t *testing.T) {
+	defer testConfigFile(t, simpleOptions, "create-restore.conf")()
+	ctx := context.Background()
+
+	backendName := "config_create_restore_test_remote"
+	if regInfo, _ := fs.Find(backendName); regInfo == nil {
+		fs.Register(&fs.RegInfo{
+			Name: backendName,
+			Config: func(_ context.Context, name string, _ configmap.Mapper, _ fs.ConfigIn) (*fs.ConfigOut, error) {
+				if err := config.SetValueAndSave(name, "token", "partial"); err != nil {
+					return nil, err
+				}
+				return nil, errors.New("intentional config failure")
+			},
+		})
+	}
+
+	config.FileSetValue("old", "type", "local")
+	config.FileSetValue("old", "foo", "bar")
+	config.FileSetValue("old", "empty", "")
+	config.SaveConfig()
+
+	_, err := config.CreateRemote(ctx, "old", backendName, rc.Params{"some-param": "value"}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.Error(t, err)
+
+	assert.ElementsMatch(t, []string{"type", "foo", "empty"}, config.Data().GetKeyList("old"))
+	value, found := config.Data().GetValue("old", "type")
+	assert.True(t, found)
+	assert.Equal(t, "local", value)
+	value, found = config.Data().GetValue("old", "foo")
+	assert.True(t, found)
+	assert.Equal(t, "bar", value)
+	value, found = config.Data().GetValue("old", "empty")
+	assert.True(t, found)
+	assert.Equal(t, "", value)
+	_, found = config.Data().GetValue("old", "token")
+	assert.False(t, found)
+
+	contents, err := os.ReadFile(config.GetConfigPath())
+	require.NoError(t, err)
+	assert.Contains(t, string(contents), "type = local")
+	assert.Contains(t, string(contents), "foo = bar")
+	assert.Contains(t, string(contents), "empty =")
+	assert.NotContains(t, string(contents), "partial")
+	assert.NotContains(t, string(contents), backendName)
+	assert.NotContains(t, string(contents), "token")
 }
 
 // TestCreateRemoteEphemeralConfigKeysReachBackend checks that config_* parameters
