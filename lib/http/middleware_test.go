@@ -688,6 +688,36 @@ func TestMiddlewareCORSEmptyOrigin(t *testing.T) {
 	}
 }
 
+func TestMiddlewareAuthGetUserFromHeader(t *testing.T) {
+	tests := []struct {
+		name         string
+		expectedUser string
+		headerUser   string
+		status       int
+	}{
+		{name: "header-only", headerUser: "any-valid-user", status: http.StatusOK},
+		{name: "configured", expectedUser: "header-user", headerUser: "header-user", status: http.StatusOK},
+		{name: "mismatch", expectedUser: "header-user", headerUser: "other-user", status: http.StatusUnauthorized},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			middleware := MiddlewareAuthGetUserFromHeader("X-Remote-User")
+			if test.expectedUser != "" {
+				middleware = MiddlewareAuthGetUserFromHeaderValue("X-Remote-User", test.expectedUser)
+			}
+			handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("X-Remote-User", test.headerUser)
+			resp := httptest.NewRecorder()
+
+			handler.ServeHTTP(resp, req)
+			require.Equal(t, test.status, resp.Code)
+		})
+	}
+}
+
 func TestMiddlewareCORSWithAuth(t *testing.T) {
 	authServers := []struct {
 		name string
@@ -729,8 +759,9 @@ func TestMiddlewareCORSWithAuth(t *testing.T) {
 				AllowOrigin: "http://test.rclone.org",
 			},
 			auth: AuthConfig{
-				Realm:          "test",
-				UserFromHeader: "X-Remote-User",
+				Realm:               "test",
+				UserFromHeader:      "X-Remote-User",
+				UserFromHeaderValue: "test_user",
 			},
 		},
 	}

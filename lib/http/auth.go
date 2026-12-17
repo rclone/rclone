@@ -22,6 +22,7 @@ set a single username and password with the ` + "`--{{ .Prefix }}user` and `--{{
 
 Alternatively, you can have the reverse proxy manage authentication and use the
 username provided in the configured header with ` + "`--user-from-header`" + `  (e.g., ` + "`--{{ .Prefix }}user-from-header=x-remote-user`" + `).
+Use ` + "`--{{ .Prefix }}user-from-header-value`" + ` to restrict the accepted header value; without it, any valid username is accepted.
 Ensure the proxy is trusted and headers cannot be spoofed, as misconfiguration
 may lead to unauthorized access.
 
@@ -116,17 +117,22 @@ var AuthConfigInfo = fs.Options{{
 	Name:    "user_from_header",
 	Default: "",
 	Help:    "User name from a defined HTTP header",
+}, {
+	Name:    "user_from_header_value",
+	Default: "",
+	Help:    "Expected username in the HTTP header (empty disables value matching)",
 }}
 
 // AuthConfig contains options for the http authentication
 type AuthConfig struct {
-	HtPasswd       string       `config:"htpasswd"`         // htpasswd file - if not provided no authentication is done
-	Realm          string       `config:"realm"`            // realm for authentication
-	BasicUser      string       `config:"user"`             // single username for basic auth if not using Htpasswd
-	BasicPass      string       `config:"pass"`             // password for BasicUser
-	Salt           string       `config:"salt"`             // password hashing salt
-	UserFromHeader string       `config:"user_from_header"` // retrieve user name from a defined HTTP header
-	CustomAuthFn   CustomAuthFn `json:"-" config:"-"`       // custom Auth (not set by command line flags)
+	HtPasswd            string       `config:"htpasswd"`               // htpasswd file - if not provided no authentication is done
+	Realm               string       `config:"realm"`                  // realm for authentication
+	BasicUser           string       `config:"user"`                   // single username for basic auth if not using Htpasswd
+	BasicPass           string       `config:"pass"`                   // password for BasicUser
+	Salt                string       `config:"salt"`                   // password hashing salt
+	UserFromHeader      string       `config:"user_from_header"`       // retrieve user name from a defined HTTP header
+	UserFromHeaderValue string       `config:"user_from_header_value"` // expected user name in the header
+	CustomAuthFn        CustomAuthFn `json:"-" config:"-"`             // custom Auth (not set by command line flags)
 }
 
 // AddFlagsPrefix adds flags to the flag set for AuthConfig
@@ -137,6 +143,7 @@ func (cfg *AuthConfig) AddFlagsPrefix(flagSet *pflag.FlagSet, prefix string) {
 	flags.StringVarP(flagSet, &cfg.BasicPass, prefix+"pass", "", cfg.BasicPass, "Password for authentication", prefix)
 	flags.StringVarP(flagSet, &cfg.Salt, prefix+"salt", "", cfg.Salt, "Password hashing salt", prefix)
 	flags.StringVarP(flagSet, &cfg.UserFromHeader, prefix+"user-from-header", "", cfg.UserFromHeader, "Retrieve the username from a specified HTTP header if no other authentication methods are configured (ideal for proxied setups)", prefix)
+	flags.StringVarP(flagSet, &cfg.UserFromHeaderValue, prefix+"user-from-header-value", "", cfg.UserFromHeaderValue, "Expected username in the HTTP header (empty disables value matching)", prefix)
 }
 
 // AddAuthFlagsPrefix adds flags to the flag set for AuthConfig
