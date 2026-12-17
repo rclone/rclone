@@ -1196,8 +1196,8 @@ This returns log lines from an in-memory buffer of the most recent
 The buffer starts on the first call to core/log, so lines logged before
 that are not available. The first call also installs a log handler which
 cannot be removed, so it keeps collecting lines for the rest of the
-process lifetime. Lines are logged at the current log level, and are not
-split by job.
+process lifetime, taking a lock on every log line from then on. Lines
+are logged at the current log level, and are not split by job.
 
 Parameters:
 
