@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/rclone/rclone/fs"
@@ -14,6 +16,7 @@ import (
 	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/rclone/rclone/lib/ranges"
+	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -434,4 +437,531 @@ func TestFileRename(t *testing.T) {
 
 func TestFileStructSize(t *testing.T) {
 	t.Logf("File struct has size %d bytes", unsafe.Sizeof(File{}))
+}
+
+// A FUSE lookup and the open which follows it are separate requests, so
+// another process can unlink the name in between and the open then arrives on
+// the removed node. That open must not put the removed file back into the
+// directory, or the name is stuck pointing at a deleted object.
+func TestFileOpenAfterRemove(t *testing.T) {
+	r, vfs, oldFile, _ := fileCreate(t, vfscommon.CacheModeFull)
+	ctx := context.Background()
+
+	require.NoError(t, oldFile.Remove())
+
+	fd, err := oldFile.Open(os.O_RDONLY)
+	if err == nil {
+		_, _ = io.ReadAll(fd)
+		_ = fd.Close()
+	}
+
+	_, err = vfs.Stat("dir/file1")
+	assert.Equal(t, ENOENT, err, "removed file came back into the directory")
+
+	// The name can be used again and the new contents get uploaded
+	require.NoError(t, vfs.WriteFile("dir/file1", []byte("new contents"), 0600))
+	vfs.WaitForWriters(waitForWritersDelay)
+
+	got, err := vfs.ReadFile("dir/file1")
+	require.NoError(t, err)
+	assert.Equal(t, "new contents", string(got))
+
+	o, err := r.Fremote.NewObject(ctx, "dir/file1")
+	require.NoError(t, err)
+	in, err := o.Open(ctx)
+	require.NoError(t, err)
+	remote, err := io.ReadAll(in)
+	require.NoError(t, err)
+	require.NoError(t, in.Close())
+	assert.Equal(t, "new contents", string(remote))
+}
+
+// A handle opened before the remove which is first read after it must not
+// put the removed file back into the directory either.
+func TestFileReadAfterRemove(t *testing.T) {
+	_, vfs, oldFile, _ := fileCreate(t, vfscommon.CacheModeFull)
+
+	fd, err := oldFile.Open(os.O_RDONLY)
+	require.NoError(t, err)
+
+	require.NoError(t, oldFile.Remove())
+
+	_, err = io.ReadAll(fd)
+	assert.Equal(t, ENOENT, err)
+	_ = fd.Close()
+
+	_, err = vfs.Stat("dir/file1")
+	assert.Equal(t, ENOENT, err, "removed file came back into the directory")
+}
+
+// The same for a --links symlink which is replaced by unlink then symlink.
+//
+// A program which tests the link before replacing it gets EIO from the
+// resurrected link, skips the unlink and then gets EEXIST from symlink, so
+// the link stays broken.
+func TestFileSymlinkOpenAfterRemove(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.WriteBack = writeBackDelay
+	opt.Links = true
+	r, vfs := newTestVFSOpt(t, &opt)
+	ctx := context.Background()
+
+	require.NoError(t, vfs.Mkdir("dir", 0777))
+	require.NoError(t, vfs.Symlink("old-target", "dir/link"))
+	vfs.WaitForWriters(waitForWritersDelay)
+
+	node, err := vfs.Stat("dir/link")
+	require.NoError(t, err)
+	oldLink := node.(*File)
+
+	require.NoError(t, oldLink.Remove())
+
+	fd, err := oldLink.Open(os.O_RDONLY | o_SYMLINK)
+	if err == nil {
+		_, _ = io.ReadAll(fd)
+		_ = fd.Close()
+	}
+
+	_, err = vfs.Stat("dir/link")
+	assert.Equal(t, ENOENT, err, "removed link came back into the directory")
+
+	require.NoError(t, vfs.Symlink("new-target", "dir/link"))
+	vfs.WaitForWriters(waitForWritersDelay)
+
+	target, err := vfs.Readlink("dir/link")
+	require.NoError(t, err)
+	assert.Equal(t, "new-target", target)
+
+	o, err := r.Fremote.NewObject(ctx, "dir/link"+fs.LinkSuffix)
+	require.NoError(t, err)
+	in, err := o.Open(ctx)
+	require.NoError(t, err)
+	remote, err := io.ReadAll(in)
+	require.NoError(t, err)
+	require.NoError(t, in.Close())
+	assert.Equal(t, "new-target", string(remote))
+}
+
+// O_CREATE must resolve the name again after unlink, so the new contents
+// belong to a new File instead of reviving the removed node.
+func TestFileCreateAfterRemove(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeMinimal, vfscommon.CacheModeWrites, vfscommon.CacheModeFull} {
+		t.Run(mode.String(), func(t *testing.T) {
+			_, vfs, oldFile, _ := fileCreate(t, mode)
+			require.NoError(t, vfs.Remove("dir/file1"))
+			fd, err := oldFile.Open(os.O_WRONLY | os.O_CREATE | os.O_TRUNC)
+			require.NoError(t, err)
+			_, err = fd.Write([]byte("new"))
+			require.NoError(t, err)
+			require.NoError(t, fd.Close())
+			vfs.WaitForWriters(waitForWritersDelay)
+			got, err := vfs.ReadFile("dir/file1")
+			require.NoError(t, err)
+			assert.Equal(t, "new", string(got))
+		})
+	}
+}
+
+// The same for a file which hasn't been uploaded yet, so has no object.
+// Reading it must fail rather than return no data.
+func TestFileReadAfterRemoveNotUploaded(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.WriteBack = fs.Duration(time.Hour)
+	_, vfs := newTestVFSOpt(t, &opt)
+
+	require.NoError(t, vfs.WriteFile("file1", []byte("file1 contents"), 0600))
+	node, err := vfs.Stat("file1")
+	require.NoError(t, err)
+	oldFile := node.(*File)
+
+	fd, err := oldFile.Open(os.O_RDONLY)
+	require.NoError(t, err)
+
+	require.NoError(t, oldFile.Remove())
+
+	_, err = io.ReadAll(fd)
+	assert.Equal(t, ENOENT, err)
+	_ = fd.Close()
+
+	_, err = vfs.Stat("file1")
+	assert.Equal(t, ENOENT, err)
+}
+
+func TestFileOpenAfterFailedRemove(t *testing.T) {
+	for _, handleCaching := range []fs.Duration{0, fs.Duration(time.Second)} {
+		t.Run(fmt.Sprintf("HandleCaching=%v", handleCaching), func(t *testing.T) {
+			r := fstest.NewRun(t)
+			ctx := context.Background()
+			opt := vfscommon.Opt
+			opt.CacheMode = vfscommon.CacheModeFull
+			opt.WriteBack = writeBackDelay
+			opt.HandleCaching = handleCaching
+			// A nonempty directory at the object's pathname makes deletion
+			// fail consistently, including on Windows and when run as root.
+			vfs := New(ctx, r.Flocal, &opt)
+			t.Cleanup(func() { cleanupVFS(t, vfs) })
+			r.WriteFile("dir/file1", "file1 contents", t1)
+			_, err := vfs.ReadFile("dir/file1")
+			require.NoError(t, err)
+			node, err := vfs.Stat("dir/file1")
+			require.NoError(t, err)
+			fd, err := node.Open(os.O_RDWR)
+			require.NoError(t, err)
+			// Open the cache item before unlink, just as an application
+			// retaining a writable descriptor across a failed unlink does.
+			buf := make([]byte, 1)
+			_, err = fd.ReadAt(buf, 0)
+			require.NoError(t, err)
+			dirPath := filepath.Join(r.LocalName, "dir")
+			filePath := filepath.Join(dirPath, "file1")
+			require.NoError(t, os.Rename(filePath, filePath+".saved"))
+			require.NoError(t, os.Mkdir(filePath, 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(filePath, "keep"), nil, 0600))
+			removeErr := node.DirEntry().(fs.Object).Remove(ctx)
+			require.Error(t, removeErr)
+			require.False(t, os.IsNotExist(removeErr))
+			require.NotErrorIs(t, removeErr, fs.ErrorObjectNotFound)
+			err = node.Remove()
+			require.NoError(t, os.Remove(filepath.Join(filePath, "keep")))
+			require.NoError(t, os.Remove(filePath))
+			require.NoError(t, os.Rename(filePath+".saved", filePath))
+			require.Error(t, err)
+
+			_, err = fd.Write([]byte("new contents"))
+			require.NoError(t, err)
+			require.NoError(t, fd.Truncate(int64(len("new contents"))))
+			require.NoError(t, fd.Close())
+			vfs.WaitForWriters(waitForWritersDelay)
+			got, err := os.ReadFile(filepath.Join(dirPath, "file1"))
+			require.NoError(t, err)
+			assert.Equal(t, "new contents", string(got))
+			got, err = vfs.ReadFile("dir/file1")
+			require.NoError(t, err)
+			assert.Equal(t, "new contents", string(got))
+		})
+	}
+}
+
+// A failed unlink must leave queued edits available for their scheduled upload.
+func TestFileWritebackAfterFailedRemove(t *testing.T) {
+	r := fstest.NewRun(t)
+	ctx := context.Background()
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.WriteBack = fs.Duration(time.Hour)
+	vfs := New(ctx, r.Flocal, &opt)
+	t.Cleanup(func() { cleanupVFS(t, vfs) })
+	r.WriteFile("dir/file1", "file1 contents", t1)
+	require.NoError(t, vfs.WriteFile("dir/file1", []byte("queued contents"), 0600))
+	node, err := vfs.Stat("dir/file1")
+	require.NoError(t, err)
+	queued := vfs.cache.Queue()["queue"].([]writeback.QueueInfo)
+	require.Len(t, queued, 1)
+
+	dirPath := filepath.Join(r.LocalName, "dir")
+	filePath := filepath.Join(dirPath, "file1")
+	require.NoError(t, os.Rename(filePath, filePath+".saved"))
+	require.NoError(t, os.Mkdir(filePath, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(filePath, "keep"), nil, 0600))
+	removeErr := node.DirEntry().(fs.Object).Remove(ctx)
+	require.Error(t, removeErr)
+	require.False(t, os.IsNotExist(removeErr))
+	require.NotErrorIs(t, removeErr, fs.ErrorObjectNotFound)
+	err = node.Remove()
+	require.NoError(t, os.Remove(filepath.Join(filePath, "keep")))
+	require.NoError(t, os.Remove(filePath))
+	require.NoError(t, os.Rename(filePath+".saved", filePath))
+	require.Error(t, err)
+
+	restored := vfs.cache.Queue()["queue"].([]writeback.QueueInfo)
+	require.Len(t, restored, 1)
+	assert.Equal(t, queued[0].ID, restored[0].ID)
+	require.NoError(t, vfs.cache.QueueSetExpiry(restored[0].ID, time.Now(), 0))
+	vfs.WaitForWriters(waitForWritersDelay)
+	got, err := os.ReadFile(filepath.Join(dirPath, "file1"))
+	require.NoError(t, err)
+	assert.Equal(t, "queued contents", string(got))
+}
+
+func TestFileSetModTimeAfterRemove(t *testing.T) {
+	r := fstest.NewRun(t)
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.WriteBack = fs.Duration(time.Hour)
+	vfs := New(context.Background(), r.Flocal, &opt)
+	t.Cleanup(func() { cleanupVFS(t, vfs) })
+	r.WriteFile("file1", "old contents", t1)
+	oldFile, err := vfs.Stat("file1")
+	require.NoError(t, err)
+	require.NoError(t, oldFile.Remove())
+	require.NoError(t, vfs.WriteFile("file1", []byte("new contents"), 0600))
+	newFile, err := vfs.Stat("file1")
+	require.NoError(t, err)
+	before := newFile.ModTime()
+	require.NoError(t, oldFile.SetModTime(t1))
+	assert.Equal(t, before, newFile.ModTime())
+	// Remove the queued test file so cleanup need not wait for writeback.
+	require.NoError(t, newFile.Remove())
+}
+
+func TestFileRenameOverOpenFile(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeMinimal, vfscommon.CacheModeWrites, vfscommon.CacheModeFull} {
+		for _, cacheSource := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v,cacheSource=%v", mode, cacheSource), func(t *testing.T) {
+				opt := vfscommon.Opt
+				opt.CacheMode = mode
+				opt.WriteBack = writeBackDelay
+				r, vfs := newTestVFSOpt(t, &opt)
+				if !operations.CanServerSideMove(r.Fremote) {
+					t.Skip("skip as can't rename files")
+				}
+				r.WriteObject(context.Background(), "a", "source contents", t1)
+				r.WriteObject(context.Background(), "b", "destination contents", t1)
+				oldFile, err := vfs.Stat("b")
+				require.NoError(t, err)
+				old, err := oldFile.Open(os.O_RDWR)
+				require.NoError(t, err)
+				got, err := io.ReadAll(old)
+				require.NoError(t, err)
+				assert.Equal(t, "destination contents", string(got))
+				if cacheSource {
+					fd, err := vfs.OpenFile("a", os.O_RDWR, 0)
+					require.NoError(t, err)
+					_, err = io.ReadAll(fd)
+					require.NoError(t, err)
+					require.NoError(t, fd.Close())
+				}
+				require.NoError(t, vfs.Rename("a", "b"))
+				// The old destination handle keeps its own cached bytes while
+				// writes and close leave the newly renamed file intact.
+				_, err = old.Seek(0, io.SeekStart)
+				require.NoError(t, err)
+				got, err = io.ReadAll(old)
+				require.NoError(t, err)
+				assert.Equal(t, "destination contents", string(got))
+				_, err = old.WriteAt([]byte("old handle writes"), 0)
+				require.NoError(t, err)
+				require.NoError(t, old.Truncate(int64(len("old handle writes"))))
+				require.NoError(t, old.Close())
+				vfs.WaitForWriters(waitForWritersDelay)
+				got, err = vfs.ReadFile("b")
+				require.NoError(t, err)
+				assert.Equal(t, "source contents", string(got))
+				obj, err := r.Fremote.NewObject(context.Background(), "b")
+				require.NoError(t, err)
+				in, err := obj.Open(context.Background())
+				require.NoError(t, err)
+				got, err = io.ReadAll(in)
+				require.NoError(t, err)
+				require.NoError(t, in.Close())
+				assert.Equal(t, "source contents", string(got))
+				reopened, err := oldFile.Open(os.O_RDONLY)
+				if err == nil {
+					_ = reopened.Close()
+				}
+				assert.Equal(t, ENOENT, err)
+			})
+		}
+	}
+}
+
+func TestFileRenameOverOpenFileFailure(t *testing.T) {
+	r := fstest.NewRun(t)
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.WriteBack = writeBackDelay
+	vfs := New(context.Background(), r.Flocal, &opt)
+	t.Cleanup(func() { cleanupVFS(t, vfs) })
+	r.WriteFile("a", "source contents", t1)
+	r.WriteFile("b", "destination contents", t1)
+	fd, err := vfs.OpenFile("b", os.O_RDWR, 0)
+	require.NoError(t, err)
+	_, err = fd.Write([]byte("retained edits"))
+	require.NoError(t, err)
+	require.NoError(t, fd.Truncate(int64(len("retained edits"))))
+
+	// Moving a file over a nonempty directory fails on Windows and POSIX,
+	// so the destination handle must remain usable after the rejected move.
+	filePath := filepath.Join(r.LocalName, "b")
+	require.NoError(t, os.Rename(filePath, filePath+".saved"))
+	require.NoError(t, os.Mkdir(filePath, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(filePath, "keep"), nil, 0600))
+	err = vfs.Rename("a", "b")
+	require.NoError(t, os.Remove(filepath.Join(filePath, "keep")))
+	require.NoError(t, os.Remove(filePath))
+	require.NoError(t, os.Rename(filePath+".saved", filePath))
+	require.Error(t, err)
+	require.NoError(t, fd.Close())
+	vfs.WaitForWriters(waitForWritersDelay)
+	got, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.Equal(t, "retained edits", string(got))
+	got, err = vfs.ReadFile("a")
+	require.NoError(t, err)
+	assert.Equal(t, "source contents", string(got))
+	node, err := vfs.Stat("a")
+	require.NoError(t, err)
+	assert.Equal(t, "a", node.Path())
+}
+
+func TestFileRenameOpenSourceOverOpenFile(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeMinimal, vfscommon.CacheModeWrites, vfscommon.CacheModeFull} {
+		t.Run(mode.String(), func(t *testing.T) {
+			opt := vfscommon.Opt
+			opt.CacheMode = mode
+			opt.WriteBack = writeBackDelay
+			r, vfs := newTestVFSOpt(t, &opt)
+			if !operations.CanServerSideMove(r.Fremote) {
+				t.Skip("skip as can't rename files")
+			}
+			r.WriteObject(context.Background(), "a", "source contents", t1)
+			r.WriteObject(context.Background(), "b", "destination contents", t1)
+			old, err := vfs.OpenFile("b", os.O_RDWR, 0)
+			require.NoError(t, err)
+			_, err = io.ReadAll(old)
+			require.NoError(t, err)
+			source, err := vfs.OpenFile("a", os.O_WRONLY|os.O_TRUNC, 0)
+			require.NoError(t, err)
+			_, err = source.Write([]byte("new source contents"))
+			require.NoError(t, err)
+			require.NoError(t, vfs.Rename("a", "b"))
+			// Minimal caching delays the remote move until source closes;
+			// the replaced destination must already be detached by then.
+			_, err = old.WriteAt([]byte("old handle writes"), 0)
+			require.NoError(t, err)
+			require.NoError(t, old.Close())
+			require.NoError(t, source.Close())
+			vfs.WaitForWriters(waitForWritersDelay)
+			got, err := vfs.ReadFile("b")
+			require.NoError(t, err)
+			assert.Equal(t, "new source contents", string(got))
+		})
+	}
+}
+
+func TestFileRenameOverStreamingWriter(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeMinimal} {
+		t.Run(mode.String(), func(t *testing.T) {
+			opt := vfscommon.Opt
+			opt.CacheMode = mode
+			r, vfs := newTestVFSOpt(t, &opt)
+			if !operations.CanServerSideMove(r.Fremote) {
+				t.Skip("skip as can't rename files")
+			}
+			r.WriteObject(context.Background(), "a", "source contents", t1)
+			r.WriteObject(context.Background(), "b", "destination contents", t1)
+			old, err := vfs.OpenFile("b", os.O_WRONLY|os.O_TRUNC, 0)
+			require.NoError(t, err)
+			_, err = old.Write([]byte("accepted destination writes"))
+			require.NoError(t, err)
+			require.NoError(t, vfs.Rename("a", "b"))
+			_, err = old.Write([]byte("later write"))
+			assert.Equal(t, ECLOSED, err)
+			require.NoError(t, old.Flush())
+			require.NoError(t, old.Release())
+			got, err := vfs.ReadFile("b")
+			require.NoError(t, err)
+			assert.Equal(t, "source contents", string(got))
+			obj, err := r.Fremote.NewObject(context.Background(), "b")
+			require.NoError(t, err)
+			in, err := obj.Open(context.Background())
+			require.NoError(t, err)
+			got, err = io.ReadAll(in)
+			require.NoError(t, err)
+			require.NoError(t, in.Close())
+			assert.Equal(t, "source contents", string(got))
+		})
+	}
+}
+
+func TestFileRenameOverStreamingWriterFailure(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeMinimal} {
+		t.Run(mode.String(), func(t *testing.T) {
+			r := fstest.NewRun(t)
+			opt := vfscommon.Opt
+			opt.CacheMode = mode
+			vfs := New(context.Background(), r.Flocal, &opt)
+			t.Cleanup(func() { cleanupVFS(t, vfs) })
+			r.WriteFile("a", "source contents", t1)
+			r.WriteFile("b", "destination contents", t1)
+			_, err := vfs.Stat("a")
+			require.NoError(t, err)
+			old, err := vfs.OpenFile("b", os.O_WRONLY|os.O_TRUNC, 0)
+			require.NoError(t, err)
+			_, err = old.Write([]byte("accepted destination writes"))
+			require.NoError(t, err)
+
+			// Removing the source after lookup rejects the move while the
+			// destination remains writable for its pending upload.
+			sourcePath := filepath.Join(r.LocalName, "a")
+			require.NoError(t, os.Rename(sourcePath, sourcePath+".saved"))
+			err = vfs.Rename("a", "b")
+			require.NoError(t, os.Rename(sourcePath+".saved", sourcePath))
+			require.Error(t, err)
+			got, err := os.ReadFile(filepath.Join(r.LocalName, "b"))
+			require.NoError(t, err)
+			assert.Equal(t, "accepted destination writes", string(got))
+			_, err = old.Write([]byte("later write"))
+			assert.Equal(t, ECLOSED, err)
+			require.NoError(t, old.Flush())
+			require.NoError(t, old.Release())
+		})
+	}
+}
+
+func TestFileRenameOverStreamingWriterUploadFailure(t *testing.T) {
+	r := fstest.NewRun(t)
+	opt := vfscommon.Opt
+	vfs := New(context.Background(), r.Flocal, &opt)
+	t.Cleanup(func() { cleanupVFS(t, vfs) })
+	r.WriteFile("a", "source contents", t1)
+	r.WriteFile("b", "destination contents", t1)
+	old, err := vfs.OpenFile("b", os.O_WRONLY|os.O_TRUNC, 0)
+	require.NoError(t, err)
+	_, err = old.Write([]byte("accepted destination writes"))
+	require.NoError(t, err)
+	// A nonempty directory rejects the buffered upload on close. Rename
+	// must return that error, and the writer must see it on its own close.
+	target := filepath.Join(r.LocalName, "b")
+	require.NoError(t, os.Rename(target, target+".saved"))
+	require.NoError(t, os.Mkdir(target, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(target, "child"), []byte("keep"), 0600))
+	err = vfs.Rename("a", "b")
+	require.Error(t, err)
+	assert.Error(t, old.Flush())
+	require.NoError(t, old.Release())
+	require.NoError(t, os.RemoveAll(target))
+	require.NoError(t, os.Rename(target+".saved", target))
+	got, err := vfs.ReadFile("a")
+	require.NoError(t, err)
+	assert.Equal(t, "source contents", string(got))
+}
+
+func TestFileRenameOverStreamingWriterDryRun(t *testing.T) {
+	r := fstest.NewRun(t)
+	ctx, ci := fs.AddConfig(context.Background())
+	opt := vfscommon.Opt
+	vfs := New(ctx, r.Flocal, &opt)
+	t.Cleanup(func() { cleanupVFS(t, vfs) })
+	r.WriteFile("a", "source contents", t1)
+	r.WriteFile("b", "destination contents", t1)
+	old, err := vfs.OpenFile("b", os.O_WRONLY|os.O_TRUNC, 0)
+	require.NoError(t, err)
+	// An unopened writer still takes the streaming rename path, without
+	// an asynchronous upload obscuring whether backup operations ran.
+	ci.DryRun = true
+	assert.Error(t, vfs.Rename("a", "b"))
+	require.NoError(t, old.Release())
+	ci.DryRun = false
+	entries, err := os.ReadDir(r.LocalName)
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	got, err := os.ReadFile(filepath.Join(r.LocalName, "a"))
+	require.NoError(t, err)
+	assert.Equal(t, "source contents", string(got))
+	got, err = os.ReadFile(filepath.Join(r.LocalName, "b"))
+	require.NoError(t, err)
+	assert.Equal(t, "destination contents", string(got))
 }
