@@ -12,6 +12,7 @@ import (
 	"github.com/rclone/rclone/cmd"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/flags"
+	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/lib/errcount"
 	"github.com/spf13/cobra"
@@ -105,7 +106,10 @@ If you can't get |rclone copyurl| to work then here are some things you can try:
 	},
 }
 
-var copyURL = operations.CopyURL // for testing
+var (
+	copyURL           = operations.CopyURL           // for testing
+	copyURLWithClient = operations.CopyURLWithClient // for testing
+)
 
 // runURLS processes a .csv file of urls and filenames
 func runURLS(args []string) (err error) {
@@ -133,6 +137,8 @@ func runURLS(args []string) (err error) {
 	g, gCtx := errgroup.WithContext(context.Background())
 	ci := fs.GetConfig(gCtx)
 	g.SetLimit(ci.Transfers)
+	client := fshttp.NewClient(gCtx)
+	defer client.CloseIdleConnections()
 
 	for _, urlEntry := range urlList {
 		if len(urlEntry) == 0 {
@@ -144,7 +150,7 @@ func runURLS(args []string) (err error) {
 			if len(urlEntry) > 1 {
 				filename = urlEntry[1]
 			}
-			_, err := copyURL(gCtx, dstFs, filename, url, filename == "", headerFilename, noClobber)
+			_, err := copyURLWithClient(gCtx, client, dstFs, filename, url, filename == "", headerFilename, noClobber)
 			if err != nil {
 				fs.Errorf(filename, "failed to copy URL %q: %v", url, err)
 				ec.Add(err)

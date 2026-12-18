@@ -3,11 +3,17 @@ package copyurl
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	_ "github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/fs"
@@ -24,6 +30,7 @@ func resetGlobals() {
 	noClobber = false
 	urls = false
 	copyURL = operations.CopyURL
+	copyURLWithClient = operations.CopyURLWithClient
 }
 
 func TestRun_RequiresTwoArgsWhenNotStdout(t *testing.T) {
@@ -119,7 +126,7 @@ func TestRunURLS_ProcessesCSV_ParallelCalls_AndAggregatesError(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
 
-	copyURL = func(_ctx context.Context, _dst fs.Fs, dstFileName, url string, auto, header, noclobber bool) (fs.Object, error) {
+	copyURLWithClient = func(_ctx context.Context, _client *http.Client, _dst fs.Fs, dstFileName, url string, auto, header, noclobber bool) (fs.Object, error) {
 		calls.Add(1)
 		mu.Lock()
 		seen = append(seen, url+"|"+dstFileName)
@@ -154,4 +161,49 @@ func TestRunURLS_ProcessesCSV_ParallelCalls_AndAggregatesError(t *testing.T) {
 		},
 		seen,
 	)
+}
+
+func TestRunURLS_ReusesConnections(t *testing.T) {
+	t.Cleanup(resetGlobals)
+	resetGlobals()
+
+	ci := fs.GetConfig(context.Background())
+	oldTransfers := ci.Transfers
+	ci.Transfers = 1
+	t.Cleanup(func() { ci.Transfers = oldTransfers })
+
+	var newConns, closedConns atomic.Int32
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := w.Write([]byte(r.URL.Path))
+		assert.NoError(t, err)
+	}))
+	ts.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			newConns.Add(1)
+		case http.StateClosed:
+			closedConns.Add(1)
+		}
+	}
+	ts.Start()
+	defer ts.Close()
+
+	const n = 5
+	var csv strings.Builder
+	for i := range n {
+		fmt.Fprintf(&csv, "%s/file%d,file%d.txt\n", ts.URL, i, i)
+	}
+	csvPath := filepath.Join(t.TempDir(), "urls.csv")
+	require.NoError(t, os.WriteFile(csvPath, []byte(csv.String()), 0o600))
+	dest := t.TempDir()
+
+	require.NoError(t, runURLS([]string{csvPath, dest}))
+
+	for i := range n {
+		got, err := os.ReadFile(filepath.Join(dest, fmt.Sprintf("file%d.txt", i)))
+		require.NoError(t, err)
+		assert.Equal(t, fmt.Sprintf("/file%d", i), string(got))
+	}
+	assert.Equal(t, int32(1), newConns.Load())
+	assert.Eventually(t, func() bool { return closedConns.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
 }
