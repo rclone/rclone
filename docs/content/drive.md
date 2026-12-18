@@ -46,7 +46,7 @@ Storage> drive
 Option client_id.
 Google Application Client Id
 Leave blank to use rclone's shared client_id, or if you are using a service account.
-The shared client_id is being retired and will stop working during 2026, so creating your own is now strongly recommended.
+The shared client_id will be heavily rate limited from 1st April 2027, so creating your own is now strongly recommended.
 See https://rclone.org/drive/#making-your-own-client-id for how to create your own.
 Enter a value. Press Enter to leave empty.
 client_id>
@@ -91,7 +91,7 @@ y) Yes
 n) No (default)
 y/n> n
 
-rclone's shared Google Drive client_id is being retired and will stop working during 2026.
+rclone's shared Google Drive client_id will be heavily rate limited from 1st April 2027.
 Create your own to avoid interruption: https://rclone.org/drive/#making-your-own-client-id
 
 Continue using the shared client_id anyway?
@@ -2001,10 +2001,9 @@ When you use rclone with Google drive in its default configuration you
 are using rclone's client_id.  This is shared between all the rclone
 users.
 
-**This shared client_id is being retired and will stop working during
-2026.**  To avoid interruption you must create and use your own
-client_id, so creating one is now required rather than merely
-recommended.  New remotes created with `rclone config` will warn you if
+**This shared client_id will be heavily rate limited from 1st April
+2027.**  To avoid interruption you should create and use your own
+client_id.  New remotes created with `rclone config` will warn you if
 you leave the client_id blank.
 
 If your remote uses the `drive.file` [scope](#scopes), files created

@@ -52,7 +52,7 @@ Storage> google photos
 
 OAuth Client Id.
 Creating your own is now strongly recommended.
-If you leave this blank rclone uses a shared client_id which is being retired and will stop working during 2026.
+If you leave this blank rclone uses a shared client_id which will be heavily rate limited from 1st April 2027.
 See https://rclone.org/googlephotos/#making-your-own-client-id for how to create your own.
 Enter a string value. Press Enter for the default ("").
 client_id> 
@@ -72,7 +72,7 @@ y) Yes
 n) No
 y/n> n
 Remote config
-rclone's shared Google Photos client_id is being retired and will stop working during 2026.
+rclone's shared Google Photos client_id will be heavily rate limited from 1st April 2027.
 Create your own to avoid interruption: https://rclone.org/googlephotos/#making-your-own-client-id
 
 Continue using the shared client_id anyway?
@@ -661,11 +661,10 @@ When you use rclone with Google photos in its default configuration you
 are using rclone's client_id.  This is shared between all the rclone
 users.
 
-**This shared client_id is being retired and will stop working during
-2026.**  To avoid interruption you must create and use your own
-client_id, so creating one is now required rather than optional.  New
-remotes created with `rclone config` will warn you if you leave the
-client_id blank.
+**This shared client_id will be heavily rate limited from 1st April
+2027.**  To avoid interruption you should create and use your own
+client_id.  New remotes created with `rclone config` will warn you if
+you leave the client_id blank.
 
 Please follow the steps in [the google drive docs](https://rclone.org/drive/#making-your-own-client-id)
 with the following differences:
