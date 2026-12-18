@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	billy "github.com/go-git/go-billy/v5"
@@ -77,11 +78,76 @@ func (f *FS) ReadDir(p string) (dir []os.FileInfo, err error) {
 	return dir, nil
 }
 
+type writeLockKey struct {
+	vfs  *vfs.VFS
+	path string
+}
+
+type pathLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// writeLocks serializes write opens to the same VFS path so concurrent
+// NFS WRITE RPCs (OpenFile, Seek, Write, Close) do not race on a file.
+var writeLocks = struct {
+	mu sync.Mutex
+	m  map[writeLockKey]*pathLock
+}{m: map[writeLockKey]*pathLock{}}
+
+func (f *FS) lockPath(p string) func() {
+	key := writeLockKey{
+		vfs:  f.vfs,
+		path: strings.TrimPrefix(path.Clean("/"+p), "/"),
+	}
+	writeLocks.mu.Lock()
+	l := writeLocks.m[key]
+	if l == nil {
+		l = &pathLock{}
+		writeLocks.m[key] = l
+	}
+	l.refs++
+	writeLocks.mu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		writeLocks.mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(writeLocks.m, key)
+		}
+		writeLocks.mu.Unlock()
+	}
+}
+
+type lockedFile struct {
+	billy.File
+	once   sync.Once
+	unlock func()
+}
+
+func (l *lockedFile) Close() error {
+	err := l.File.Close()
+	l.once.Do(l.unlock)
+	return err
+}
+
+func isWrite(flag int) bool {
+	return flag&(os.O_WRONLY|os.O_RDWR|os.O_TRUNC|os.O_CREATE|os.O_APPEND) != 0
+}
+
 // Create implements creating new files
 func (f *FS) Create(filename string) (node billy.File, err error) {
 	filename = f.fullPath(filename)
 	defer log.Trace(filename, "")("%v, err=%v", &node, &err)
-	return f.vfs.Create(filename)
+	unlock := f.lockPath(filename)
+	node, err = f.vfs.Create(filename)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	return &lockedFile{File: node, unlock: unlock}, nil
 }
 
 // Open opens a file
@@ -95,7 +161,16 @@ func (f *FS) Open(filename string) (node billy.File, err error) {
 func (f *FS) OpenFile(filename string, flag int, perm os.FileMode) (node billy.File, err error) {
 	filename = f.fullPath(filename)
 	defer log.Trace(filename, "flag=0x%X, perm=%v", flag, perm)("%v, err=%v", &node, &err)
-	return f.vfs.OpenFile(filename, flag, perm)
+	if !isWrite(flag) {
+		return f.vfs.OpenFile(filename, flag, perm)
+	}
+	unlock := f.lockPath(filename)
+	node, err = f.vfs.OpenFile(filename, flag, perm)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	return &lockedFile{File: node, unlock: unlock}, nil
 }
 
 // Stat gets the file stat
