@@ -11,6 +11,7 @@ import (
 	"github.com/rclone/rclone/backend/crypt"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/list"
 	"github.com/rclone/rclone/fs/walk"
@@ -246,17 +247,100 @@ func ListJSON(ctx context.Context, fsrc fs.Fs, remote string, opt *ListJSONOpt, 
 	if err != nil {
 		return err
 	}
+	fi := filter.GetConfig(ctx)
+	if fi.InActive() {
+		err = walk.ListR(ctx, fsrc, remote, false, ConfigMaxDepth(ctx, lj.opt.Recurse), walk.ListAll, func(entries fs.DirEntries) error {
+			for _, entry := range entries {
+				item, err := lj.entry(ctx, entry)
+				if err != nil {
+					return fmt.Errorf("creating entry failed in ListJSON: %w", err)
+				}
+				if item != nil {
+					if err := callback(item); err != nil {
+						return fmt.Errorf("callback failed in ListJSON: %w", err)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("error in ListJSON: %w", err)
+		}
+		return nil
+	}
+	pendingDirs := make(map[string]*ListJSONItem)
+	neededDirs := make(map[string]bool)
+	seenDirs := make(map[string]bool)
+	emit := func(item *ListJSONItem) error {
+		if err := callback(item); err != nil {
+			return fmt.Errorf("callback failed in ListJSON: %w", err)
+		}
+		return nil
+	}
+	markAncestors := func(remote string) error {
+		var ancestors []string
+		for parent := path.Dir(remote); parent != "." && parent != ""; parent = path.Dir(parent) {
+			ancestors = append(ancestors, parent)
+		}
+		for i := len(ancestors) - 1; i >= 0; i-- {
+			parent := ancestors[i]
+			neededDirs[parent] = true
+			if item := pendingDirs[parent]; item != nil && !seenDirs[parent] {
+				if err := emit(item); err != nil {
+					return err
+				}
+				seenDirs[parent] = true
+				delete(pendingDirs, parent)
+			}
+		}
+		return nil
+	}
 	err = walk.ListR(ctx, fsrc, remote, false, ConfigMaxDepth(ctx, lj.opt.Recurse), walk.ListAll, func(entries fs.DirEntries) (err error) {
 		for _, entry := range entries {
 			item, err := lj.entry(ctx, entry)
 			if err != nil {
 				return fmt.Errorf("creating entry failed in ListJSON: %w", err)
 			}
-			if item != nil {
-				err = callback(item)
-				if err != nil {
-					return fmt.Errorf("callback failed in ListJSON: %w", err)
+			if item == nil {
+				if _, ok := entry.(fs.Object); ok {
+					if err := markAncestors(entry.Remote()); err != nil {
+						return err
+					}
 				}
+				continue
+			}
+			if !item.IsDir {
+				if err := markAncestors(item.Path); err != nil {
+					return err
+				}
+				if err := emit(item); err != nil {
+					return err
+				}
+				continue
+			}
+			include, excluded, err := fi.IncludeDirectoryForListing(ctx, fsrc, item.Path)
+			if err != nil {
+				return err
+			}
+			if include {
+				if err := markAncestors(item.Path); err != nil {
+					return err
+				}
+				if !seenDirs[item.Path] {
+					if err := emit(item); err != nil {
+						return err
+					}
+					seenDirs[item.Path] = true
+				}
+			} else if excluded {
+				delete(pendingDirs, item.Path)
+			} else if neededDirs[item.Path] && !seenDirs[item.Path] {
+				if err := emit(item); err != nil {
+					return err
+				}
+				seenDirs[item.Path] = true
+			} else {
+				pendingDirs[item.Path] = item
 			}
 		}
 		return nil

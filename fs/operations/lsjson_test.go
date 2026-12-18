@@ -10,6 +10,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/mockfs"
@@ -37,6 +38,68 @@ func compareListJSONItem(t *testing.T, a, b *operations.ListJSONItem, precision 
 	// assert.Equal(t, a.OrigID, a.b.OrigID, "OrigID")
 	// assert.Equal(t, a.Tier, b.Tier, "Tier")
 	// assert.Equal(t, a.IsBucket, a.Isb.IsBucket, "IsBucket")
+}
+
+func TestListJSONFilteredDirectories(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+	r.WriteBoth(ctx, "root.keep", "root", t1)
+	r.WriteBoth(ctx, "included/inside.keep", "included", t1)
+	r.WriteBoth(ctx, "excluded/nested/file.txt", "excluded", t1)
+	r.WriteBoth(ctx, "matched.keep/file.txt", "matched", t1)
+
+	newContext := func(t *testing.T, rules filter.RulesOpt) context.Context {
+		t.Helper()
+		opt := filter.Opt
+		opt.RulesOpt = rules
+		f, err := filter.NewFilter(&opt)
+		require.NoError(t, err)
+		return filter.ReplaceConfig(ctx, f)
+	}
+	list := func(t *testing.T, ctx context.Context, opt operations.ListJSONOpt) []string {
+		t.Helper()
+		var got []string
+		require.NoError(t, operations.ListJSON(ctx, r.Fremote, "", &opt, func(item *operations.ListJSONItem) error {
+			got = append(got, item.Path)
+			return nil
+		}))
+		sort.Strings(got)
+		return got
+	}
+
+	t.Run("ExcludeDirectory", func(t *testing.T) {
+		filterCtx := newContext(t, filter.RulesOpt{ExcludeRule: []string{"/excluded/**"}})
+		assert.Equal(t, []string{"included", "included/inside.keep", "matched.keep", "matched.keep/file.txt", "root.keep"}, list(t, filterCtx, operations.ListJSONOpt{Recurse: true}))
+	})
+	t.Run("ExcludeEverythingListsNoDirectories", func(t *testing.T) {
+		filterCtx := newContext(t, filter.RulesOpt{ExcludeRule: []string{"**"}})
+		// A bare ** exclusion matches directories in listing-only rules too,
+		// so ListJSON reports no directories.
+		assert.Empty(t, list(t, filterCtx, operations.ListJSONOpt{Recurse: true, DirsOnly: true}))
+	})
+	t.Run("IncludeKeepsOnlyMatchingAndNeededDirectories", func(t *testing.T) {
+		filterCtx := newContext(t, filter.RulesOpt{IncludeRule: []string{"*.keep"}})
+		assert.Equal(t, []string{"included", "included/inside.keep", "matched.keep", "root.keep"}, list(t, filterCtx, operations.ListJSONOpt{Recurse: true}))
+	})
+	t.Run("DirsOnly", func(t *testing.T) {
+		filterCtx := newContext(t, filter.RulesOpt{IncludeRule: []string{"*.keep"}})
+		assert.Equal(t, []string{"included", "matched.keep"}, list(t, filterCtx, operations.ListJSONOpt{Recurse: true, DirsOnly: true}))
+	})
+	t.Run("FilesOnly", func(t *testing.T) {
+		filterCtx := newContext(t, filter.RulesOpt{IncludeRule: []string{"*.keep"}})
+		assert.Equal(t, []string{"included/inside.keep", "root.keep"}, list(t, filterCtx, operations.ListJSONOpt{Recurse: true, FilesOnly: true}))
+	})
+	t.Run("NonRecursive", func(t *testing.T) {
+		filterCtx := newContext(t, filter.RulesOpt{IncludeRule: []string{"*.keep"}})
+		assert.Equal(t, []string{"matched.keep", "root.keep"}, list(t, filterCtx, operations.ListJSONOpt{}))
+	})
+	t.Run("FilesFrom", func(t *testing.T) {
+		f, err := filter.NewFilter(nil)
+		require.NoError(t, err)
+		require.NoError(t, f.AddFile("included/inside.keep"))
+		filterCtx := filter.ReplaceConfig(ctx, f)
+		assert.Equal(t, []string{"included", "included/inside.keep"}, list(t, filterCtx, operations.ListJSONOpt{Recurse: true}))
+	})
 }
 
 func TestListJSON(t *testing.T) {
