@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -150,10 +151,26 @@ func refreshJWTToken(ctx context.Context, name string, m configmap.Mapper) error
 	return nil
 }
 
+// authState holds the login state of an Fs, which its token renewer updates.
+//
+// It must not refer to the Fs, so that the renewer doesn't keep an
+// idle Fs from being garbage collected.
+type authState struct {
+	mu         sync.Mutex
+	name       string           // name of the remote
+	m          configmap.Mapper // config of the remote
+	email      string           // email to log in with
+	pass       string           // obscured password to log in with
+	cfg        *internxtconfig.Config
+	bridgeUser string
+	userID     string
+	failed     bool // set if re-authorization has failed for good
+}
+
 // reLogin performs a full re-login using stored email+password credentials.
 // Returns the AccessResponse on success, or an error if 2FA is required or login fails.
-func (f *Fs) reLogin(ctx context.Context) (*internxtauth.AccessResponse, error) {
-	password, err := obscure.Reveal(f.opt.Pass)
+func (a *authState) reLogin(ctx context.Context) (*internxtauth.AccessResponse, error) {
+	password, err := obscure.Reveal(a.pass)
 	if err != nil {
 		return nil, fmt.Errorf("couldn't decrypt password: %w", err)
 	}
@@ -161,16 +178,16 @@ func (f *Fs) reLogin(ctx context.Context) (*internxtauth.AccessResponse, error) 
 	cfg := internxtconfig.NewDefaultToken("")
 	cfg.HTTPClient = fshttp.NewClient(ctx)
 
-	loginResp, err := internxtauth.Login(ctx, cfg, f.opt.Email)
+	loginResp, err := internxtauth.Login(ctx, cfg, a.email)
 	if err != nil {
 		return nil, fmt.Errorf("re-login check failed: %w", err)
 	}
 
 	if loginResp.TFA {
-		return nil, errors.New("account requires 2FA - please run: rclone config reconnect " + f.name + ":")
+		return nil, errors.New("account requires 2FA - please run: rclone config reconnect " + a.name + ":")
 	}
 
-	resp, err := internxtauth.DoLogin(ctx, cfg, f.opt.Email, password, "")
+	resp, err := internxtauth.DoLogin(ctx, cfg, a.email, password, "")
 	if err != nil {
 		return nil, fmt.Errorf("re-login failed: %w", err)
 	}
@@ -180,16 +197,18 @@ func (f *Fs) reLogin(ctx context.Context) (*internxtauth.AccessResponse, error) 
 
 // refreshOrReLogin tries to refresh the JWT token first; if that fails with 401,
 // it falls back to a full re-login using stored credentials.
-func (f *Fs) refreshOrReLogin(ctx context.Context) error {
-	refreshErr := refreshJWTToken(ctx, f.name, f.m)
+//
+// Call with a.mu held, unless the Fs is still being made.
+func (a *authState) refreshOrReLogin(ctx context.Context) error {
+	refreshErr := refreshJWTToken(ctx, a.name, a.m)
 	if refreshErr == nil {
-		newToken, err := oauthutil.GetToken(f.name, f.m)
+		newToken, err := oauthutil.GetToken(a.name, a.m)
 		if err != nil {
 			return fmt.Errorf("failed to get refreshed token: %w", err)
 		}
-		f.cfg.Token = newToken.AccessToken
-		f.cfg.BasicAuthHeader = computeBasicAuthHeader(f.bridgeUser, f.userID)
-		fs.Debugf(f, "Token refresh succeeded")
+		a.cfg.Token = newToken.AccessToken
+		a.cfg.BasicAuthHeader = computeBasicAuthHeader(a.bridgeUser, a.userID)
+		fs.Debugf(a.name, "Token refresh succeeded")
 		return nil
 	}
 
@@ -201,9 +220,9 @@ func (f *Fs) refreshOrReLogin(ctx context.Context) error {
 		return refreshErr
 	}
 
-	fs.Debugf(f, "Token refresh returned 401, attempting re-login with stored credentials")
+	fs.Debugf(a.name, "Token refresh returned 401, attempting re-login with stored credentials")
 
-	resp, err := f.reLogin(ctx)
+	resp, err := a.reLogin(ctx)
 	if err != nil {
 		return fmt.Errorf("re-login fallback failed: %w", err)
 	}
@@ -212,37 +231,51 @@ func (f *Fs) refreshOrReLogin(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to parse re-login token: %w", err)
 	}
-	err = oauthutil.PutToken(f.name, f.m, oauthToken, true)
+	err = oauthutil.PutToken(a.name, a.m, oauthToken, true)
 	if err != nil {
 		return fmt.Errorf("failed to save re-login token: %w", err)
 	}
 
-	f.cfg.Token = oauthToken.AccessToken
-	f.bridgeUser = resp.User.BridgeUser
-	f.userID = resp.User.UserID
-	f.cfg.BasicAuthHeader = computeBasicAuthHeader(f.bridgeUser, f.userID)
-	f.cfg.Bucket = resp.User.Bucket
-	f.cfg.RootFolderID = resp.User.RootFolderID
+	a.cfg.Token = oauthToken.AccessToken
+	a.bridgeUser = resp.User.BridgeUser
+	a.userID = resp.User.UserID
+	a.cfg.BasicAuthHeader = computeBasicAuthHeader(a.bridgeUser, a.userID)
+	a.cfg.Bucket = resp.User.Bucket
+	a.cfg.RootFolderID = resp.User.RootFolderID
 
-	fs.Debugf(f, "Re-login succeeded, new token expiry: %v", oauthToken.Expiry)
+	fs.Debugf(a.name, "Re-login succeeded, new token expiry: %v", oauthToken.Expiry)
 	return nil
+}
+
+// renew renews the token for the token renewer
+func (a *authState) renew(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.refreshOrReLogin(ctx)
 }
 
 // reAuthorize is called after getting 401 from the server.
 // It serializes re-auth attempts and uses a circuit-breaker to avoid infinite loops.
-func (f *Fs) reAuthorize(ctx context.Context) error {
-	f.authMu.Lock()
-	defer f.authMu.Unlock()
+func (a *authState) reAuthorize(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 
-	if f.authFailed {
+	if a.failed {
 		return errors.New("re-authorization permanently failed")
 	}
 
-	err := f.refreshOrReLogin(ctx)
+	err := a.refreshOrReLogin(ctx)
 	if err != nil {
-		f.authFailed = true
+		a.failed = true
 		return err
 	}
 
 	return nil
+}
+
+// hasFailed returns true if re-authorization has failed for good
+func (a *authState) hasFailed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.failed
 }
