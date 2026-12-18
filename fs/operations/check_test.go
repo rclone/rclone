@@ -211,6 +211,42 @@ func TestCheckDownload(t *testing.T) {
 	testCheck(t, operations.CheckDownload)
 }
 
+func TestCheckIdenticalDownloadStats(t *testing.T) {
+	ctx := accounting.WithStatsGroup(context.Background(), t.Name())
+	t.Cleanup(func() {
+		accounting.Stats(ctx).ResetCounters()
+	})
+
+	f1, err := mockfs.NewFs(ctx, "srcRemote", "srcRoot", nil)
+	require.NoError(t, err)
+	fsrc := f1.(*mockfs.Fs)
+
+	f2, err := mockfs.NewFs(ctx, "dstRemote", "dstRoot", nil)
+	require.NoError(t, err)
+	fdst := f2.(*mockfs.Fs)
+
+	content := []byte("hello world")
+	srcObj := mockobject.New("src.txt").WithContent(content, mockobject.SeekModeNone)
+	fsrc.AddObject(srcObj)
+	dstObj := mockobject.New("dst.txt").WithContent(content, mockobject.SeekModeNone)
+	fdst.AddObject(dstObj)
+
+	equal, err := operations.CheckIdenticalDownload(ctx, srcObj, dstObj)
+	require.NoError(t, err)
+	assert.True(t, equal)
+
+	transferred := accounting.Stats(ctx).Transferred()
+	require.Len(t, transferred, 2)
+
+	assert.Equal(t, "dst.txt", transferred[0].Name)
+	assert.Equal(t, fs.ConfigString(fdst), transferred[0].SrcFs)
+	assert.Equal(t, int64(len(content)), transferred[0].Size)
+
+	assert.Equal(t, "src.txt", transferred[1].Name)
+	assert.Equal(t, fs.ConfigString(fsrc), transferred[1].SrcFs)
+	assert.Equal(t, int64(len(content)), transferred[1].Size)
+}
+
 func TestCheckSizeOnly(t *testing.T) {
 	ctx := context.Background()
 	ci := fs.GetConfig(ctx)
