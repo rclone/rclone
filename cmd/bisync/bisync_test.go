@@ -246,19 +246,13 @@ type bisyncTest struct {
 
 var color = bisync.Color
 
+func isVerbose() bool {
+	return testing.Verbose() || *fstest.Verbose || *argDebug
+}
+
 // TestMain drives the tests
 func TestMain(m *testing.M) {
 	bisync.LogTZ = time.UTC
-	ci := fs.GetConfig(context.TODO())
-	ciSave := *ci
-	defer func() {
-		*ci = ciSave
-	}()
-	// need to set context.TODO() here as we cannot pass a ctx to fs.LogLevelPrintf
-	ci.LogLevel = fs.LogLevelInfo
-	if *argDebug {
-		ci.LogLevel = fs.LogLevelDebug
-	}
 	fstest.Initialise()
 	fstest.TestMain(m)
 }
@@ -269,7 +263,7 @@ func TestBisyncRemoteLocal(t *testing.T) {
 		t.Skip("path1 and path2 are the same remote")
 	}
 	_, remote, cleanup, err := fstest.RandomRemote()
-	fs.Logf(nil, "remote: %v", remote)
+	t.Logf("remote: %v", remote)
 	require.NoError(t, err)
 	defer cleanup()
 	ctx, _ := fs.AddConfig(context.TODO())
@@ -282,7 +276,7 @@ func TestBisyncLocalRemote(t *testing.T) {
 		t.Skip("path1 and path2 are the same remote")
 	}
 	_, remote, cleanup, err := fstest.RandomRemote()
-	fs.Logf(nil, "remote: %v", remote)
+	t.Logf("remote: %v", remote)
 	require.NoError(t, err)
 	defer cleanup()
 	ctx, _ := fs.AddConfig(context.TODO())
@@ -293,7 +287,7 @@ func TestBisyncLocalRemote(t *testing.T) {
 // (useful for testing server-side copy/move)
 func TestBisyncRemoteRemote(t *testing.T) {
 	_, remote, cleanup, err := fstest.RandomRemote()
-	fs.Logf(nil, "remote: %v", remote)
+	t.Logf("remote: %v", remote)
 	require.NoError(t, err)
 	defer cleanup()
 	ctx, _ := fs.AddConfig(context.TODO())
@@ -435,10 +429,10 @@ func (b *bisyncTest) cleanupAll() {
 		return
 	}
 	ctx := context.Background()
-	if b.parent1 != nil {
+	if b.parent1 != nil && !isLocal(b.parent1.Root()) {
 		_ = operations.Purge(ctx, b.parent1, "")
 	}
-	if b.parent2 != nil {
+	if b.parent2 != nil && !isLocal(b.parent2.Root()) {
 		_ = operations.Purge(ctx, b.parent2, "")
 	}
 	_ = os.RemoveAll(b.tempDir)
@@ -497,6 +491,12 @@ func (b *bisyncTest) runTestCase(ctx context.Context, t *testing.T, testCase str
 
 	// Prepare initial content
 	b.cleanupCase(ctx)
+	if isLocal(b.path1) {
+		b.mkdir(b.path1)
+	}
+	if isLocal(b.path2) {
+		b.mkdir(b.path2)
+	}
 	ctx = accounting.WithStatsGroup(ctx, random.String(8))
 	fstest.CheckListingWithPrecision(b.t, b.fs1, []fstest.Item{}, []string{}, b.fs1.Precision()) // verify starting from empty
 	fstest.CheckListingWithPrecision(b.t, b.fs2, []fstest.Item{}, []string{}, b.fs2.Precision())
@@ -522,13 +522,13 @@ func (b *bisyncTest) runTestCase(ctx context.Context, t *testing.T, testCase str
 	for _, dir := range srcDirs {
 		dirs = append(dirs, norm.NFC.String(dir.Remote()))
 	}
-	fs.Logf(nil, "checking initFs %s", initFs)
+	b.t.Logf("checking initFs %s", initFs)
 	fstest.CheckListingWithPrecision(b.t, initFs, items, dirs, initFs.Precision())
 	checkError(b.t, sync.CopyDir(ctxNoDsStore, b.fs1, initFs, true), "setting up path1")
-	fs.Logf(nil, "checking Path1 %s", b.fs1)
+	b.t.Logf("checking Path1 %s", b.fs1)
 	fstest.CheckListingWithPrecision(b.t, b.fs1, items, dirs, b.fs1.Precision())
 	checkError(b.t, sync.CopyDir(ctxNoDsStore, b.fs2, initFs, true), "setting up path2")
-	fs.Logf(nil, "checking path2 %s", b.fs2)
+	b.t.Logf("checking path2 %s", b.fs2)
 	fstest.CheckListingWithPrecision(b.t, b.fs2, items, dirs, b.fs2.Precision())
 
 	// Create log file
@@ -590,21 +590,21 @@ func (b *bisyncTest) runTestCase(ctx context.Context, t *testing.T, testCase str
 	require.NoError(b.t, err, "saving log file %s", savedLog)
 
 	if b.golden && !b.stopped {
-		fs.Logf(nil, "Store results to golden directory")
+		b.t.Log("Store results to golden directory")
 		b.storeGolden()
 		return
 	}
 
 	errorCount := 0
 	if b.noCompare {
-		fs.Logf(nil, "Skip comparing results with golden directory")
+		b.t.Log("Skip comparing results with golden directory")
 		errorCount = -2
 	} else {
 		errorCount = b.compareResults()
 	}
 
 	if b.noCleanup {
-		fs.Logf(nil, "Skip cleanup")
+		b.t.Log("Skip cleanup")
 	} else {
 		b.cleanupCase(ctx)
 	}
@@ -636,6 +636,11 @@ func (b *bisyncTest) runTestCase(ctx context.Context, t *testing.T, testCase str
 	}
 	b.t.Log(msg)
 	if !passed {
+		if !isVerbose() {
+			if logBytes, err := os.ReadFile(filepath.Join(b.logDir, savedLog)); err == nil {
+				b.t.Logf("--- %s LOG OUTPUT ---\n%s", b.testCase, string(logBytes))
+			}
+		}
 		b.t.FailNow()
 	}
 }
@@ -679,8 +684,20 @@ func (b *bisyncTest) makeTempRemote(ctx context.Context, remote, subdir string) 
 }
 
 func (b *bisyncTest) cleanupCase(ctx context.Context) {
-	_ = operations.Purge(ctx, b.fs1, "")
-	_ = operations.Purge(ctx, b.fs2, "")
+	if b.fs1 != nil {
+		if !isLocal(b.path1) {
+			_ = operations.Purge(ctx, b.fs1, "")
+		} else {
+			_ = os.RemoveAll(b.path1)
+		}
+	}
+	if b.fs2 != nil {
+		if !isLocal(b.path2) {
+			_ = operations.Purge(ctx, b.fs2, "")
+		} else {
+			_ = os.RemoveAll(b.path2)
+		}
+	}
 	_ = os.RemoveAll(b.workDir)
 }
 
@@ -1185,6 +1202,10 @@ func (b *bisyncTest) runBisync(ctx context.Context, args []string) (err error) {
 	opt.TestFnConflictCheck = b.hookFn(ctx, "before-check", nil)
 	ctx, opt = b.checkPreReqs(ctx, opt)
 	octx, ci := fs.AddConfig(ctx)
+	ci.LogLevel = fs.LogLevelInfo
+	if isVerbose() {
+		ci.LogLevel = fs.LogLevelDebug
+	}
 	fs1, fs2 := b.fs1, b.fs2
 
 	addSubdir := func(path, subdir string) fs.Fs {
@@ -1299,10 +1320,20 @@ func (b *bisyncTest) runBisync(ctx context.Context, args []string) (err error) {
 	jamDirTimes(fs2)
 
 	output := bilib.CaptureOutput(func() {
+		ci := fs.GetConfig(context.TODO())
+		ciSave := ci.LogLevel
+		ci.LogLevel = fs.LogLevelInfo
+		defer func() {
+			ci.LogLevel = ciSave
+		}()
 		err = bisync.Bisync(octx, fs1, fs2, opt)
 	})
 
-	_, _ = os.Stdout.Write(output)
+	if isVerbose() {
+		_, _ = os.Stdout.Write(output)
+	} else if b.t != nil && len(output) > 0 {
+		b.t.Log(string(output))
+	}
 	_, _ = b.logFile.Write(output)
 
 	if err != nil {
@@ -1669,6 +1700,7 @@ func (b *bisyncTest) compareResults() int {
 
 		fs.Log(nil, divider)
 		fs.Logf(nil, color(terminal.RedFg, "| MISCOMPARE  -Golden vs +Results for  %s"), file)
+		b.t.Logf("| MISCOMPARE  -Golden vs +Results for  %s:\n%s", file, text)
 		for line := range strings.SplitSeq(strings.TrimSpace(text), "\n") {
 			fs.Logf(nil, "| %s", strings.TrimSpace(line))
 		}
@@ -2111,7 +2143,11 @@ func fileType(fileName string) string {
 // logPrintf prints a message to stdout and to the test log
 func (b *bisyncTest) logPrintf(text string, args ...any) {
 	line := fmt.Sprintf(text, args...)
-	fs.Log(nil, line)
+	if b.logFile == nil || isVerbose() {
+		fs.Log(nil, line)
+	} else if b.t != nil {
+		b.t.Log(line)
+	}
 	if b.logFile != nil {
 		_, err := fmt.Fprintln(b.logFile, line)
 		require.NoError(b.t, err, "writing log file")
