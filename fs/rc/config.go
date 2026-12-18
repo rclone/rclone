@@ -167,7 +167,8 @@ changed like this:
   FsCacheExpireDuration in the main block.
 - Most are read when an operation starts or a remote is created, so
   they only affect operations started or remotes created after the
-  change. Use fscache/clear to remove remotes already created.
+  change, eg HTTPProxy and Timeout in the main block. Use
+  fscache/clear to remove remotes already created.
 - Some are only read once, eg MaxBufferMemory and UseMmap in the main
   block, so changing them has no effect until rclone is restarted.
 
