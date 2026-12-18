@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fstest/mockdir"
 	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/stretchr/testify/assert"
@@ -156,4 +157,41 @@ func TestFilterAndSortUnknown(t *testing.T) {
 	newEntries, err := filterAndSortDir(context.Background(), entries, true, "", nil, nil)
 	assert.Error(t, err, "error")
 	assert.Nil(t, newEntries)
+}
+
+type listPTestFs struct {
+	fs.Fs
+	features fs.Features
+}
+
+func (f *listPTestFs) Features() *fs.Features {
+	return &f.features
+}
+
+func (f *listPTestFs) NewObject(context.Context, string) (fs.Object, error) {
+	return nil, fs.ErrorObjectNotFound
+}
+
+func TestDirSortedFnExcludeFileAcrossListPBatches(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	ci.ListCutoff = 100
+	ctx, fi := filter.AddConfig(ctx)
+	fi.Opt.ExcludeFile = []string{".ignore"}
+
+	f := &listPTestFs{}
+	f.features.ListP = func(_ context.Context, _ string, callback fs.ListRCallback) error {
+		if err := callback(fs.DirEntries{mockobject.Object("file.txt")}); err != nil {
+			return err
+		}
+		return callback(fs.DirEntries{mockobject.Object(".ignore")})
+	}
+
+	var got fs.DirEntries
+	err := DirSortedFn(ctx, f, false, "", func(entries fs.DirEntries) error {
+		got = append(got, entries...)
+		return nil
+	}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, got)
 }
