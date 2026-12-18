@@ -35,6 +35,7 @@ func TestCheckConfigName(t *testing.T) {
 		{"*", errInvalidCharacters, "_"},
 		{"-remote", errInvalidCharacters, "_remote"},
 		{"r-emote-", nil, "r-emote-"},
+		{"remote-", nil, "remote-"},
 		{"---rem:::ote???", errInvalidCharacters, "_rem_ote_"},
 		{"_rem_ote_", nil, "_rem_ote_"},
 		{".", nil, "."},
@@ -207,6 +208,13 @@ func TestParse(t *testing.T) {
 				ConfigString: ".",
 				Name:         ".",
 				Path:         "colon.txt",
+			},
+		}, {
+			in: "remote-:path",
+			wantParsed: Parsed{
+				ConfigString: "remote-",
+				Name:         "remote-",
+				Path:         "path",
 			},
 		}, {
 			in: "remote:path/to/file",
