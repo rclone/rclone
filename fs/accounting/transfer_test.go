@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/rclone/rclone/fs/rc"
@@ -121,5 +122,67 @@ func TestTransfer(t *testing.T) {
 		assert.Equal(t, "", snap.Group)
 		assert.Equal(t, "", snap.SrcFs)
 		assert.Equal(t, "", snap.DstFs)
+	})
+
+	t.Run("ResetRace", func(t *testing.T) {
+		s := NewStats(ctx)
+		o := mockobject.New("obj").WithContent([]byte("hello world"), mockobject.SeekModeNone)
+		tr := newTransfer(s, o, srcFs, dstFs)
+		defer tr.Done(ctx, nil)
+
+		const iterations = 100
+		start := make(chan struct{})
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			defer close(done)
+			<-start
+			for range iterations {
+				acc := tr.Account(ctx, io.NopCloser(strings.NewReader("hello world")))
+				assert.NotNil(t, acc)
+			}
+		})
+		wg.Go(func() {
+			<-start
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					tr.Reset(ctx)
+				}
+			}
+		})
+		wg.Go(func() {
+			<-start
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					snap := tr.Snapshot()
+					assert.Equal(t, "obj", snap.Name)
+				}
+			}
+		})
+		wg.Go(func() {
+			<-start
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					_ = s.GetBytesWithPending()
+				}
+			}
+		})
+		close(start)
+		wg.Wait()
+
+		tr.Reset(ctx)
+		tr.mu.RLock()
+		acc := tr.acc
+		tr.mu.RUnlock()
+		assert.Nil(t, acc)
 	})
 }

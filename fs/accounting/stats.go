@@ -590,8 +590,11 @@ func (s *StatsInfo) GetBytesWithPending() int64 {
 	defer s.mu.RUnlock()
 	pending := int64(0)
 	for _, tr := range s.startedTransfers {
-		if tr.acc != nil {
-			bytesRead, size := tr.acc.progress()
+		tr.mu.RLock()
+		acc := tr.acc
+		tr.mu.RUnlock()
+		if acc != nil {
+			bytesRead, size := acc.progress()
 			if bytesRead < size {
 				pending += size - bytesRead
 			}
