@@ -266,7 +266,7 @@ func Lsf(ctx context.Context, fsrc fs.Fs, out io.Writer) error {
 		if item.IsDir {
 			item.Size = -1
 		}
-		_, _ = fmt.Fprintln(out, list.Format(item))
-		return nil
+		_, err := fmt.Fprintln(out, list.Format(item))
+		return err
 	})
 }
