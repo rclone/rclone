@@ -326,7 +326,8 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	// if !ok {
 	// 	return nil, fs.ErrorCantCopy
 	// }
-	return do(ctx, src, remote)
+	o, err := do(ctx, src, remote)
+	return f.wrapPassthrough(f.f, o), err
 }
 
 // Move src to this remote using server-side move operations.
@@ -348,7 +349,8 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	// if !ok {
 	// 	return nil, fs.ErrorCantMove
 	// }
-	return do(ctx, src, remote)
+	o, err := do(ctx, src, remote)
+	return f.wrapPassthrough(f.f, o), err
 }
 
 // DirMove moves src, srcRemote to this remote at dstRemote
@@ -413,7 +415,7 @@ func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, stream bo
 	if err != nil {
 		return nil, err
 	}
-	return o, nil
+	return f.wrapPassthrough(f.f, o), nil
 }
 
 // Put in to the remote path with the modTime given of the given size
@@ -521,6 +523,9 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			if archive != nil {
 				// Overwrite entry with directory
 				entry = fs.NewDir(remote, o.ModTime(ctx))
+			} else {
+				// A file outside any archive belongs to the archive namespace
+				entry = f.wrapPassthrough(subFs, o)
 			}
 		}
 		entries = append(entries, entry)
@@ -529,6 +534,75 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		fs.Logf(f, "Skipped %d entries in %q whose names escape the directory", skipped, dir)
 	}
 	return entries, nil
+}
+
+// passthroughObject is a file outside any archive, served straight from the
+// wrapped remote. It reports the archive Fs as its Fs so that operations
+// comparing Fs() see one archive namespace: moving such a file onto its own
+// name (as convmv does with --name-transform) must be a no-op, not a copy of
+// the file onto itself followed by deleting the source (#10195).
+//
+// The optional interfaces are forwarded from the wrapped object the way
+// fs.OverrideRemote forwards them, as embedding fs.Object can't promote them.
+type passthroughObject struct {
+	fs.Object
+	f *Fs
+}
+
+// Fs returns the archive Fs this object is served through
+func (o *passthroughObject) Fs() fs.Info {
+	return o.f
+}
+
+// UnWrap returns the object of the wrapped remote
+func (o *passthroughObject) UnWrap() fs.Object {
+	return o.Object
+}
+
+// MimeType returns the mime type of the underlying object or "" if it
+// can't be worked out
+func (o *passthroughObject) MimeType(ctx context.Context) string {
+	if do, ok := o.Object.(fs.MimeTyper); ok {
+		return do.MimeType(ctx)
+	}
+	return ""
+}
+
+// ID returns the ID of the Object if known, or "" if not
+func (o *passthroughObject) ID() string {
+	if do, ok := o.Object.(fs.IDer); ok {
+		return do.ID()
+	}
+	return ""
+}
+
+// GetTier returns the storage tier or class of the Object
+func (o *passthroughObject) GetTier() string {
+	if do, ok := o.Object.(fs.GetTierer); ok {
+		return do.GetTier()
+	}
+	return ""
+}
+
+// Metadata returns metadata for an object
+//
+// It should return nil if there is no Metadata
+func (o *passthroughObject) Metadata(ctx context.Context) (fs.Metadata, error) {
+	if do, ok := o.Object.(fs.Metadataer); ok {
+		return do.Metadata(ctx)
+	}
+	return nil, nil
+}
+
+// wrapPassthrough reports o as served through the archive Fs when subFs, the
+// Fs it was made by, is the wrapped remote (a file outside any archive).
+// Objects of an archiver's Fs pass as is: they are already inside an archive,
+// and probing o.Fs() could panic on a partially implemented test object.
+func (f *Fs) wrapPassthrough(subFs fs.Fs, o fs.Object) fs.Object {
+	if o == nil || subFs != f.f {
+		return o
+	}
+	return &passthroughObject{Object: o, f: f}
 }
 
 // isDirectChild reports whether remote names an entry directly in dir
@@ -566,7 +640,7 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 		fs.Debugf(f, "Ignoring object %q returned for %q", o.Remote(), remote)
 		return nil, fs.ErrorObjectNotFound
 	}
-	return o, nil
+	return f.wrapPassthrough(subFs, o), nil
 }
 
 // Precision is the greatest precision of all the archivers
@@ -609,7 +683,7 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	if err != nil {
 		return nil, err
 	}
-	return o, nil
+	return f.wrapPassthrough(f.f, o), nil
 }
 
 // MergeDirs merges the contents of all the directories passed

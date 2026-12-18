@@ -27,6 +27,7 @@ import (
 	"github.com/rclone/rclone/fs/sync"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
+	"github.com/rclone/rclone/lib/transform"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -437,6 +438,45 @@ func TestArchiveEscapingArchiver(t *testing.T) {
 
 	_, err = f.NewObject(ctx, "test.escaping/file.txt")
 	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+}
+
+// TestArchivePassthroughObjectFs checks that a file outside any archive is
+// served as an object of the archive Fs, and that transforming its name onto
+// itself (as convmv does with --name-transform) is a no-op instead of a copy
+// of the file onto itself followed by deleting the source (#10195).
+func TestArchivePassthroughObjectFs(t *testing.T) {
+	fstest.Initialise()
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "file.txt"), []byte("hello"), 0600))
+	f, err := fs.NewFs(ctx, ":archive:"+dir)
+	require.NoError(t, err)
+
+	// Listing and lookup both report the archive Fs, not the wrapped remote.
+	entries, err := f.List(ctx, "")
+	require.NoError(t, err)
+	var listed fs.Object
+	for _, entry := range entries {
+		if o, ok := entry.(fs.Object); ok && o.Remote() == "file.txt" {
+			listed = o
+		}
+	}
+	require.NotNil(t, listed)
+	assert.Equal(t, fs.Info(f), listed.Fs(), "a listed file outside an archive belongs to the archive Fs")
+	o, err := f.NewObject(ctx, "file.txt")
+	require.NoError(t, err)
+	assert.Equal(t, fs.Info(f), o.Fs(), "a looked-up file outside an archive belongs to the archive Fs")
+	assert.NotNil(t, fs.UnWrapObject(o), "the wrapped object stays reachable")
+
+	// convmv: transform the name onto itself. The file must survive.
+	ctx, ci := fs.AddConfig(ctx)
+	require.NoError(t, transform.SetOptions(ctx, "lowercase"))
+	defer func() { ci.NameTransform = nil }()
+	require.NoError(t, operations.TransformFile(ctx, f, "file.txt"))
+	o, err = f.NewObject(ctx, "file.txt")
+	require.NoError(t, err, "the file is still there")
+	assert.Equal(t, int64(5), o.Size())
 }
 
 // TestIsDirectChild checks the guard which decides whether an entry
