@@ -1739,8 +1739,19 @@ Use this option to set an HTTP proxy for all HTTP based services to
 use.
 
 Rclone also supports the standard HTTP proxy environment variables
-which it will pick up automatically. The is the way the HTTP proxy
+which it will pick up automatically. This is the way the HTTP proxy
 will normally be set but this flag can be used to override it.
+
+With the [rc](/rc/) this can be set for a single call with `_config`,
+or changed with `options/set`, for example
+
+```console
+rclone rc options/set --json '{"main": {"HTTPProxy": "http://proxy.example.com:3128"}}'
+```
+
+Remotes read this when they are created, so a change only affects
+remotes created afterwards. Call `fscache/clear` after changing it so
+remotes already created are made again with the new proxy.
 
 ### --human-readable
 
