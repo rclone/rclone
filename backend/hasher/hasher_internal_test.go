@@ -176,3 +176,23 @@ func (f *Fs) InternalTest(t *testing.T) {
 }
 
 var _ fstests.InternalTester = (*Fs)(nil)
+
+func TestCaseInsensitive(t *testing.T) {
+	if !kv.Supported() {
+		t.Skip("hasher is not supported on this OS")
+	}
+	ctx := context.Background()
+	dir := t.TempDir()
+	for _, test := range []struct {
+		option string
+		want   bool
+	}{
+		{"case_sensitive", false},
+		{"case_insensitive", true},
+	} {
+		remote := fmt.Sprintf(`:hasher,max_age=0,remote=":local,%s:%s":`, test.option, dir)
+		f, err := fs.NewFs(ctx, remote)
+		require.NoError(t, err)
+		assert.Equal(t, test.want, f.Features().CaseInsensitive, test.option)
+	}
+}
