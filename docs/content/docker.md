@@ -46,7 +46,10 @@ The *FUSE* driver is a prerequisite for rclone mounting and should be
 installed on host:
 
 ```console
+# Debian/Ubuntu
 sudo apt-get -y install fuse3
+# openSUSE
+sudo zypper install -y fuse3
 ```
 
 Create two directories required by rclone docker plugin:
@@ -487,7 +490,10 @@ You can just run it (type `rclone serve docker` and hit enter) for the test.
 Install *FUSE*:
 
 ```console
+# Debian/Ubuntu
 sudo apt-get -y install fuse
+# openSUSE
+sudo zypper install -y fuse
 ```
 
 Download two systemd configuration files:
