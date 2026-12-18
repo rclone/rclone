@@ -163,12 +163,17 @@ func MiddlewareAuthCustom(fn CustomAuthFn, realm string, userFromContext bool) M
 
 var validUsernameRegexp = regexp.MustCompile(`^[\p{L}\d@._-]+$`)
 
-// MiddlewareAuthGetUserFromHeader middleware that bypasses authentication and extracts the user via a specified HTTP header(ideal for proxied setups).
+// MiddlewareAuthGetUserFromHeader extracts the user via a specified HTTP header.
 func MiddlewareAuthGetUserFromHeader(header string) Middleware {
+	return MiddlewareAuthGetUserFromHeaderValue(header, "")
+}
+
+// MiddlewareAuthGetUserFromHeaderValue extracts the user via a specified HTTP header and optionally checks its value.
+func MiddlewareAuthGetUserFromHeaderValue(header, expectedUser string) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			username := strings.TrimSpace(r.Header.Get(header))
-			if username != "" && validUsernameRegexp.MatchString(username) {
+			if username != "" && validUsernameRegexp.MatchString(username) && (expectedUser == "" || username == expectedUser) {
 				r = r.WithContext(context.WithValue(r.Context(), ctxKeyUser, username))
 				next.ServeHTTP(w, r)
 				return
