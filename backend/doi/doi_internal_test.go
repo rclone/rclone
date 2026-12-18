@@ -36,7 +36,7 @@ func TestParseDoi(t *testing.T) {
 	assert.Equal(t, "10.1000/182", parsed)
 
 	// https://dx.doi.org/10.1000/182 -> 10.1000/182
-	doi = "https://dxdoi.org/10.1000/182"
+	doi = "https://dx.doi.org/10.1000/182"
 	parsed = parseDoi(doi)
 	assert.Equal(t, "10.1000/182", parsed)
 
@@ -49,6 +49,7 @@ func TestParseDoi(t *testing.T) {
 	doi = "doi://10.1000/182"
 	parsed = parseDoi(doi)
 	assert.Equal(t, "10.1000/182", parsed)
+	assert.Equal(t, "10.1000/182", parseDoi("DOI:10.1000/182"))
 }
 
 // prepareMockDoiResolverServer prepares a test server to resolve DOIs
