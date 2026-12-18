@@ -3,6 +3,8 @@ package cache
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -161,13 +163,16 @@ func Pin(f fs.Fs) {
 
 // PinUntilFinalized pins f into the cache until x is garbage collected
 //
-// This calls runtime.SetFinalizer on x so it shouldn't have a
-// finalizer already.
+// x must be a pointer, and f must not refer to x.
 func PinUntilFinalized(f fs.Fs, x any) {
 	Pin(f)
-	runtime.SetFinalizer(x, func(_ any) {
-		Unpin(f)
-	})
+	// A cleanup runs even if x refers to itself, which a finalizer
+	// doesn't, and backends usually do through their features
+	ptr := reflect.ValueOf(x)
+	if ptr.Kind() != reflect.Pointer {
+		panic(fmt.Sprintf("PinUntilFinalized: %T is not a pointer", x))
+	}
+	runtime.AddCleanup((*byte)(ptr.UnsafePointer()), Unpin, f)
 }
 
 // Unpin f from the cache
