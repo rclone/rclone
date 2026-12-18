@@ -18,6 +18,7 @@ import (
 	"github.com/rclone/rclone/cmd"
 	"github.com/rclone/rclone/cmd/serve/servetest"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/fstest"
 	"github.com/stretchr/testify/assert"
@@ -255,4 +256,67 @@ func TestRc(t *testing.T) {
 	servetest.TestRc(t, rc.Params{
 		"type": "restic",
 	})
+}
+
+func TestResticListObjectsFilesFromNoTraverse(t *testing.T) {
+	tempdir := t.TempDir()
+	f := cmd.NewFsSrc([]string{tempdir})
+	opt := newOpt()
+	s, err := newServer(context.Background(), f, &opt)
+	require.NoError(t, err)
+	handler := s.server.Router().ServeHTTP
+
+	checkRequest(t, handler, newRequest(t, "POST", "/?create=true", nil),
+		[]wantFunc{wantCode(http.StatusOK)})
+
+	const (
+		keyID  = "87e9d4f7ab691e619be0cc61dff1dd7b7773706eeb84278995fa429ce5a053e8"
+		dataID = "664771e7cb8636443ec5f032be25075541ecc3f0787b81c5f75150cecfc007d1"
+		snapID = "73b489e4d1e20c2cb7fc8eaefa6f98b0d0b7309d1464ad2a2d67cf91a0e91313"
+	)
+
+	for _, object := range []struct {
+		url     string
+		content string
+	}{
+		{"/config", "cfg"},
+		{"/keys/" + keyID, "key-data"},
+		{"/data/" + dataID, "pack-data"},
+		{"/snapshots/" + snapID, "snap-data"},
+	} {
+		checkRequest(t, handler, newRequest(t, "POST", object.url, strings.NewReader(object.content)),
+			[]wantFunc{wantCode(http.StatusOK)})
+	}
+
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.NoTraverse = true
+	fi, err := filter.NewFilter(nil)
+	require.NoError(t, err)
+	for _, remote := range []string{
+		"config",
+		"keys/" + keyID,
+		"data/" + dataID[:2] + "/" + dataID,
+		"snapshots/" + snapID,
+	} {
+		require.NoError(t, fi.AddFile(remote))
+	}
+	ctx = filter.ReplaceConfig(ctx, fi)
+
+	for _, tc := range []struct {
+		dir  string
+		want string
+	}{
+		{"keys", `[{"name":"` + keyID + `","size":8}]`},
+		{"data", `[{"name":"` + dataID + `","size":9}]`},
+		{"snapshots", `[{"name":"` + snapID + `","size":9}]`},
+		{"locks", `[]`},
+	} {
+		req := newRequest(t, "GET", "/"+tc.dir+"/", nil).WithContext(ctx)
+		checkRequest(t, handler, req, []wantFunc{
+			wantCode(http.StatusOK),
+			func(t testing.TB, res *httptest.ResponseRecorder) {
+				assert.JSONEq(t, tc.want, res.Body.String(), "dir=%s", tc.dir)
+			},
+		})
+	}
 }

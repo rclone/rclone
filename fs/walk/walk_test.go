@@ -1112,3 +1112,63 @@ func TestDirMapSendEntries(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string(nil), got)
 }
+
+type newObjectFs struct {
+	fs.Fs
+	objects map[string]fs.Object
+}
+
+func (f *newObjectFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	if obj, ok := f.objects[remote]; ok {
+		return obj, nil
+	}
+	return nil, fs.ErrorObjectNotFound
+}
+
+func TestWalkFilesFromNoTraverseDir(t *testing.T) {
+	ctx := context.Background()
+	base, err := mockfs.NewFs(ctx, "mock", "/", nil)
+	require.NoError(t, err)
+	f := &newObjectFs{
+		Fs: base,
+		objects: map[string]fs.Object{
+			"config":     mockobject.Object("config"),
+			"keys/k1":    mockobject.Object("keys/k1"),
+			"data/ab/d1": mockobject.Object("data/ab/d1"),
+			"keys2/k2":   mockobject.Object("keys2/k2"),
+		},
+	}
+
+	ctx, ci := fs.AddConfig(ctx)
+	ci.NoTraverse = true
+	fi, err := filter.NewFilter(nil)
+	require.NoError(t, err)
+	for remote := range f.objects {
+		require.NoError(t, fi.AddFile(remote))
+	}
+	ctx = filter.ReplaceConfig(ctx, fi)
+
+	var got []string
+	err = ListR(ctx, f, "keys", true, -1, ListObjects, func(entries fs.DirEntries) error {
+		for _, entry := range entries {
+			got = append(got, entry.Remote())
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"keys/k1"}, got)
+
+	got = nil
+	err = ListR(ctx, f, "locks", true, -1, ListObjects, func(entries fs.DirEntries) error {
+		for _, entry := range entries {
+			got = append(got, entry.Remote())
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Nil(t, got)
+
+	dirs, err := NewDirTree(ctx, f, "keys", true, -1)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"keys"}, dirs.Dirs())
+}
