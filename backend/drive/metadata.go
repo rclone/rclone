@@ -550,7 +550,11 @@ func (f *Fs) updateMetadata(ctx context.Context, updateInfo *drive.File, meta fs
 		case "viewed-by-me":
 			// Can't write this
 		case "content-type":
-			updateInfo.MimeType = v
+			if f.opt.SkipGdocs && isInternalMimeType(v) {
+				fs.Debugf(f, "Ignoring %s=%s as --drive-skip-gdocs is set", k, v)
+			} else {
+				updateInfo.MimeType = v
+			}
 		case "owner":
 			if !f.opt.MetadataOwner.IsSet(rwWrite) {
 				continue
