@@ -580,6 +580,57 @@ func TestNotFoundInMultistatus(t *testing.T) {
 	assert.Equal(t, fs.ErrorDirNotFound, err)
 }
 
+// TestCheckDownloadRetriesServiceUnavailable checks that a 503 on a
+// download is retried, so a transient server error doesn't fail the
+// check.
+func TestCheckDownloadRetriesServiceUnavailable(t *testing.T) {
+	const (
+		failedGets = 2
+		retries    = 3
+	)
+	var getRequests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusMultiStatus)
+			_, err := fmt.Fprint(w, `<d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+<d:response><d:href>/file.txt</d:href><d:propstat><d:prop><d:getcontentlength>10</d:getcontentlength><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`)
+			require.NoError(t, err)
+		case http.MethodGet:
+			if getRequests.Add(1) <= failedGets {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, err := fmt.Fprint(w, `<d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns"><s:exception>Sabre\DAV\Exception\ServiceUnavailable</s:exception><s:message>503 Service Unavailable</s:message></d:error>`)
+				require.NoError(t, err)
+				return
+			}
+			_, err := io.WriteString(w, "abcdefghij")
+			require.NoError(t, err)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer ts.Close()
+
+	configfile.Install()
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.LowLevelRetries = retries
+	f, err := webdav.NewFs(ctx, remoteName, "", configmap.Simple{
+		"type": "webdav",
+		"url":  ts.URL,
+	})
+	require.NoError(t, err)
+
+	err = operations.CheckDownload(ctx, &operations.CheckOpt{Fsrc: f, Fdst: f})
+	require.NoError(t, err)
+	// The first download retries the failed GETs, then the second
+	// download succeeds first time.
+	assert.Equal(t, int32(failedGets+2), getRequests.Load())
+}
+
 // TestNextcloudPublicShareHeader checks X-Requested-With is sent for
 // Nextcloud public shares unless the user overrides it.
 func TestNextcloudPublicShareHeader(t *testing.T) {
