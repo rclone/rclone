@@ -432,6 +432,90 @@ func TestFileRename(t *testing.T) {
 	}
 }
 
+func TestFileSetCacheObjectIgnoresStaleAfterRename(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		oldPath   string
+		newPath   string
+		parentDir string
+	}{
+		{name: "Root", oldPath: "tmp", newPath: "target"},
+		{name: "Subdir", oldPath: "dir/tmp", newPath: "dir/target", parentDir: "dir"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			opt := vfscommon.Opt
+			opt.CacheMode = vfscommon.CacheModeFull
+			opt.WriteBack = 0
+			r, v := newTestVFSOpt(t, &opt)
+
+			if tc.parentDir != "" {
+				require.NoError(t, v.Mkdir(tc.parentDir, 0777))
+			}
+
+			r.WriteObject(ctx, tc.oldPath, "stale-content", t1)
+			r.WriteObject(ctx, tc.newPath, "target-content", t1)
+
+			staleObj, err := r.Fremote.NewObject(ctx, tc.oldPath)
+			require.NoError(t, err)
+			targetObj, err := r.Fremote.NewObject(ctx, tc.newPath)
+			require.NoError(t, err)
+
+			// Create a File node at newPath (as after a concurrent VFS.Rename from oldPath to newPath).
+			node, err := v.Stat(tc.newPath)
+			require.NoError(t, err)
+			file := node.(*File)
+			require.Equal(t, tc.newPath, file.CachePath())
+
+			// Queue a pendingModTime and verify a late writeback for oldPath neither
+			// replaces file.o nor consumes pendingModTime on staleObj.
+			file.mu.Lock()
+			file.pendingModTime = t2
+			file.mu.Unlock()
+
+			file.setCacheObject(staleObj)
+
+			got := file.getObject()
+			require.NotNil(t, got)
+			assert.Equal(t, tc.newPath, got.Remote())
+
+			file.mu.RLock()
+			pendingAfterStale := file.pendingModTime
+			file.mu.RUnlock()
+			assert.Equal(t, t2, pendingAfterStale)
+			if canSetModTime(t, r) {
+				assert.WithinDuration(t, t1, staleObj.ModTime(ctx), r.Fremote.Precision())
+			}
+
+			// A writeback for the current path updates file.o and applies pendingModTime.
+			file.setCacheObject(targetObj)
+
+			got = file.getObject()
+			require.NotNil(t, got)
+			assert.Equal(t, tc.newPath, got.Remote())
+
+			file.mu.RLock()
+			pendingAfterTarget := file.pendingModTime
+			file.mu.RUnlock()
+			assert.True(t, pendingAfterTarget.IsZero())
+			if canSetModTime(t, r) {
+				assert.WithinDuration(t, t2, targetObj.ModTime(ctx), r.Fremote.Precision())
+			}
+
+			// When a delayed rename is pending, setCacheObject must still accept the old-path object.
+			file.mu.Lock()
+			file.o = nil
+			file.pendingRenameFun = func(ctx context.Context) error { return nil }
+			file.mu.Unlock()
+
+			file.setCacheObject(staleObj)
+			got = file.getObject()
+			require.NotNil(t, got)
+			assert.Equal(t, tc.oldPath, got.Remote())
+		})
+	}
+}
+
 func TestFileStructSize(t *testing.T) {
 	t.Logf("File struct has size %d bytes", unsafe.Sizeof(File{}))
 }
