@@ -296,7 +296,7 @@ func TestParseHostKeysField(t *testing.T) {
 		require.NoError(t, err)
 		signer, err := ssh.NewSignerFromKey(priv)
 		require.NoError(t, err)
-		cert := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.HostCert, ValidBefore: ssh.CertTimeInfinity}
+		cert := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.HostCert, ValidPrincipals: []string{"example.com"}, ValidBefore: ssh.CertTimeInfinity}
 		require.NoError(t, cert.SignCert(rand.Reader, signer))
 		entry := cert.Type() + " " + base64.StdEncoding.EncodeToString(cert.Marshal())
 		_, err = parseHostKeysField(fs.CommaSepList{entry})
@@ -849,4 +849,20 @@ func TestRunChecksConnectionOnError(t *testing.T) {
 			assert.Len(t, f.pool, test.wantPooled)
 		})
 	}
+}
+
+// There is no terminal to ask for the password on over the rc
+func TestNewFsAskPasswordRC(t *testing.T) {
+	ctx := fs.WithRCRequest(context.Background())
+	_, err := NewFs(ctx, "test", "", configmap.Simple{"host": "localhost", "user": "user", "ask_password": "true"})
+	assert.ErrorContains(t, err, "ask_password")
+}
+
+// ask_password is allowed over the rc if there is another way of logging in
+func TestNewFsAskPasswordRCWithKey(t *testing.T) {
+	ctx := fs.WithRCRequest(context.Background())
+	keyFile := filepath.Join(t.TempDir(), "missing")
+	_, err := NewFs(ctx, "test", "", configmap.Simple{"host": "localhost", "user": "user", "ask_password": "true", "key_file": keyFile})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "ask_password")
 }

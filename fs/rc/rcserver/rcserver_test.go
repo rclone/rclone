@@ -780,6 +780,9 @@ func TestRC(t *testing.T) {
 }
 
 func TestRCWithAuth(t *testing.T) {
+	oldEnableCommand := rc.Opt.EnableCommand
+	rc.Opt.EnableCommand = true
+	t.Cleanup(func() { rc.Opt.EnableCommand = oldEnableCommand })
 	tests := []testRun{{
 		Name:        "core-command",
 		URL:         "core/command",

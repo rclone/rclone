@@ -23,10 +23,10 @@ rclone.** Treat the rc port as you would an interactive login on the host.
 Any caller who can reach the API (and pass authentication, if it is enabled)
 can, among other things:
 
-- **Run OS commands** as the rclone user. `core/command` re-executes the rclone
-  binary with arbitrary arguments, and several backend options shell out to
+- **Run OS commands** as the rclone user. Several backend options shell out to
   programs, so even creating a remote with `config/create` can lead to command
-  execution.
+  execution. If `--rc-enable-command` is set, `core/command` re-executes the
+  rclone binary with arbitrary arguments.
 - **Read and write any file** reachable by the rclone process, by pointing
   `operations/*` or `sync/*` at a `local` remote (or via `--rc-files` /
   `--rc-serve`). Writing arbitrary files as the rclone user is itself a route to
@@ -143,6 +143,43 @@ A `global.*` option still takes effect for the individual backend it
 is set on (exactly like an `override.*` option), it just does not leak
 into the global config for the rest of the process.
 
+### Options which run a program and the rc
+
+Options marked `Exec` in [options/info](#options-info), such as sftp's
+`ssh`, webdav's `bearer_token_command` and the `metadata_mapper` main
+option, are programs which rclone runs. A remote used by an rc call
+can't set them in its connection string, either directly (e.g.
+`:sftp,ssh='...':`) or in `override.*` and `global.*` keys. Nor can
+`_config`, [options/set](#options-set) or the option parameters of calls
+such as `serve/start` (e.g. `auth_proxy`) change them, though they
+can send the current value back unchanged, as a client returning a
+block from [options/get](#options-get) does. The same goes for a
+`name_transform` entry which uses `command=` to run a program.
+
+Nor can [config/create](#config-create), [config/update](#config-update)
+or [config/password](#config-password) write them to the config file,
+either directly or in `override.*` and `global.*` keys, though
+`config/update` can send the current value back unchanged or clear it.
+
+Set them on the command line, in the environment or by editing the
+config file, for example with `rclone config`.
+
+If rclone was started with [--exec-allow](/docs/#exec-allow), an rc
+call can set any of these, in all the ways above, to run a program
+which `--exec-allow` allows. This lets a host which runs rclone set
+them to programs of its own per call. `--exec-allow`, `--exec-disable`
+and `--rc-enable-command` themselves can never be set over the rc.
+
+These checks stop a value passed in an rc call from making rclone run
+a program. They don't protect against an rc caller which means harm:
+it can, for example, write files with the local backend, including
+the config file, or store a program in a remote's config indirectly,
+such as in a connection string in an alias remote. Programs in the
+config file are run whatever set them, including by an rc call which
+uses that remote. To limit which programs rclone runs, whatever set
+them, start it with [--exec-allow](/docs/#exec-allow) or
+[--exec-disable](/docs/#exec-disable).
+
 ### --rc-serve-no-modtime
 
 Set this flag to skip reading the modification time (can speed things up).
@@ -169,6 +206,17 @@ Enable OpenMetrics/Prometheus compatible endpoint at `/metrics`.
 If more control over the metrics is desired (for example running it on a
 different port or with different auth) then endpoint can be enabled with
 the `--metrics-*` flags instead.
+
+Default Off.
+
+### --rc-enable-command
+
+Enable [core/command](#core-command), which runs rclone with any
+command and flags. This lets an rc caller do anything rclone can do
+as the user running it, regardless of other restrictions on the rc.
+
+This can only be set on the command line or in the environment, not
+over the rc.
 
 Default Off.
 
@@ -589,6 +637,21 @@ only, for example to debug a single call.
 
 Note that not all of rclone's logs support this yet. In particular the
 backends log at the global log level.
+
+Some options can't be set per call, and an rc call which changes them
+in `_config` or as flat parameters returns an error:
+
+- Options marked `Global` in [options/info](#options-info), such as
+  `bwlimit` and `tpslimit`, only take effect process-wide. Set them
+  with [options/set](#options-set) instead.
+- Options marked `Exec`, such as `metadata_mapper` and
+  `password_command`, are programs rclone runs. Set them on the
+  command line, in the environment or in the config file.
+- `interactive` can't be turned on, here or with `override.` or
+  `global.` in a remote's connection string, as an rc call has no
+  terminal to ask its questions on. For the same reason a remote whose
+  `ask_password` option is set, such as ftp or sftp, can't be used
+  over the rc unless its password is in the config.
 
 ### Setting filter flags with _filter
 
