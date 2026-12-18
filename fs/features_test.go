@@ -39,3 +39,14 @@ func TestFeaturesMaskRestrictions(t *testing.T) {
 		}
 	}
 }
+
+func TestVersionRetentionRequiresWrapperSupport(t *testing.T) {
+	ctx := context.Background()
+	wrapped, err := mockfs.NewFs(ctx, "test", "root", nil)
+	require.NoError(t, err)
+	wrapped.Features().CleanUpVersions = func(context.Context, int) error { return nil }
+	wrapper, err := mockfs.NewFs(ctx, "outer", "root", nil)
+	require.NoError(t, err)
+	assert.Nil(t, wrapper.Features().Mask(ctx, wrapped).CleanUpVersions)
+	assert.Nil(t, wrapped.Features().Wrap(wrapper).CleanUpVersions)
+}
