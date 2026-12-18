@@ -434,6 +434,80 @@ func TestSymlinkInTreeWriteThroughWorks(t *testing.T) {
 	require.Equal(t, "world", string(got))
 }
 
+// TestWriteReplacesLeafSymlink checks that writing a file over a symlink
+// replaces the symlink rather than overwriting the file it points to, unless
+// -L/--copy-links asks for symlinks to be followed.
+func TestWriteReplacesLeafSymlink(t *testing.T) {
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+
+	for _, test := range []struct {
+		name      string
+		links     bool // -l/--links
+		copyLinks bool // -L/--copy-links
+		writeAt   bool
+		inTree    bool // symlink points to a file inside the destination
+		followed  bool
+	}{
+		{name: "Update"},
+		{name: "OpenWriterAt", writeAt: true},
+		{name: "Links", links: true, inTree: true},
+		{name: "CopyLinks", copyLinks: true, followed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := fstest.NewRun(t)
+			f := r.Flocal.(*Fs)
+			oldOpt, oldLstat := f.opt, f.lstat
+			t.Cleanup(func() { f.opt, f.lstat = oldOpt, oldLstat })
+			f.opt.TranslateSymlinks, f.opt.FollowSymlinks, f.lstat = false, false, os.Lstat
+			if test.links {
+				linksMode(f)
+			}
+			if test.copyLinks {
+				f.opt.FollowSymlinks, f.lstat = true, os.Stat
+			}
+			require.NoError(t, os.MkdirAll(f.root, 0777))
+
+			name := "link-" + test.name + ".txt"
+			target := filepath.Join(t.TempDir(), "target.txt")
+			linkTarget := target
+			if test.inTree {
+				linkTarget = "target-" + test.name + ".txt"
+				target = filepath.Join(f.root, linkTarget)
+			}
+			require.NoError(t, os.WriteFile(target, []byte("keep me"), 0600))
+			link := filepath.Join(f.root, name)
+			require.NoError(t, os.Symlink(linkTarget, link))
+
+			const content = "new content"
+			if test.writeAt {
+				w, err := f.OpenWriterAt(ctx, name, int64(len(content)))
+				require.NoError(t, err)
+				_, err = w.WriteAt([]byte(content), 0)
+				require.NoError(t, err)
+				require.NoError(t, w.Close())
+			} else {
+				require.NoError(t, putFile(ctx, f, name, content))
+			}
+
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			fi, err := os.Lstat(link)
+			require.NoError(t, err)
+			if test.followed {
+				assert.Equal(t, content, string(got), "symlink target should be written with -L")
+				assert.True(t, fi.Mode()&os.ModeSymlink != 0, "symlink should be kept with -L")
+				return
+			}
+			assert.Equal(t, "keep me", string(got), "symlink target was overwritten")
+			assert.True(t, fi.Mode().IsRegular(), "symlink should be replaced by a regular file")
+			got, err = os.ReadFile(link)
+			require.NoError(t, err)
+			assert.Equal(t, content, string(got))
+		})
+	}
+}
+
 // TestSymlinkSkippedWriteThroughBlocked checks that without -L or -l a
 // symlink, which is skipped when listing and reading, isn't written
 // through either, so a write to its name can't land outside the root.

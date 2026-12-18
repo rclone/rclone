@@ -1878,6 +1878,21 @@ func (f *Fs) remove(localPath string) (err error) {
 	return remove(rel, root.Remove)
 }
 
+// removeSymlink removes localPath if it is a symlink, unless following
+// symlinks, so that a file written there replaces the symlink rather than
+// overwriting the file it points to.
+func (f *Fs) removeSymlink(localPath string) error {
+	if f.opt.FollowSymlinks {
+		return nil
+	}
+	fi, err := os.Lstat(localPath)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		// Errors other than not existing are reported when opening the file
+		return nil
+	}
+	return f.remove(localPath)
+}
+
 // rename renames srcPath to dstPath, replacing any file at dstPath. When
 // translating symlinks dstPath is resolved through os.Root so a parent
 // directory swapped for a symlink after it was checked can't redirect the
@@ -1956,6 +1971,10 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	// If it is a translated link, just read in the contents, and
 	// then create a symlink
 	if !o.translatedLink {
+		err = o.fs.removeSymlink(o.path)
+		if err != nil {
+			return err
+		}
 		f, err := o.fs.openFile(o.path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0666)
 		if err != nil {
 			if runtime.GOOS == "windows" && os.IsPermission(err) {
@@ -2092,6 +2111,11 @@ func (f *Fs) OpenWriterAt(ctx context.Context, remote string, size int64) (write
 
 	if o.translatedLink {
 		return nil, errors.New("can't open a symlink for random writing")
+	}
+
+	err = f.removeSymlink(o.path)
+	if err != nil {
+		return nil, err
 	}
 
 	out, err := f.openFile(o.path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0666)
