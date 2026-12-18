@@ -4,6 +4,9 @@ description: "Download rclone binaries for your OS."
 type: page
 ---
 
+<!-- markdownlint-disable-next-line line-length -->
+[{{< img width="100%" src="/img/rclone-cloud-banner-light.svg" dark-src="/img/rclone-cloud-banner-dark.svg" alt="Rclone Cloud is in beta. Selfhost & use rclone with your team. Try the beta." style="display:block; margin-top:0.75rem;" >}}](https://github.com/rclone/rclone-cloud-beta#quick-start-docker)
+
 # Downloads
 
 Rclone is single executable (`rclone`, or `rclone.exe` on Windows) that you can
