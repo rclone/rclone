@@ -272,7 +272,7 @@ func TestObjectNotFoundMapping(t *testing.T) {
 	opt.Region = "us-east-1"
 	opt.AccessKeyID = "id"
 	opt.SecretAccessKey = "secret"
-	c, _, err := s3Connection(ctx, opt, client)
+	c, _, _, err := s3Connection(ctx, opt, client)
 	require.NoError(t, err)
 
 	f := &Fs{
@@ -343,14 +343,14 @@ func TestAWSDualStackOption(t *testing.T) {
 		// test enabled
 		ctx, opt, client := SetupS3Test(t)
 		opt.UseDualStack = true
-		s3Conn, _, err := s3Connection(ctx, opt, client)
+		s3Conn, _, _, err := s3Connection(ctx, opt, client)
 		require.NoError(t, err)
 		assert.Equal(t, aws.DualStackEndpointStateEnabled, s3Conn.Options().EndpointOptions.UseDualStackEndpoint)
 	}
 	{
 		// test default case
 		ctx, opt, client := SetupS3Test(t)
-		s3Conn, _, err := s3Connection(ctx, opt, client)
+		s3Conn, _, _, err := s3Connection(ctx, opt, client)
 		require.NoError(t, err)
 		assert.Equal(t, aws.DualStackEndpointStateDisabled, s3Conn.Options().EndpointOptions.UseDualStackEndpoint)
 	}
@@ -477,7 +477,7 @@ func TestOpenRestoreFirstError(t *testing.T) {
 	opt.Region = "us-east-1"
 	opt.AccessKeyID = "test-access-key"
 	opt.SecretAccessKey = "test-secret-key"
-	c, _, err := s3Connection(ctx, opt, client)
+	c, _, _, err := s3Connection(ctx, opt, client)
 	require.NoError(t, err)
 	f := &Fs{
 		name:  "s3test",
