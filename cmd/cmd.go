@@ -28,6 +28,7 @@ import (
 	"github.com/rclone/rclone/fs/config/flags"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/fspath"
 	fslog "github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/rc"
@@ -423,6 +424,11 @@ func initConfig() {
 
 	// Load the config
 	configfile.Install()
+
+	// Requests fail if the TLS options are bad, so fail now instead
+	if err := fshttp.CheckTLS(ctx); err != nil {
+		fs.Fatalf(nil, "%v", err)
+	}
 
 	// Start accounting
 	accounting.Start(ctx)

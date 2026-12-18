@@ -18,6 +18,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/obscure"
+	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/vfs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
@@ -612,4 +613,18 @@ func TestSimultaneousLogins(t *testing.T) {
 	}
 	assert.Equal(t, 1, p.vfsCache.Entries())
 	assert.Equal(t, int32(1), VFSes[0].Stats()["inUse"], "VFS referenced more than once")
+}
+
+// TestRCRefusesAuthProxy checks the auth proxy, a program rclone runs,
+// can't be set over the rc, e.g. in serve/start.
+func TestRCRefusesAuthProxy(t *testing.T) {
+	for _, in := range []rc.Params{
+		{"proxyOpt": rc.Params{"AuthProxy": "sh"}},
+		{"auth_proxy": "sh"},
+	} {
+		opt := Opt
+		err := rc.ParseOptions(in, "proxyOpt", &opt)
+		assert.ErrorContains(t, err, `"auth_proxy" runs a program`)
+		assert.Equal(t, "", opt.AuthProxy)
+	}
 }

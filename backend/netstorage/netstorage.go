@@ -247,7 +247,10 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}
 
 	// Decrypt credentials, even though it is hard to eyedrop the hex string, it adds an extra piece of mind
-	opt.Secret = obscure.MustReveal(opt.Secret)
+	opt.Secret, err = obscure.Reveal(opt.Secret)
+	if err != nil {
+		return nil, fmt.Errorf("couldn't decrypt secret: %w", err)
+	}
 
 	// Parse the endpoint and stick the root onto it
 	base, err := url.Parse(opt.Endpoint)

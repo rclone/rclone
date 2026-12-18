@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -162,6 +163,20 @@ var ConfigOptionsInfo = Options{{
 	Default: SpaceSepList{},
 	Help:    "Command for supplying password for encrypted configuration",
 	Groups:  "Config",
+	Exec:    true,
+}, {
+	Name:    "exec_disable",
+	Default: false,
+	Help:    "Refuse to run programs given by options, such as --metadata-mapper",
+	Groups:  "Config",
+	Global:  true,
+	Exec:    true,
+}, {
+	Name:    "exec_allow",
+	Default: []string{},
+	Help:    "Only run programs given by options whose path matches one of these globs",
+	Groups:  "Config",
+	Global:  true,
 	Exec:    true,
 }, {
 	Name:    "max_delete",
@@ -671,6 +686,8 @@ type ConfigInfo struct {
 	StatsFileNameLength        int               `config:"stats_file_name_length"`
 	AskPassword                bool              `config:"ask_password"`
 	PasswordCommand            SpaceSepList      `config:"password_command"`
+	ExecDisable                bool              `config:"exec_disable"`
+	ExecAllow                  []string          `config:"exec_allow"`
 	UseServerModTime           bool              `config:"use_server_modtime"`
 	MaxTransfer                SizeSuffix        `config:"max_transfer"`
 	MaxDuration                Duration          `config:"max_duration"`
@@ -739,6 +756,52 @@ var LogReload = func(*ConfigInfo) error { return nil }
 
 // Reload assumes the config has been edited and does what is necessary to make it live
 func (ci *ConfigInfo) Reload(ctx context.Context) error {
+	if err := ci.Check(); err != nil {
+		return err
+	}
+	return LogReload(ci)
+}
+
+// CheckRC returns an error if ci, set by an rc call starting from
+// parent, turns on something an rc call can't: interactive, which has
+// no terminal to ask on, or a name_transform entry which runs a
+// program.
+func (ci *ConfigInfo) CheckRC(parent *ConfigInfo) error {
+	if ci.Interactive && !parent.Interactive {
+		return ErrInteractiveRC
+	}
+	for _, entry := range ci.NameTransform {
+		if NameTransformRunsProgram(entry) && !slices.Contains(parent.NameTransform, entry) {
+			_, program, _ := strings.Cut(entry, "=")
+			if err := checkExecPerCall(program); err != nil {
+				return fmt.Errorf("option \"name_transform\" entry %q runs a program so can't be set over the rc: %w", entry, err)
+			}
+		}
+	}
+	return nil
+}
+
+// NameTransformRunsProgram reports whether a --name-transform entry
+// runs a program.
+//
+// It must agree with how lib/transform parses entries, which its tests
+// check.
+func NameTransformRunsProgram(entry string) bool {
+	for _, tag := range []string{"file,", "dir,", "all,"} {
+		if rest, ok := strings.CutPrefix(entry, tag); ok {
+			entry = rest
+			break
+		}
+	}
+	key, _, _ := strings.Cut(entry, "=")
+	return strings.EqualFold(key, "command")
+}
+
+// Check normalises the config and returns an error if it is invalid.
+//
+// Unlike Reload it has no process-wide effects, so it can be used on
+// a config made for a single call.
+func (ci *ConfigInfo) Check() error {
 	// Set -vv if --dump is in use
 	if ci.Dump != 0 && ci.LogLevel != LogLevelDebug {
 		Logf(nil, "Automatically setting -vv as --dump is enabled")
@@ -748,6 +811,13 @@ func (ci *ConfigInfo) Reload(ctx context.Context) error {
 	// If --dry-run or -i then use NOTICE as minimum log level
 	if (ci.DryRun || ci.Interactive) && ci.StatsLogLevel > LogLevelNotice {
 		ci.StatsLogLevel = LogLevelNotice
+	}
+
+	// Check --exec-allow
+	if len(ci.ExecAllow) > 0 {
+		if _, err := compileExecAllow(ci.ExecAllow); err != nil {
+			return err
+		}
 	}
 
 	// Check --compare-dest and --copy-dest
@@ -789,7 +859,7 @@ func (ci *ConfigInfo) Reload(ctx context.Context) error {
 	nonZero(&ci.Transfers)
 	nonZero(&ci.Checkers)
 
-	return LogReload(ci)
+	return nil
 }
 
 // InitialLogLevel performs a simple check for debug flags to enable

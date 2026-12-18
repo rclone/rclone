@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGetConfig(t *testing.T) {
@@ -46,4 +47,36 @@ func TestRCRequestContext(t *testing.T) {
 	assert.True(t, IsRCRequest(CopyConfig(context.Background(), rcCtx)))
 	// An unmarked context stays unmarked
 	assert.False(t, IsRCRequest(CopyConfig(context.Background(), ctx)))
+}
+
+// Check must normalise the config without changing the log handler,
+// so it is safe to use on a config for a single call.
+func TestConfigInfoCheck(t *testing.T) {
+	oldLogReload := LogReload
+	defer func() { LogReload = oldLogReload }()
+	reloaded := false
+	LogReload = func(*ConfigInfo) error {
+		reloaded = true
+		return nil
+	}
+
+	_, ci := AddConfig(context.Background())
+	ci.Transfers = 0
+	ci.Checkers = -1
+	ci.LowLevelRetries = 0
+	ci.Retries = -5
+	require.NoError(t, ci.Check())
+	assert.Equal(t, 1, ci.Transfers)
+	assert.Equal(t, 1, ci.Checkers)
+	assert.Equal(t, 1, ci.LowLevelRetries)
+	assert.Equal(t, 1, ci.Retries)
+	assert.False(t, reloaded)
+
+	ci.CompareDest = []string{"a:"}
+	ci.CopyDest = []string{"b:"}
+	assert.ErrorContains(t, ci.Check(), "compare-dest")
+
+	_, ci = AddConfig(context.Background())
+	require.NoError(t, ci.Reload(context.Background()))
+	assert.True(t, reloaded)
 }
