@@ -51,6 +51,7 @@ type File struct {
 	d                *Dir                            // parent directory
 	dPath            string                          // path of parent directory. NB dir rename means all Files are flushed
 	o                fs.Object                       // NB o may be nil if file is being written
+	objectVersion    uint64                          // upload publications, even when the backend reuses o
 	leaf             string                          // leaf name of the object
 	writers          []Handle                        // writers for this file
 	virtualModTime   *time.Time                      // modtime for backends with Precision == fs.ModTimeNotSupported
@@ -59,6 +60,7 @@ type File struct {
 	nwriters         atomic.Int32                    // len(writers)
 	appendMode       bool                            // file was opened with O_APPEND
 	isLink           bool                            // file represents a symlink
+	removed          bool                            // file has been removed so must not be opened or added to the directory again
 }
 
 // newFile creates a new File
@@ -448,7 +450,9 @@ func (f *File) Size() int64 {
 func (f *File) SetModTime(modTime time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.d.vfs.Opt.NoModTime {
+	// Cache metadata is addressed by pathname, which may already refer to
+	// a replacement file after this File has been removed.
+	if f.d.vfs.Opt.NoModTime || f.removed {
 		return nil
 	}
 	if f.d.vfs.Opt.ReadOnly {
@@ -539,10 +543,16 @@ func (f *File) setSize(n int64) {
 func (f *File) setObject(o fs.Object) {
 	f.mu.Lock()
 	f.o = o
+	f.objectVersion++
 	f._setIsLink()
 	_ = f._applyPendingModTime()
 	d := f.d
+	removed := f.removed
 	f.mu.Unlock()
+
+	if removed {
+		return
+	}
 
 	// Release File.mu before calling Dir method
 	d.addObject(f)
@@ -613,6 +623,11 @@ func (f *File) openRead() (fh *ReadFileHandle, err error) {
 
 // openWrite open the file for write
 func (f *File) openWrite(flags int) (fh *WriteFileHandle, err error) {
+	f.muRW.Lock()
+	defer f.muRW.Unlock()
+	if f.isRemoved() {
+		return nil, ENOENT
+	}
 	f.mu.RLock()
 	d := f.d
 	f.mu.RUnlock()
@@ -659,6 +674,22 @@ func (f *File) Sync() error {
 	return nil
 }
 
+// cancelWriteFileHandles waits for streaming uploads before the remote name
+// can be removed or replaced. Call with muRW held to exclude new handles.
+func (f *File) cancelWriteFileHandles() {
+	f.mu.RLock()
+	var writers []*WriteFileHandle
+	for _, h := range f.writers {
+		if fh, ok := h.(*WriteFileHandle); ok {
+			writers = append(writers, fh)
+		}
+	}
+	f.mu.RUnlock()
+	for _, fh := range writers {
+		fh.cancelUpload()
+	}
+}
+
 // Remove the file
 func (f *File) Remove() (err error) {
 	defer log.Trace(f.Path(), "")("err=%v", &err)
@@ -670,35 +701,73 @@ func (f *File) Remove() (err error) {
 		return EROFS
 	}
 
-	// Remove the object from the cache
-	wasWriting := false
-	if d.vfs.cache != nil && d.vfs.cache.Exists(f.CachePath()) {
-		wasWriting = d.vfs.cache.Remove(f.CachePath())
+	// The File stays reachable after it is removed, eg by a FUSE open of
+	// an inode looked up before the unlink. Opening it would add it back to
+	// the directory pointing at the deleted object, so hold muRW for the
+	// whole removal and mark it removed for the opens waiting on muRW.
+	//
+	// muRW must be locked before mu to avoid deadlock in
+	// RWFileHandle.openPending and .close
+	f.muRW.Lock()
+	defer f.muRW.Unlock()
+	if f.isRemoved() {
+		return nil
 	}
 
-	f.muRW.Lock() // muRW must be locked before mu to avoid
-	f.mu.Lock()   // deadlock in RWFileHandle.openPending and .close
-	if f.o != nil {
-		err = f.o.Remove(f.ctx)
-	}
-	f.mu.Unlock()
-	f.muRW.Unlock()
-	if err != nil {
-		if wasWriting {
-			// Ignore error deleting file if was writing it as it may not be uploaded yet
-			err = nil
-			fs.Debugf(f._path(), "Ignoring File.Remove file error as uploading: %v", err)
-		} else {
-			fs.Debugf(f._path(), "File.Remove file error: %v", err)
+	var removedVersion uint64
+	removedObject := false
+	removeObject := func() error {
+		// Cancelling an upload can finish it successfully. Read the current
+		// object after cancellation so unlink removes that uploaded object.
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		// Keep o for open readers, but only delete it again if an upload
+		// published another version. Backends may reuse the same Object.
+		if f.o == nil || (removedObject && f.objectVersion == removedVersion) {
+			return nil
 		}
+		err := f.o.Remove(f.ctx)
+		if errors.Is(err, fs.ErrorObjectNotFound) || os.IsNotExist(err) {
+			err = nil
+		}
+		if err == nil {
+			removedObject = true
+			removedVersion = f.objectVersion
+		}
+		return err
+	}
+	remove := func() error {
+		// Preserve open streaming writers if unlinking the existing object
+		// fails. Once it succeeds, wait for uploads before reusing the name.
+		if err := removeObject(); err != nil {
+			return err
+		}
+		f.cancelWriteFileHandles()
+		// Cancellation can race a successful commit, so remove the current
+		// object again before publishing the deleted directory entry.
+		return removeObject()
+	}
+	if d.vfs.cache != nil {
+		err = d.vfs.cache.Remove(f.CachePath(), remove)
+	} else {
+		err = remove()
 	}
 
 	// Remove the item from the directory listing
 	// called with File.mu released when there is no error removing the underlying file
 	if err == nil {
+		f.mu.Lock()
+		f.removed = true
+		f.mu.Unlock()
 		d.delObject(f.Name())
 	}
 	return err
+}
+
+func (f *File) isRemoved() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.removed
 }
 
 // RemoveAll the file - same as remove for files
@@ -844,6 +913,18 @@ func (f *File) Open(flags int) (fd Handle, err error) {
 	}
 	flags &^= o_SYMLINK
 
+	if f.isRemoved() {
+		if flags&os.O_CREATE != 0 {
+			// Wait for Remove to delete the directory entry before resolving
+			// the name again, or OpenFile could find this removed File again.
+			f.muRW.Lock()
+			path := f.Path()
+			f.muRW.Unlock()
+			return f.d.vfs.OpenFile(path, flags, 0)
+		}
+		return nil, ENOENT
+	}
+
 	// http://pubs.opengroup.org/onlinepubs/7908799/xsh/open.html
 	// The result of using O_TRUNC with O_RDONLY is undefined.
 	// Linux seems to truncate the file, but we prefer to return EINVAL
@@ -915,10 +996,22 @@ func (f *File) Open(flags int) (fd Handle, err error) {
 		fs.Debugf(f.Path(), "Can't figure out how to open with flags: 0x%X", flags)
 		return nil, EPERM
 	}
+	if errors.Is(err, ENOENT) && flags&os.O_CREATE != 0 && f.isRemoved() {
+		return f.Open(flags)
+	}
 	// if creating a file, add the file to the directory
 	if err == nil && flags&os.O_CREATE != 0 {
+		f.muRW.Lock()
+		// Removal may have closed the handle before directory publication.
+		// Resolve the name again so O_CREATE returns the replacement file.
+		if f.isRemoved() {
+			f.muRW.Unlock()
+			_ = fd.Close()
+			return f.Open(flags)
+		}
 		// called without File.mu held
 		d.addObject(f)
+		f.muRW.Unlock()
 	}
 	return fd, err
 }
