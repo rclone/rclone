@@ -24,7 +24,6 @@ func IsErrNoSpace(cause error) (isNoSpc bool) {
 			isNoSpc = true
 			return true
 		}
-		isNoSpc = false
 		return false
 	})
 	return
