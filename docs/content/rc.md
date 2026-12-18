@@ -321,6 +321,15 @@ Expire finished async jobs older than DURATION (default 60s).
 
 Interval duration to check for expired async jobs (default 10s).
 
+### --rc-max-jobs=N
+
+Maximum number of async jobs to run at once (default 0 for unlimited).
+
+If more async jobs than this are started, the extra jobs are queued and
+started in the order they arrived as running jobs finish. A queued job
+returns its job ID straight away and shows `"pending": true` in
+`job/status` until it starts. Use `job/stop` to remove a queued job.
+
 ### --rc-no-auth
 
 By default rclone will require authorisation to have been set up on
