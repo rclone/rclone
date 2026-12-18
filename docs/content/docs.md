@@ -1670,6 +1670,15 @@ to `0` rclone may build two remotes (one for the source or destination
 and one for the `--backup-dir` where it may have only built one
 before.
 
+This flag and `--fs-cache-expire-interval` can be changed while
+rclone is running with the [rc](/rc/) `options/set`, for example
+
+    rclone rc options/set --json '{"main": {"FsCacheExpireDuration": "1h"}}'
+
+Setting it to `0` this way stops new remotes being cached, but remotes
+already in the cache stay until they expire or are removed with
+`fscache/clear`.
+
 ### --fs-cache-expire-interval Duration
 
 This controls how often rclone checks for cached remotes to expire.
