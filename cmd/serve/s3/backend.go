@@ -381,6 +381,9 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
 	}
 	node, err := _vfs.Stat(fp)
 	if err != nil {
+		if o := remoteObject(ctx, _vfs, fp, err); o != nil {
+			return b.remoteObjectInfo(_vfs, objectName, o), nil
+		}
 		return nil, notFound(err, gofakes3.KeyNotFound(objectName))
 	}
 
@@ -453,6 +456,9 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 	}
 	node, err := _vfs.Stat(fp)
 	if err != nil {
+		if o := remoteObject(ctx, _vfs, fp, err); o != nil {
+			return b.openRemoteObject(ctx, _vfs, objectName, o, rangeRequest)
+		}
 		return nil, notFound(err, gofakes3.KeyNotFound(objectName))
 	}
 
@@ -521,6 +527,65 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 		Contents:  rdr,
 		PartSizes: partSizes,
 	}, nil
+}
+
+// remoteObject returns the object at fp on the remote of _vfs when the
+// VFS did not find it (statErr is ENOENT), or nil.
+//
+// The VFS finds a file only in its listing of the parent directory. A
+// listing can leave out an object which exists: a listing of the remote
+// which another writer did not see yet, or an incomplete listing. The
+// VFS then keeps that listing for --dir-cache-time, and HEAD and GET
+// would return 404 for an object which a direct read finds. A client
+// which reads an object just after it wrote it, as the s3 backend does
+// after each upload, then fails the upload.
+func remoteObject(ctx context.Context, _vfs *vfs.VFS, fp string, statErr error) fs.Object {
+	if !errors.Is(statErr, vfs.ENOENT) {
+		return nil
+	}
+	o, err := _vfs.Fs().NewObject(ctx, fp)
+	if err != nil {
+		return nil
+	}
+	fs.Debugf(fp, "serve s3: object not in the VFS directory listing, found on the remote")
+	return o
+}
+
+// remoteObjectInfo returns the S3 object for o, an object which the VFS
+// did not find, without its contents.
+func (b *s3Backend) remoteObjectInfo(_vfs *vfs.VFS, objectName string, o fs.Object) *gofakes3.Object {
+	ctx := context.Background()
+	return &gofakes3.Object{
+		Name: objectName,
+		Hash: getFileHashByte(o, b.s.etagHash(_vfs)),
+		Metadata: map[string]string{
+			"Last-Modified": formatHeaderTime(o.ModTime(ctx)),
+			"Content-Type":  fs.MimeType(ctx, o),
+		},
+		Size:     o.Size(),
+		Contents: noOpReadCloser{},
+	}
+}
+
+// openRemoteObject returns the S3 object for o, an object which the VFS
+// did not find, with the contents of the range in rangeRequest.
+func (b *s3Backend) openRemoteObject(ctx context.Context, _vfs *vfs.VFS, objectName string, o fs.Object, rangeRequest *gofakes3.ObjectRangeRequest) (*gofakes3.Object, error) {
+	rnge, err := rangeRequest.Range(o.Size())
+	if err != nil {
+		return nil, err
+	}
+	var options []fs.OpenOption
+	if rnge != nil {
+		options = append(options, &fs.RangeOption{Start: rnge.Start, End: rnge.Start + rnge.Length - 1})
+	}
+	in, err := o.Open(ctx, options...)
+	if err != nil {
+		return nil, gofakes3.ErrInternal
+	}
+	obj := b.remoteObjectInfo(_vfs, objectName, o)
+	obj.Range = rnge
+	obj.Contents = in
+	return obj, nil
 }
 
 // dirMarkerObject returns the empty object the directory marker key
