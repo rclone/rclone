@@ -782,3 +782,39 @@ func TestWriteBackCancelUpload(t *testing.T) {
 	checkInLookup(t, wb, wbItem)
 	assert.True(t, pi.cancelled)
 }
+
+// TestWriteBackRemoveDeletedWaitsForUpload checks that removing the item
+// of a deleted file whose upload is in progress waits for the upload
+// rather than cancelling it.
+// A cancelled upload can still create the object on the remote, where
+// nothing would know of it; a finished one hands its object to the file
+// being removed, which removes it. The upload is not retried, whether it
+// succeeded or failed.
+func TestWriteBackRemoveDeletedWaitsForUpload(t *testing.T) {
+	for _, uploadErr := range []error{nil, errors.New("upload failed")} {
+		t.Run(fmt.Sprint(uploadErr), func(t *testing.T) {
+			wb, cancel := newTestWriteBack(t)
+			defer cancel()
+
+			pi := newPutItem(t)
+			id := wb.Add(0, "one", 10, true, pi.put)
+			wbItem := wb.lookup[id]
+			<-pi.started
+
+			removed := make(chan bool)
+			go func() { removed <- wb.RemoveDeleted(id) }()
+			select {
+			case <-removed:
+				t.Fatal("RemoveDeleted returned while the upload was running")
+			case <-time.After(100 * time.Millisecond):
+			}
+			pi.finish(uploadErr)
+			assert.True(t, <-removed)
+			assert.False(t, pi.cancelled)
+
+			waitUntilNoTransfers(t, wb)
+			checkNotOnHeap(t, wb, wbItem)
+			checkNotInLookup(t, wb, wbItem)
+		})
+	}
+}
