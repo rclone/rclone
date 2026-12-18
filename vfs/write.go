@@ -14,6 +14,8 @@ import (
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
+var errFileRemoved = errors.New("file removed")
+
 // WriteFileHandle is an open for write handle on a File
 type WriteFileHandle struct {
 	baseHandle
@@ -29,6 +31,7 @@ type WriteFileHandle struct {
 	offset      int64
 	flags       int
 	closed      bool // set if handle has been closed
+	removed     bool // set if underlying file was removed while handle was open
 	writeCalled bool // set the first time Write() is called
 	opened      bool
 	truncated   bool
@@ -69,6 +72,9 @@ func (fh *WriteFileHandle) openPending() (err error) {
 	if fh.opened {
 		return nil
 	}
+	if fh.removed || fh.file.isRemoved() {
+		return errFileRemoved
+	}
 	if !fh.safeToTruncate() {
 		fs.Errorf(fh.remote, "WriteFileHandle: Can't open for write without O_TRUNC on existing file without --vfs-cache-mode >= writes")
 		return EPERM
@@ -93,7 +99,11 @@ func (fh *WriteFileHandle) openPending() (err error) {
 		// NB Rcat deals with Stats.Transferring, etc.
 		o, err = operations.Rcat(fh.ctx, fh.file.Fs(), fh.remote, pipeReader, time.Now(), nil)
 		if err != nil {
-			fs.Errorf(fh.remote, "WriteFileHandle.New Rcat failed: %v", err)
+			if errors.Is(err, errFileRemoved) || fh.file.isRemoved() {
+				fs.Debugf(fh.remote, "WriteFileHandle.New Rcat cancelled: %v", err)
+			} else {
+				fs.Errorf(fh.remote, "WriteFileHandle.New Rcat failed: %v", err)
+			}
 		}
 	}()
 	fh.file.setSize(0)
@@ -144,12 +154,16 @@ func (fh *WriteFileHandle) WriteAt(p []byte, off int64) (n int, err error) {
 // Implementation of WriteAt - call with lock held
 func (fh *WriteFileHandle) writeAt(p []byte, off int64) (n int, err error) {
 	// defer log.Trace(fh.remote, "len=%d off=%d", len(p), off)("n=%d, fh.off=%d, err=%v", &n, &fh.offset, &err)
-	if fh.closed {
+	if fh.closed || fh.removed {
 		fs.Errorf(fh.remote, "WriteFileHandle.Write: error: %v", EBADF)
 		return 0, ECLOSED
 	}
 	if fh.offset != off {
 		waitSequential("write", fh.remote, &fh.cond, time.Duration(fh.file.VFS().Opt.WriteWait), &fh.offset, off)
+		if fh.closed || fh.removed {
+			fs.Errorf(fh.remote, "WriteFileHandle.Write: error: %v", EBADF)
+			return 0, ECLOSED
+		}
 	}
 	if fh.offset != off {
 		fs.Errorf(fh.remote, "WriteFileHandle.Write: can't seek in file without --vfs-cache-mode >= writes")
@@ -218,15 +232,25 @@ func (fh *WriteFileHandle) closeWithError(reason error) (err error) {
 	fh.closed = true
 	// Release the upload context once the upload has finished
 	defer fh.cancel()
+	if fh.removed {
+		return reason
+	}
 	// leave writer open until file is transferred
 	defer func() {
 		fh.file.delWriter(fh)
 	}()
+	// If file was removed before upload started, skip uploading
+	if !fh.opened && fh.file.isRemoved() {
+		return reason
+	}
 	// If file not opened and not safe to truncate then leave file intact
 	if !fh.opened && !fh.safeToTruncate() {
 		return nil
 	}
 	if err = fh.openPending(); err != nil {
+		if errors.Is(err, errFileRemoved) {
+			return reason
+		}
 		return err
 	}
 	writeCloseErr := fh.pipeWriter.CloseWithError(reason)
@@ -235,17 +259,49 @@ func (fh *WriteFileHandle) closeWithError(reason error) (err error) {
 		fh.file.setObject(fh.o)
 		err = writeCloseErr
 	} else {
-		if fh.file.getObject() == nil {
-			// Remove vfs file entry when no object is present
-			_ = fh.file.Remove()
-		}
-		if reason != nil {
-			// The upload's own error is usually just the cancellation
-			// the abandon caused - reason is the cause worth reporting.
+		if fh.file.isRemoved() {
 			err = reason
+		} else {
+			if fh.file.getObject() == nil {
+				// Remove vfs file entry when no object is present
+				fh.file.Dir().delObject(fh.file.Name())
+			}
+			if reason != nil {
+				// The upload's own error is usually just the cancellation
+				// the abandon caused - reason is the cause worth reporting.
+				err = reason
+			}
 		}
 	}
 	return err
+}
+
+// abortForRemove aborts any in-progress upload when the underlying File is
+// being removed so the upload goroutine finishes before File.Remove returns.
+func (fh *WriteFileHandle) abortForRemove() {
+	// Cancel before taking fh.mu so a blocked Write or Close unblocks promptly.
+	fh.cancel()
+
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+
+	if fh.closed || fh.removed {
+		return
+	}
+	fh.removed = true
+	fh.cond.Broadcast()
+	defer fh.file.delWriter(fh)
+
+	if !fh.opened {
+		return
+	}
+	_ = fh.pipeWriter.CloseWithError(errFileRemoved)
+	err := <-fh.result
+	if err == nil && fh.o != nil {
+		// Upload finished before cancellation took effect; attach it so
+		// File.Remove deletes the remote object before returning.
+		fh.file.setObject(fh.o)
+	}
 }
 
 // Close closes the file
@@ -301,7 +357,7 @@ func (fh *WriteFileHandle) CloseWithError(reason error) error {
 func (fh *WriteFileHandle) Flush() error {
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
-	if fh.closed {
+	if fh.closed || fh.removed {
 		fs.Debugf(fh.remote, "WriteFileHandle.Flush nothing to do")
 		return nil
 	}
@@ -309,8 +365,14 @@ func (fh *WriteFileHandle) Flush() error {
 	// If Write hasn't been called then ignore the Flush - Release
 	// will pick it up
 	if !fh.writeCalled {
+		if fh.file.isRemoved() {
+			return nil
+		}
 		fs.Debugf(fh.remote, "WriteFileHandle.Flush unwritten handle, writing 0 bytes to avoid race conditions")
 		_, err := fh.writeAt([]byte{}, fh.offset)
+		if errors.Is(err, errFileRemoved) {
+			return nil
+		}
 		return err
 	}
 	err := fh.close()
@@ -355,6 +417,9 @@ func (fh *WriteFileHandle) Truncate(size int64) (err error) {
 	// defer log.Trace(fh.remote, "size=%d", size)("err=%v", &err)
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
+	if fh.closed || fh.removed {
+		return ECLOSED
+	}
 	if size != fh.offset {
 		fs.Errorf(fh.remote, "WriteFileHandle: Truncate: Can't change size without --vfs-cache-mode >= writes")
 		return EPERM
