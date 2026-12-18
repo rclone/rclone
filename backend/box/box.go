@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -515,6 +516,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 				return err
 			})
 			f.tokenRenewer.Start()
+			// This renewer runs all the time, so stop it when f is
+			// garbage collected. It doesn't refer to f.
+			runtime.AddCleanup(f, (*oauthutil.Renew).Shutdown, f.tokenRenewer)
 		} else {
 			// Renew the token in the background
 			f.tokenRenewer = oauthutil.NewRenew(f.String(), ts, func() error {
