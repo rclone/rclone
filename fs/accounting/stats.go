@@ -49,6 +49,8 @@ type StatsInfo struct {
 	transferring          *transferMap
 	transferQueue         int
 	transferQueueSize     int64
+	queues                map[int]QueueFunc // transfer queues registered with AddQueue
+	nextQueueID           int
 	listed                int64
 	renames               int64
 	renameQueue           int
