@@ -2217,6 +2217,10 @@ Setting `--max-buffer-memory` allows the buffer memory to be
 controlled so that it doesn't overwhelm the machine and allows
 `--transfers` to be set large.
 
+rclone reads this flag when it first allocates a buffer, so changing
+it later with the rc `options/set` has no effect. Restart rclone to
+change it.
+
 ### --max-connections int
 
 This sets the maximum number of concurrent calls to the backend API.
@@ -3232,6 +3236,10 @@ pages are returned less aggressively to the OS.
 
 It is possible this does not work well on all platforms so it is
 disabled by default; in the future it may be enabled by default.
+
+rclone reads this flag when it first allocates a buffer, so changing
+it later with the rc `options/set` has no effect. Restart rclone to
+change it.
 
 ### --use-server-modtime
 
