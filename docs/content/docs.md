@@ -3002,6 +3002,14 @@ applications using it.
 This limit applies to all HTTP based backends and to the FTP and SFTP
 backends. It does not apply to the local backend or the Storj backend.
 
+The limit and `--tpslimit-burst` can be changed while rclone is
+running with the [rc](/rc/) `options/set`, for example
+
+    rclone rc options/set --json '{"main": {"TPSLimit": 5}}'
+
+The limit applies to the whole rclone process, so setting it with
+`_config` for a single rc call has no effect.
+
 See also `--tpslimit-burst`.
 
 ### --tpslimit-burst int
