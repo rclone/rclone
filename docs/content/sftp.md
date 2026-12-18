@@ -16,6 +16,7 @@ The SFTP backend can be used with a number of different providers:
 
 {{< provider_list >}}
 {{< provider name="Hetzner Storage Box" home="https://www.hetzner.com/storage/storage-box" config="/sftp/#hetzner-storage-box">}}
+{{< provider name="Pethost" home="https://pethost.dev/" config="/sftp/#pethost">}}
 {{< provider name="rsync.net" home="https://rsync.net/products/rclone.html" config="/sftp/#rsync-net">}}
 {{< /provider_list >}}
 
@@ -1503,3 +1504,13 @@ See [rsync.net's documentation of rclone examples](https://www.rsync.net/product
 Hetzner Storage Boxes are supported through the SFTP backend on port 23.
 
 See [Hetzner's documentation for details](https://docs.hetzner.com/robot/storage-box/access/access-ssh-rsync-borg#rclone)
+
+## Pethost {#pethost}
+
+Pethost gives SFTP access to a running container. Use the machine's
+hostname, port 22 and your SSH key. Set `user` to `<service>.<project>`.
+
+Use the volume's absolute mount path, e.g. `remote:/data` for a volume
+mounted at `/data`. If the image has no shell, set `shell_type = none`.
+
+See [Pethost's rclone examples](https://pethost.dev/docs/copy-files-with-rclone/).

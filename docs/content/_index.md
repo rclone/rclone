@@ -200,6 +200,7 @@ WebDAV or S3, that work out of the box.)
 {{< provider name="ownCloud" home="https://owncloud.org/" config="/webdav/#owncloud" >}}
 {{< provider name="pCloud" home="https://www.pcloud.com/" config="/pcloud/" >}}
 {{< provider name="Petabox" home="https://petabox.io/" config="/s3/#petabox" >}}
+{{< provider name="Pethost" home="https://pethost.dev/" config="/sftp/#pethost" >}}
 {{< provider name="PikPak" home="https://mypikpak.com/" config="/pikpak/" >}}
 {{< provider name="Pixeldrain" home="https://pixeldrain.com/" config="/pixeldrain/" >}}
 {{< provider name="premiumize.me" home="https://premiumize.me/" config="/premiumizeme/" >}}
