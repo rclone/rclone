@@ -653,6 +653,51 @@ rclone's memory usage smaller.
   in [readers.NoCloser](https://pkg.go.dev/github.com/rclone/rclone/lib/readers#NoCloser)
   so the transport can't close it and free its pages before the retry.
 
+### Background work and the backend's lifetime
+
+When nothing uses a backend any more it must be possible for Go to
+garbage collect it. Anything still running in the background which
+refers to the `Fs` keeps it, and everything it holds, alive for as
+long as rclone runs. These count as running in the background:
+
+- a goroutine
+- a timer callback from `time.AfterFunc`, from when it is set until it
+  fires or is stopped
+- a callback registered somewhere global, such as `atexit.Register`
+- a package level variable, such as a map of backends
+
+They refer to the `Fs` if they can reach it, for example through a
+closure which uses `f`, a method value such as `f.refresh` (which
+holds its receiver), or an `Object` (which holds its `Fs`).
+
+So when the backend is idle, with no calls in progress:
+
+- **Don't** leave anything running in the background which refers to
+  the `Fs`. Start it when there is work to do and stop it when the
+  work is done. For example
+  [oauthutil.Renew](https://pkg.go.dev/github.com/rclone/rclone/lib/oauthutil#Renew)
+  only runs while uploads are in progress, and
+  [batcher.Batcher](https://pkg.go.dev/github.com/rclone/rclone/lib/batcher#Batcher)
+  only while it has items to commit. A timer which fires and finishes,
+  such as one closing idle connections after `--sftp-idle-timeout`,
+  is fine.
+- **Do** stop anything else the backend started. If it must run all
+  the time, make it refer to the state it needs rather than the `Fs`,
+  and stop it when the `Fs` is garbage collected with
+  `runtime.AddCleanup(f, stop, thing)`, where `thing` must not refer
+  to `f`. See the internxt and box backends for examples.
+- **Don't** rely on `Shutdown` to stop background work: a backend may
+  never be shut down before rclone exits.
+
+A goroutine counts while it is blocked, for example waiting on a
+channel or a timer. A timer made with `time.NewTimer` or
+`time.NewTicker` doesn't keep anything alive by itself, as it refers
+to nothing but its channel.
+
+The `FsIsGarbageCollected` integration test checks this: it uses a
+new backend, drops it, and fails if it isn't garbage collected or if
+it left goroutines running.
+
 ### Unit tests
 
 - Create a config entry called `TestRemote` for the unit tests to use
