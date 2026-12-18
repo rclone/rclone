@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -764,15 +765,19 @@ func (f *Fs) setQuirks(ctx context.Context, vendor string) error {
 			return err
 		}
 
-		odrvcookie.NewRenew(12*time.Hour, func() {
+		// The renewer must not refer to f, so that f can be
+		// garbage collected, which stops the renewer
+		srv := f.srv
+		renew := odrvcookie.NewRenew(12*time.Hour, func() {
 			spCookies, err := spCk.Cookies(ctx)
 			if err != nil {
 				fs.Errorf(nil, "could not renew cookies: %s", err.Error())
 				return
 			}
-			f.srv.SetCookie(&spCookies.FedAuth, &spCookies.RtFa)
+			srv.SetCookie(&spCookies.FedAuth, &spCookies.RtFa)
 			fs.Debugf(spCookies, "successfully renewed sharepoint cookies")
 		})
+		runtime.AddCleanup(f, (*odrvcookie.CookieRenew).Stop, renew)
 
 		f.srv.SetCookie(&spCookies.FedAuth, &spCookies.RtFa)
 
