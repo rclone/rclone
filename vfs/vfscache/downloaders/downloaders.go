@@ -13,6 +13,7 @@ import (
 	"github.com/rclone/rclone/fs/asyncreader"
 	"github.com/rclone/rclone/fs/chunkedreader"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/lib/ranges"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
@@ -50,6 +51,22 @@ type Item interface {
 	WriteAtNoOverwrite(b []byte, off int64) (n int, skipped int, err error)
 }
 
+// unknownSizeItem is an optional interface implemented by items that track
+// unknown-length objects (where src.Size() < 0) downloaded in full to EOF.
+type unknownSizeItem interface {
+	// IsUnknownSize reports whether the item's concrete size is still
+	// unknown (i.e. full download has not yet completed).
+	IsUnknownSize() bool
+
+	// CompleteUnknownSize records the final byte count once the full
+	// download reaches EOF.
+	CompleteUnknownSize(size int64) error
+
+	// ResetUnknownSize discards any partial data written by a previous
+	// failed attempt before starting a fresh download from offset 0.
+	ResetUnknownSize() error
+}
+
 // Downloaders is a number of downloader~s and a queue of waiters
 // waiting for segments to be downloaded to a file.
 type Downloaders struct {
@@ -63,11 +80,13 @@ type Downloaders struct {
 	wg     sync.WaitGroup
 
 	// Read write
-	mu         sync.Mutex
-	dls        []*downloader
-	waiters    []waiter
-	errorCount int   // number of consecutive errors
-	lastErr    error // last error received
+	mu              sync.Mutex
+	dls             []*downloader
+	waiters         []waiter
+	errorCount      int   // number of consecutive errors
+	lastErr         error // last error received
+	unknownSize     bool  // true when src reported unknown size (< 0)
+	unknownSizeDone bool  // true once an unknown-size full download reached EOF
 }
 
 // waiter is a range we are waiting for and a channel to signal when
@@ -80,10 +99,11 @@ type waiter struct {
 // downloader represents a running download for part of a file.
 type downloader struct {
 	// Write once
-	dls  *Downloaders   // parent structure
-	quit chan struct{}  // close to quit the downloader
-	wg   sync.WaitGroup // to keep track of downloader goroutine
-	kick chan struct{}  // kick the downloader when needed
+	dls         *Downloaders   // parent structure
+	quit        chan struct{}  // close to quit the downloader
+	wg          sync.WaitGroup // to keep track of downloader goroutine
+	kick        chan struct{}  // kick the downloader when needed
+	unknownSize bool           // true if downloading an unknown-size object in full to EOF
 
 	// Read write
 	mu        sync.Mutex
@@ -104,12 +124,13 @@ func New(ctx context.Context, item Item, opt *vfscommon.Options, remote string, 
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	dls = &Downloaders{
-		ctx:    ctx,
-		cancel: cancel,
-		item:   item,
-		opt:    opt,
-		src:    src,
-		remote: remote,
+		ctx:         ctx,
+		cancel:      cancel,
+		item:        item,
+		opt:         opt,
+		src:         src,
+		remote:      remote,
+		unknownSize: src.Size() < 0,
 	}
 	dls.wg.Go(func() {
 		ticker := time.NewTicker(backgroundKickerInterval)
@@ -168,13 +189,25 @@ func (dls *Downloaders) countErrors(n int64, err error) {
 func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err error) {
 	// defer log.Trace(dls.src, "r=%v", r)("err=%v", &err)
 
+	isUnknownSize := dls.unknownSize || dls.src.Size() < 0
+	if isUnknownSize {
+		dls.unknownSize = true
+		if u, ok := dls.item.(unknownSizeItem); ok {
+			if err = u.ResetUnknownSize(); err != nil {
+				return nil, fmt.Errorf("failed to reset unknown-size cache item: %w", err)
+			}
+		}
+		r = ranges.Range{}
+	}
+
 	dl = &downloader{
-		kick:      make(chan struct{}, 1),
-		quit:      make(chan struct{}),
-		dls:       dls,
-		start:     r.Pos,
-		offset:    r.Pos,
-		maxOffset: r.End(),
+		kick:        make(chan struct{}, 1),
+		quit:        make(chan struct{}),
+		dls:         dls,
+		unknownSize: isUnknownSize,
+		start:       r.Pos,
+		offset:      r.Pos,
+		maxOffset:   r.End(),
 	}
 
 	err = dl.open(dl.offset)
@@ -186,8 +219,20 @@ func (dls *Downloaders) _newDownloader(r ranges.Range) (dl *downloader, err erro
 	dls.dls = append(dls.dls, dl)
 
 	dl.wg.Go(func() {
-		n, err := dl.download()
+		n, abandoned, err := dl.download()
 		_ = dl.close(err)
+		if dl.unknownSize && err == nil && !abandoned {
+			if u, ok := dl.dls.item.(unknownSizeItem); ok {
+				if sizeErr := u.CompleteUnknownSize(n); sizeErr != nil {
+					err = sizeErr
+				}
+			}
+			if err == nil {
+				dl.dls.mu.Lock()
+				dl.dls.unknownSizeDone = true
+				dl.dls.mu.Unlock()
+			}
+		}
 		dl.dls.countErrors(n, err)
 		if err != nil {
 			fs.Errorf(dl.dls.src, "vfs cache: failed to download: %v", err)
@@ -219,6 +264,9 @@ func (dls *Downloaders) _removeClosed() {
 func (dls *Downloaders) Close(inErr error) (err error) {
 	dls.mu.Lock()
 	defer dls.mu.Unlock()
+	// Cancel context first so kickWaiters won't restart downloaders while we
+	// are tearing them down.
+	dls.cancel()
 	dls._removeClosed()
 	for _, dl := range dls.dls {
 		dls.mu.Unlock()
@@ -228,7 +276,6 @@ func (dls *Downloaders) Close(inErr error) (err error) {
 			err = closeErr
 		}
 	}
-	dls.cancel()
 	// dls may have entered the periodical (every 5 seconds) kickWaiters() call
 	// unlock the mutex to allow it to finish so that we can get its dls.wg.Done()
 	dls.mu.Unlock()
@@ -240,12 +287,36 @@ func (dls *Downloaders) Close(inErr error) (err error) {
 	return err
 }
 
+// _unknownSizePending reports whether this downloader still needs a full
+// download to EOF to determine the file's real size.
+//
+// call with dls.mu held
+func (dls *Downloaders) _unknownSizePending() bool {
+	if !dls.unknownSize || dls.unknownSizeDone {
+		return false
+	}
+	if u, ok := dls.item.(unknownSizeItem); ok {
+		return u.IsUnknownSize()
+	}
+	return true
+}
+
 // Download the range passed in returning when it has been downloaded
 // with an error from the downloading go routine.
 func (dls *Downloaders) Download(r ranges.Range) (err error) {
 	// defer log.Trace(dls.src, "r=%+v", r)("err=%v", &err)
 
 	dls.mu.Lock()
+
+	if err = dls.ctx.Err(); err != nil {
+		dls.mu.Unlock()
+		return err
+	}
+
+	if dls.unknownSize && !dls._unknownSizePending() {
+		dls.mu.Unlock()
+		return nil
+	}
 
 	errChan := make(chan error)
 	waiter := waiter{
@@ -280,6 +351,23 @@ func (dls *Downloaders) _closeWaiters(err error) {
 // call with lock held
 func (dls *Downloaders) _ensureDownloader(r ranges.Range) (err error) {
 	// defer log.Trace(dls.src, "r=%v", r)("err=%v", &err)
+
+	if dls.unknownSize {
+		if !dls._unknownSizePending() {
+			return nil
+		}
+		dls._removeClosed()
+		if len(dls.dls) > 0 {
+			// A single full download is already in progress.
+			return nil
+		}
+		_, err = dls._newDownloader(ranges.Range{})
+		if err != nil {
+			dls._countErrors(0, err)
+			return fmt.Errorf("failed to start downloader: %w", err)
+		}
+		return nil
+	}
 
 	// The window includes potentially unread data in the buffer
 	window := int64(fs.GetConfig(dls.ctx).BufferSize)
@@ -387,9 +475,19 @@ func (dls *Downloaders) _dispatchWaiters() {
 
 	newWaiters := dls.waiters[:0]
 	for _, waiter := range dls.waiters {
+		if dls.unknownSize {
+			if !dls._unknownSizePending() {
+				waiter.errChan <- nil
+			} else {
+				newWaiters = append(newWaiters, waiter)
+			}
+			continue
+		}
 		// Clip the size against the actual size in case it has shrunk
 		r := waiter.r
-		r.Clip(dls.src.Size())
+		if size := dls.src.Size(); size >= 0 {
+			r.Clip(size)
+		}
 		// Wake the waiter if its data has arrived, or if there is nothing
 		// left to download for it. _ensureDownloader starts a downloader
 		// only when FindMissing is non empty, so a waiter with nothing
@@ -412,8 +510,25 @@ func (dls *Downloaders) kickWaiters() (err error) {
 
 	dls._dispatchWaiters()
 
-	if len(dls.waiters) == 0 {
+	if len(dls.waiters) == 0 || dls.ctx.Err() != nil {
 		return nil
+	}
+
+	checkErrorLimits := func() error {
+		if fserrors.IsErrNoSpace(dls.lastErr) {
+			fs.Errorf(dls.src, "vfs cache: cache is out of space %d/%d: last error: %v", dls.errorCount, dls.opt.DownloaderMaxErrors, dls.lastErr)
+			dls._closeWaiters(dls.lastErr)
+			return dls.lastErr
+		}
+		if dls.errorCount > dls.opt.DownloaderMaxErrors {
+			fs.Errorf(dls.src, "vfs cache: too many errors %d/%d: last error: %v", dls.errorCount, dls.opt.DownloaderMaxErrors, dls.lastErr)
+			dls._closeWaiters(dls.lastErr)
+			return dls.lastErr
+		}
+		return nil
+	}
+	if err = checkErrorLimits(); err != nil {
+		return err
 	}
 
 	// Make sure each waiter has a downloader
@@ -427,19 +542,7 @@ func (dls *Downloaders) kickWaiters() (err error) {
 			fs.Errorf(dls.src, "vfs cache: restart download failed: %v", err)
 		}
 	}
-	if fserrors.IsErrNoSpace(dls.lastErr) {
-		fs.Errorf(dls.src, "vfs cache: cache is out of space %d/%d: last error: %v", dls.errorCount, dls.opt.DownloaderMaxErrors, dls.lastErr)
-		dls._closeWaiters(dls.lastErr)
-		return dls.lastErr
-	}
-
-	if dls.errorCount > dls.opt.DownloaderMaxErrors {
-		fs.Errorf(dls.src, "vfs cache: too many errors %d/%d: last error: %v", dls.errorCount, dls.opt.DownloaderMaxErrors, dls.lastErr)
-		dls._closeWaiters(dls.lastErr)
-		return dls.lastErr
-	}
-
-	return nil
+	return checkErrorLimits()
 }
 
 // Write writes len(p) bytes from p to the underlying data stream. It
@@ -460,7 +563,7 @@ func (dl *downloader) Write(p []byte) (n int, err error) {
 	// when it succeeded) and get wrapped again by download(), growing
 	// unboundedly on every subsequent call while lastErr stays set.
 	defer func() {
-		if n <= 0 {
+		if n <= 0 || dl.unknownSize {
 			return
 		}
 		if waitErr := dl.dls.kickWaiters(); waitErr != nil {
@@ -475,8 +578,9 @@ func (dl *downloader) Write(p []byte) (n int, err error) {
 	// - we are quitting
 	// - we get kicked
 	// - timeout happens
+	// Unknown-size downloads always stream continuously until EOF.
 loop:
-	for dl.offset >= dl.maxOffset {
+	for !dl.unknownSize && dl.offset >= dl.maxOffset {
 		var timeout = time.NewTimer(time.Duration(dl.dls.opt.DownloaderIdleTime))
 		dl.mu.Unlock()
 		select {
@@ -507,7 +611,7 @@ loop:
 	dl.offset += int64(n)
 
 	// Kill this downloader if skipped too many bytes
-	if !dl.stop && dl.skipped > maxSkipBytes {
+	if !dl.unknownSize && !dl.stop && dl.skipped > maxSkipBytes {
 		fs.Debugf(dl.dls.src, "vfs cache: stopping download thread as it has skipped %d bytes", dl.skipped)
 		dl._stop()
 	}
@@ -529,10 +633,17 @@ func (dl *downloader) open(offset int64) (err error) {
 	// defer log.Trace(dl.dls.src, "offset=%d", offset)("err=%v", &err)
 	dl.tr = accounting.Stats(dl.dls.ctx).NewTransfer(dl.dls.src, nil)
 
-	size := dl.dls.src.Size()
-	if size < 0 {
-		// FIXME should just completely download these
-		return errors.New("can't open unknown sized file")
+	if dl.unknownSize || dl.dls.src.Size() < 0 {
+		// Unknown-size objects (such as Google Docs or HTTP without
+		// Content-Length) cannot be fetched with Range requests, so
+		// stream the whole object from the beginning until EOF.
+		in0, err := dl.dls.src.Open(dl.dls.ctx, &fs.HashesOption{Hashes: hash.Set(hash.None)})
+		if err != nil {
+			return fmt.Errorf("vfs reader: failed to open source file: %w", err)
+		}
+		dl.in = dl.tr.Account(dl.dls.ctx, in0).WithBuffer() // account and buffer the transfer
+		dl.offset = 0
+		return nil
 	}
 
 	// FIXME hashType needs to ignore when --no-checksum is set too? Which is a VFS flag.
@@ -629,15 +740,20 @@ func (dl *downloader) stopAndClose(inErr error) (err error) {
 }
 
 // Start downloading to the local file starting at offset until maxOffset.
-func (dl *downloader) download() (n int64, err error) {
+func (dl *downloader) download() (n int64, abandoned bool, err error) {
 	defer vfscommon.RecoverPanic(dl.dls.src, &err)
 	// defer log.Trace(dl.dls.src, "")("err=%v", &err)
 	n, err = dl.in.WriteTo(dl)
-	if err != nil && !errors.Is(err, asyncreader.ErrorStreamAbandoned) {
-		return n, fmt.Errorf("vfs reader: failed to write to cache file: %w", err)
+	if err != nil {
+		if errors.Is(err, asyncreader.ErrorStreamAbandoned) {
+			return n, true, nil
+		}
+		return n, false, fmt.Errorf("vfs reader: failed to write to cache file: %w", err)
 	}
-
-	return n, nil
+	dl.mu.Lock()
+	abandoned = dl.stop
+	dl.mu.Unlock()
+	return n, abandoned, nil
 }
 
 // setRange makes sure the downloader is downloading the range passed in

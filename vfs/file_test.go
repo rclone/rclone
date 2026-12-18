@@ -245,6 +245,94 @@ func TestFileOpenReadUnknownSize(t *testing.T) {
 	require.NoError(t, fd.Close())
 }
 
+func TestFileOpenReadUnknownSizeCacheModes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cacheMode vfscommon.CacheMode
+		openFlags int
+		contents  []byte
+	}{
+		{
+			name:      "CacheModeFull/NonEmpty",
+			cacheMode: vfscommon.CacheModeFull,
+			openFlags: os.O_RDONLY,
+			contents:  []byte("unknown length file contents in full cache mode"),
+		},
+		{
+			name:      "CacheModeFull/Empty",
+			cacheMode: vfscommon.CacheModeFull,
+			openFlags: os.O_RDONLY,
+			contents:  []byte{},
+		},
+		{
+			name:      "CacheModeWrites/RDWR",
+			cacheMode: vfscommon.CacheModeWrites,
+			openFlags: os.O_RDWR,
+			contents:  []byte("unknown length file contents in writes cache mode"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const remote = "unknown.txt"
+			ctx := context.Background()
+
+			o := mockobject.New(remote).WithContent(tc.contents, mockobject.SeekModeNone)
+			o.SetUnknownSize(true)
+			require.Equal(t, int64(-1), o.Size())
+
+			fMock, err := mockfs.NewFs(ctx, "test", t.TempDir(), nil)
+			require.NoError(t, err)
+			f := fMock.(*mockfs.Fs)
+			f.AddObject(o)
+
+			opt := vfscommon.Opt
+			opt.CacheMode = tc.cacheMode
+			opt.CachePollInterval = 0
+			opt.WriteBack = 0
+			opt.HandleCaching = 0
+			v := New(ctx, f, &opt)
+			defer cleanupVFS(t, v)
+
+			node, err := v.Stat(remote)
+			require.NoError(t, err)
+			require.True(t, node.IsFile())
+			file := node.(*File)
+			assert.Equal(t, int64(0), file.Size())
+
+			fd, err := file.Open(tc.openFlags)
+			require.NoError(t, err)
+			rwfh, ok := fd.(*RWFileHandle)
+			require.True(t, ok)
+			assert.Equal(t, int64(0), rwfh.Size())
+
+			gotContents, err := io.ReadAll(fd)
+			require.NoError(t, err)
+			assert.Equal(t, tc.contents, gotContents)
+
+			// Size on both handle and file node should now reflect real length
+			assert.Equal(t, int64(len(tc.contents)), rwfh.Size())
+			assert.Equal(t, int64(len(tc.contents)), file.Size())
+
+			// Seek from end should use real length
+			endOff, err := fd.Seek(0, io.SeekEnd)
+			require.NoError(t, err)
+			assert.Equal(t, int64(len(tc.contents)), endOff)
+
+			require.NoError(t, fd.Close())
+
+			// Reopening must still return full contents and real size
+			fd2, err := file.Open(os.O_RDONLY)
+			require.NoError(t, err)
+			rwfh2, ok := fd2.(*RWFileHandle)
+			require.True(t, ok)
+			gotContents2, err := io.ReadAll(fd2)
+			require.NoError(t, err)
+			assert.Equal(t, tc.contents, gotContents2)
+			assert.Equal(t, int64(len(tc.contents)), rwfh2.Size())
+			require.NoError(t, fd2.Close())
+		})
+	}
+}
+
 func TestFileOpenWrite(t *testing.T) {
 	_, vfs, file, _ := fileCreate(t, vfscommon.CacheModeOff)
 

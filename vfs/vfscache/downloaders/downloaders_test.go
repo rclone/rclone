@@ -1,11 +1,13 @@
 package downloaders
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +15,8 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/fstest/mockfs"
+	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/rclone/rclone/lib/ranges"
 	"github.com/rclone/rclone/lib/readers"
 	"github.com/rclone/rclone/vfs/vfscommon"
@@ -259,3 +263,267 @@ func TestDownloaders(t *testing.T) {
 		}
 	})
 }
+
+type unknownSizeTestObject struct {
+	*mockobject.ContentMockObject
+	openCount atomic.Int32
+	failAfter int64 // if >= 0, fail reading after this many bytes
+	failErr   error
+}
+
+func (o *unknownSizeTestObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	for _, opt := range options {
+		switch opt.(type) {
+		case *fs.RangeOption, *fs.SeekOption:
+			return nil, fmt.Errorf("unexpected range/seek option on unknown-size object: %T", opt)
+		}
+	}
+	o.openCount.Add(1)
+	rc, err := o.ContentMockObject.Open(ctx, options...)
+	if err != nil {
+		return nil, err
+	}
+	if o.failErr != nil && o.failAfter >= 0 {
+		return &failingReader{rc: rc, failAfter: o.failAfter, failErr: o.failErr}, nil
+	}
+	return rc, nil
+}
+
+type failingReader struct {
+	rc        io.ReadCloser
+	readBytes int64
+	failAfter int64
+	failErr   error
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if r.readBytes >= r.failAfter {
+		return 0, r.failErr
+	}
+	rem := r.failAfter - r.readBytes
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := r.rc.Read(p)
+	r.readBytes += int64(n)
+	return n, err
+}
+
+func (r *failingReader) Close() error {
+	return r.rc.Close()
+}
+
+type unknownSizeTestItem struct {
+	mu        sync.Mutex
+	size      int64
+	rs        ranges.Ranges
+	buf       []byte
+	completed bool
+	resetCnt  int
+}
+
+func (item *unknownSizeTestItem) HasRange(r ranges.Range) bool {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.rs.Present(r)
+}
+
+func (item *unknownSizeTestItem) FindMissing(r ranges.Range) (outr ranges.Range) {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	outr = item.rs.FindMissing(r)
+	if item.size >= 0 {
+		outr.Clip(item.size)
+	}
+	return outr
+}
+
+func (item *unknownSizeTestItem) WriteAtNoOverwrite(b []byte, off int64) (n int, skipped int, err error) {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	end := int(off) + len(b)
+	if end > len(item.buf) {
+		grown := make([]byte, end)
+		copy(grown, item.buf)
+		item.buf = grown
+	}
+	copy(item.buf[off:end], b)
+	item.rs.Insert(ranges.Range{Pos: off, Size: int64(len(b))})
+	return len(b), 0, nil
+}
+
+func (item *unknownSizeTestItem) IsUnknownSize() bool {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.size < 0
+}
+
+func (item *unknownSizeTestItem) CompleteUnknownSize(size int64) error {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	item.size = size
+	if int64(len(item.buf)) > size {
+		item.buf = item.buf[:size]
+	}
+	item.completed = true
+	return nil
+}
+
+func (item *unknownSizeTestItem) ResetUnknownSize() error {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	item.buf = nil
+	item.rs = nil
+	item.resetCnt++
+	return nil
+}
+
+func TestDownloadersUnknownSize(t *testing.T) {
+	ctx := context.Background()
+	fMock, err := mockfs.NewFs(ctx, "test", "root", nil)
+	require.NoError(t, err)
+	f := fMock.(*mockfs.Fs)
+
+	t.Run("FullDownload", func(t *testing.T) {
+		data := bytes.Repeat([]byte("0123456789abcdef"), 4096) // 64 KiB
+		base := mockobject.New("unknown.bin").WithContent(data, mockobject.SeekModeNone)
+		base.SetUnknownSize(true)
+		base.SetFs(f)
+		src := &unknownSizeTestObject{ContentMockObject: base, failAfter: -1}
+		require.Equal(t, int64(-1), src.Size())
+
+		item := &unknownSizeTestItem{size: -1}
+		opt := vfscommon.Opt
+		dls := New(ctx, item, &opt, "unknown.bin", src)
+		defer func() { assert.NoError(t, dls.Close(nil)) }()
+
+		err := dls.Download(ranges.Range{Pos: 0, Size: 16})
+		require.NoError(t, err)
+
+		item.mu.Lock()
+		assert.True(t, item.completed)
+		assert.Equal(t, int64(len(data)), item.size)
+		assert.Equal(t, data, item.buf)
+		item.mu.Unlock()
+		assert.Equal(t, int32(1), src.openCount.Load())
+	})
+
+	t.Run("EmptyFile", func(t *testing.T) {
+		base := mockobject.New("empty.bin").WithContent(nil, mockobject.SeekModeNone)
+		base.SetUnknownSize(true)
+		base.SetFs(f)
+		src := &unknownSizeTestObject{ContentMockObject: base, failAfter: -1}
+
+		item := &unknownSizeTestItem{size: -1}
+		opt := vfscommon.Opt
+		dls := New(ctx, item, &opt, "empty.bin", src)
+		defer func() { assert.NoError(t, dls.Close(nil)) }()
+
+		err := dls.Download(ranges.Range{Pos: 0, Size: 16})
+		require.NoError(t, err)
+
+		item.mu.Lock()
+		assert.True(t, item.completed)
+		assert.Equal(t, int64(0), item.size)
+		assert.Empty(t, item.buf)
+		item.mu.Unlock()
+		assert.Equal(t, int32(1), src.openCount.Load())
+	})
+
+	t.Run("DownloadErrorPropagates", func(t *testing.T) {
+		data := bytes.Repeat([]byte("abcd"), 1024)
+		boom := errors.New("stream broken")
+		base := mockobject.New("broken.bin").WithContent(data, mockobject.SeekModeNone)
+		base.SetUnknownSize(true)
+		base.SetFs(f)
+		src := &unknownSizeTestObject{
+			ContentMockObject: base,
+			failAfter:         100,
+			failErr:           boom,
+		}
+
+		item := &unknownSizeTestItem{size: -1}
+		opt := vfscommon.Opt
+		opt.DownloaderMaxErrors = 2
+		dls := New(ctx, item, &opt, "broken.bin", src)
+		defer func() { assert.NoError(t, dls.Close(nil)) }()
+
+		err := dls.Download(ranges.Range{Pos: 0, Size: 16})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, boom)
+
+		item.mu.Lock()
+		assert.False(t, item.completed)
+		assert.Equal(t, int64(-1), item.size)
+		item.mu.Unlock()
+	})
+
+	t.Run("CancelMidDownload", func(t *testing.T) {
+		started := make(chan struct{})
+		src := &blockingUnknownSizeObject{
+			ContentMockObject: func() *mockobject.ContentMockObject {
+				o := mockobject.New("cancel.bin").WithContent([]byte("partial-data"), mockobject.SeekModeNone)
+				o.SetUnknownSize(true)
+				o.SetFs(f)
+				return o
+			}(),
+			started: started,
+		}
+
+		item := &unknownSizeTestItem{size: -1}
+		opt := vfscommon.Opt
+		dls := New(ctx, item, &opt, "cancel.bin", src)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- dls.Download(ranges.Range{Pos: 0, Size: 16})
+		}()
+
+		<-started
+		cancelErr := errors.New("download cancelled")
+		assert.NoError(t, dls.Close(cancelErr))
+		err := <-done
+		assert.ErrorIs(t, err, cancelErr)
+
+		item.mu.Lock()
+		assert.False(t, item.completed, "abandoned download must not mark unknown-size item complete")
+		assert.Equal(t, int64(-1), item.size)
+		item.mu.Unlock()
+	})
+}
+
+type blockingUnknownSizeObject struct {
+	*mockobject.ContentMockObject
+	started chan struct{}
+	once    sync.Once
+}
+
+func (o *blockingUnknownSizeObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	return &blockingUnknownSizeReader{
+		ctx:     ctx,
+		data:    []byte("partial-data"),
+		started: o.started,
+		once:    &o.once,
+	}, nil
+}
+
+type blockingUnknownSizeReader struct {
+	ctx     context.Context
+	data    []byte
+	sent    bool
+	started chan struct{}
+	once    *sync.Once
+}
+
+func (r *blockingUnknownSizeReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		n := copy(p, r.data)
+		r.once.Do(func() { close(r.started) })
+		return n, nil
+	}
+	<-r.ctx.Done()
+	return 0, r.ctx.Err()
+}
+
+func (r *blockingUnknownSizeReader) Close() error { return nil }
