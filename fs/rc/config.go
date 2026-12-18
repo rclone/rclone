@@ -161,7 +161,15 @@ Repeated as often as required.
 
 Only supply the options you wish to change.  If an option is unknown
 it will be silently ignored.  Not all options will have an effect when
-changed like this.
+changed like this:
+
+- Some take effect at once, eg LogLevel, BwLimit, TPSLimit and
+  FsCacheExpireDuration in the main block.
+- Most are read when an operation starts or a remote is created, so
+  they only affect operations started or remotes created after the
+  change. Use fscache/clear to remove remotes already created.
+- Some are only read once, eg MaxBufferMemory and UseMmap in the main
+  block, so changing them has no effect until rclone is restarted.
 
 The options are changed all together or not at all. If a value is
 invalid or a block fails to reload, the call returns an error and no
