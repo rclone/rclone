@@ -21,9 +21,11 @@ import (
 	"github.com/rclone/rclone/cmd"
 	"github.com/rclone/rclone/cmd/ncdu/scan"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/fs/walk"
 	"github.com/rivo/uniseg"
 	"github.com/spf13/cobra"
 )
@@ -74,8 +76,9 @@ This an homage to the [ncdu tool](https://dev.yorhel.nl/ncdu) but for
 rclone remotes.  It is missing lots of features at the moment
 but is useful as it stands. Unlike ncdu it does not show excluded files.
 
-Note that it might take some time to delete big files/directories. The
-UI won't respond in the meantime since the deletion is done synchronously.
+Note that it might take some time to delete or download big
+files/directories. The UI won't respond in the meantime since the
+deletion or download is done synchronously.
 
 For a non-interactive listing of the remote, see the
 [tree](/commands/rclone_tree/) command. To just get the total size of
@@ -110,6 +113,7 @@ func helpText() (tr []string) {
 		" v select file/directory",
 		" V enter visual select mode",
 		" D delete selected files/directories",
+		" f download file/directory or selected files/directories to the current local directory",
 	}
 	if !clipboard.Unsupported {
 		tr = append(tr, " y copy current path to clipboard")
@@ -680,6 +684,101 @@ func (u *UI) deleteSelected() {
 		fmt.Sprintf("ALL %d items will be deleted", len(u.selectedEntries))})
 }
 
+// downloadEntry copies the file or directory entry from f to fdst,
+// keeping the directory's name and the structure below it
+func downloadEntry(ctx context.Context, f, fdst fs.Fs, entry fs.DirEntry) error {
+	if _, isFile := entry.(fs.Object); isFile {
+		return operations.CopyFile(ctx, fdst, f, path.Base(entry.Remote()), entry.Remote())
+	}
+	dir := entry.Remote()
+	base := path.Base(dir)
+	// Make the directory first so empty directories are downloaded too
+	if err := operations.Mkdir(ctx, fdst, base); err != nil {
+		return err
+	}
+	return walk.ListR(ctx, f, dir, false, -1, walk.ListAll, func(entries fs.DirEntries) error {
+		for _, entry := range entries {
+			dstName := path.Join(base, strings.TrimPrefix(entry.Remote(), dir+"/"))
+			var err error
+			if _, isDir := entry.(fs.Directory); isDir {
+				err = operations.Mkdir(ctx, fdst, dstName)
+			} else {
+				err = operations.CopyFile(ctx, fdst, f, dstName, entry.Remote())
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// download copies the entry at the current position, or the selected
+// entries, to the current local directory
+func (u *UI) download() {
+	if u.d == nil || len(u.entries) == 0 {
+		return
+	}
+	ctx := context.Background()
+	dst, err := os.Getwd()
+	if err != nil {
+		u.popupBox([]string{"error:", err.Error()})
+		return
+	}
+
+	var entries []fs.DirEntry
+	if len(u.selectedEntries) > 0 {
+		// download in the order shown on screen
+		for _, j := range u.sortPerm {
+			if _, isSelected := u.selectedEntries[u.entries[j].String()]; isSelected {
+				entries = append(entries, u.entries[j])
+			}
+		}
+	} else {
+		cursorPos := u.dirPosMap[u.path]
+		entries = append(entries, u.entries[u.sortPerm[cursorPos.entry]])
+	}
+
+	u.boxMenu = []string{"cancel", "confirm"}
+	u.boxMenuHandler = func(f fs.Fs, p string, o int) (string, error) {
+		if o != 1 {
+			return "Aborted!", nil
+		}
+		fdst, err := cache.Get(ctx, dst)
+		if err != nil {
+			return "", err
+		}
+
+		// the menu has been handled, so don't draw it over the progress
+		u.boxMenu = []string{}
+
+		for i, entry := range entries {
+			u.popupBox([]string{
+				"Downloading...",
+				fmt.Sprintf("%d of %d: %s", i+1, len(entries), entry.String())})
+			u.Draw()
+			u.s.Show()
+			if err := downloadEntry(ctx, f, fdst, entry); err != nil {
+				return "", err
+			}
+		}
+		u.selectedEntries = make(map[string]dirPos)
+		return fmt.Sprintf("Successfully downloaded %d items to %s", len(entries), dst), nil
+	}
+
+	if len(entries) == 1 {
+		u.popupBox([]string{
+			"Download this item?",
+			fspath.JoinRootPath(u.fsName, entries[0].String()),
+			"to " + dst})
+	} else {
+		u.popupBox([]string{
+			"Download selected items?",
+			fmt.Sprintf("%d items will be downloaded", len(entries)),
+			"to " + dst})
+	}
+}
+
 func (u *UI) displayPath() {
 	u.togglePopupBox([]string{
 		"Current Path",
@@ -1061,6 +1160,8 @@ outer:
 					u.humanReadable = !u.humanReadable
 				case 'D':
 					u.deleteSelected()
+				case 'f':
+					u.download()
 				case '?':
 					u.togglePopupBox(helpText())
 				case 'r':
