@@ -149,13 +149,14 @@ multipart upload, in part-number order, into a single streaming upload
 to the underlying remote, so the whole file is never buffered in
 memory: only parts which arrive out of order are buffered, within the
 limits described below. The remote then performs its own internal upload (for example its own multipart
-upload, still with bounded memory). Remotes that don't support
-streaming uploads (those that must know the file size before the
-upload starts, such as `onedrive`, `pcloud`, `jottacloud`, `mailru`,
-`opendrive`, `putio`, `protondrive` and `zoho`) have the parts spooled
-to a temporary file on **local disk** instead, and uploaded with the
-size then known on completion, so they need local disk space for the
-largest objects in flight rather than memory.
+upload, still with bounded memory).
+
+Some remotes need the total object size before the upload starts,
+including `onedrive`, `pcloud`, `jottacloud`, `mailru`, `opendrive`,
+`putio`, `protondrive` and `zoho`. The size of each part doesn't tell
+rclone the size of the whole object. For these remotes, rclone spools
+the parts to a temporary file on **local disk** and uploads the file
+on completion. Allow enough disk space for the largest objects in flight.
 
 With `--vfs-cache-mode writes` (or `full`) the parts are written to a
 temporary file in the VFS cache and uploaded by the VFS write-back -
@@ -204,8 +205,8 @@ remote as if it had completed.
 - Multipart uploads go through the VFS like any other upload, so they
   show in rclone's transfer stats and obey `--bwlimit`.
 - Backend-agnostic - it only needs the remote to support a server-side
-  move or copy for the rename into place, which nearly all do; a remote
-  without streaming upload support spools to local disk as above.
+  move or copy for the rename into place, which nearly all do. For remotes
+  that require the total size up front, rclone spools the parts to local disk.
 
 **Limitations**
 
@@ -450,11 +451,10 @@ These goals explain many of the limitations below.
 - **Works with any rclone remote.** What `serve s3` can do depends on
   what the remote supports, such as the hashes used for `ETag`s and
   modification times, rather than needing a particular backend.
-- **Bounded memory.** Uploads, including multipart uploads, are
-  streamed to the remote and the memory each request can use is
-  limited (see [Memory use](#memory-use)). Nothing is written to local
-  disk unless the VFS cache is used or the remote can't stream uploads
-  (see [Multipart uploads](#multipart-uploads)).
+- **Bounded memory.** `serve s3` limits memory use per request (see
+  [Memory use](#memory-use)). A PUT may use local disk if the VFS cache
+  is enabled or if rclone needs to determine the total object size
+  before uploading (see [Multipart uploads](#multipart-uploads)).
 - **Refuse rather than ignore.** Unsupported features are refused, or
   answered as S3 answers when the feature isn't configured, so a
   client is never told something was done which wasn't (see
