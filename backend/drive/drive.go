@@ -2635,11 +2635,19 @@ func (f *Fs) MergeDirs(ctx context.Context, dirs []fs.Directory) error {
 	if len(dirs) < 2 {
 		return nil
 	}
+	seenIDs := make(map[string]struct{}, len(dirs))
 	newDirs := dirs[:0]
 	for _, dir := range dirs {
 		if isShortcutID(dir.ID()) {
 			fs.Infof(dir, "skipping shortcut directory")
 			continue
+		}
+		if id := dir.ID(); id != "" {
+			if _, seen := seenIDs[id]; seen {
+				fs.Infof(dir, "skipping duplicate directory")
+				continue
+			}
+			seenIDs[id] = struct{}{}
 		}
 		newDirs = append(newDirs, dir)
 	}
@@ -2649,6 +2657,9 @@ func (f *Fs) MergeDirs(ctx context.Context, dirs []fs.Directory) error {
 	}
 	dstDir := dirs[0]
 	for _, srcDir := range dirs[1:] {
+		if srcDir.ID() == dstDir.ID() {
+			continue
+		}
 		// list the objects
 		infos := []*drive.File{}
 		_, err := f.list(ctx, []string{srcDir.ID()}, "", false, false, f.opt.TrashedOnly, true, func(info *drive.File) bool {
