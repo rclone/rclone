@@ -590,6 +590,22 @@ func (b *s3Backend) TouchObject(ctx context.Context, fp string, meta map[string]
 	return result, b.tenant(ctx).storeMeta(_vfs, fp, meta)
 }
 
+// copySizedPut holds back the final byte until the request reader has
+// verified its checksum at EOF. A backend can commit after reading exactly
+// size bytes without ever asking for EOF.
+func copySizedPut(dst io.Writer, src io.Reader, size int64) (int64, error) {
+	n, err := io.Copy(dst, io.LimitReader(src, size-1))
+	if err != nil || n != size-1 {
+		return n, err
+	}
+	tail, err := io.ReadAll(io.LimitReader(src, 2))
+	if err != nil || len(tail) != 1 {
+		return n, err
+	}
+	written, err := dst.Write(tail)
+	return n + int64(written), err
+}
+
 // PutObject creates or overwrites the object with the given name.
 //
 // A failed or interrupted upload should never disturb what is stored
@@ -683,8 +699,13 @@ func (b *s3Backend) PutObject(
 		cleanup()
 		return result, err
 	}
-
-	n, err := io.Copy(f, input)
+	var n int64
+	if w, ok := f.(*vfs.WriteFileHandle); ok && size > 0 && fsys.Features().PutStream == nil {
+		w.SetUploadSize(size)
+		n, err = copySizedPut(w, input, size)
+	} else {
+		n, err = io.Copy(f, input)
+	}
 	if err == nil && size >= 0 && n != size {
 		// The body ended cleanly but short of its declared size
 		err = gofakes3.ErrIncompleteBody

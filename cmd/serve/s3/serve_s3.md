@@ -118,6 +118,12 @@ success, a failed or interrupted PUT neither removes nor overwrites the
 object already stored at the key, and never leaves a partial object visible
 at it.
 
+With `--vfs-cache-mode off`, a single PUT with a known object size (for
+example, from `Content-Length`) can stream to a remote that requires the
+size up front. If the size is unknown, rclone must buffer the body for
+such a remote. Small objects fit in memory and larger ones are spooled
+to local disk.
+
 Remotes that upload atomically (e.g. object stores such as `s3`) are streamed
 straight to the destination. On remotes where a partial upload would
 otherwise be visible (e.g. `local`), and whenever `--vfs-cache-mode` is
