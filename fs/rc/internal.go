@@ -4,6 +4,7 @@ package rc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -488,7 +489,11 @@ func init() {
 		NeedsRequest:  true,
 		NeedsResponse: true,
 		Title:         "Run a rclone terminal command over rc.",
-		Help: `This takes the following parameters:
+		Help: `This is only available if rclone was started with --rc-enable-command.
+It runs rclone with any command and flags, so lets the caller do anything
+rclone can do as the user running it.
+
+This takes the following parameters:
 
 - command - a string with the command name.
 - arg - a list of arguments for the backend command.
@@ -531,6 +536,9 @@ OR
 
 // rcRunCommand runs an rclone command with the given args and flags
 func rcRunCommand(ctx context.Context, in Params) (out Params, err error) {
+	if !Opt.EnableCommand {
+		return nil, errors.New("core/command is disabled: start rclone with --rc-enable-command to enable it")
+	}
 	command, err := in.GetString("command")
 	if err != nil {
 		command = ""
@@ -585,6 +593,9 @@ func rcRunCommand(ctx context.Context, in Params) (out Params, err error) {
 	}
 
 	cmd := exec.CommandContext(ctx, ex, allArgs...)
+	if err := fs.CheckExec(cmd); err != nil {
+		return nil, err
+	}
 
 	if returnType == "COMBINED_OUTPUT" {
 		// Run the command and get the output for error and stdout combined.

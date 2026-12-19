@@ -2,8 +2,10 @@ package sync
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/rc"
@@ -139,4 +141,29 @@ func TestRcCopyReports(t *testing.T) {
 
 	r.CheckLocalItems(t, file1, file2, file4)
 	r.CheckRemoteItems(t, file1, file2, file3, file4)
+}
+
+// sync/copy with counts of zero or less in _config still copies
+func TestRcCopyBadCounts(t *testing.T) {
+	for _, key := range []string{"Transfers", "Checkers", "LowLevelRetries"} {
+		for _, value := range []int{0, -1} {
+			t.Run(fmt.Sprintf("%s=%d", key, value), func(t *testing.T) {
+				r, call := rcNewRun(t, "sync/copy")
+				r.Mkdir(context.Background(), r.Fremote)
+				file1 := r.WriteFile("file1", "file1 contents", t1)
+				in := rc.Params{
+					"srcFs":   r.LocalName,
+					"dstFs":   r.FremoteName,
+					"_config": rc.Params{key: value},
+				}
+				ctx, err := rc.AddConfig(context.Background(), in)
+				require.NoError(t, err)
+				ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				_, err = call.Fn(ctx, in)
+				require.NoError(t, err)
+				r.CheckRemoteItems(t, file1)
+			})
+		}
+	}
 }

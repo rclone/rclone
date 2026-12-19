@@ -267,6 +267,9 @@ func New(ctx context.Context, opt *Options, vfsOpt *vfscommon.Options) *Proxy {
 // run the proxy command returning a config map
 func (p *Proxy) run(in map[string]string) (config configmap.Simple, err error) {
 	cmd := exec.Command(p.cmdLine[0], p.cmdLine[1:]...)
+	if err := fs.CheckExec(cmd); err != nil {
+		return nil, fmt.Errorf("proxy: %w", err)
+	}
 	inBytes, err := json.MarshalIndent(in, "", "\t")
 	if err != nil {
 		return nil, fmt.Errorf("proxy: failed to marshal input: %w", err)
