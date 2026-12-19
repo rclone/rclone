@@ -3,6 +3,10 @@ package copyurl
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -24,6 +28,7 @@ func resetGlobals() {
 	noClobber = false
 	urls = false
 	copyURL = operations.CopyURL
+	copyURLWithClient = operations.CopyURLWithClient
 }
 
 func TestRun_RequiresTwoArgsWhenNotStdout(t *testing.T) {
@@ -119,7 +124,7 @@ func TestRunURLS_ProcessesCSV_ParallelCalls_AndAggregatesError(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
 
-	copyURL = func(_ctx context.Context, _dst fs.Fs, dstFileName, url string, auto, header, noclobber bool) (fs.Object, error) {
+	copyURLWithClient = func(_ctx context.Context, _client *http.Client, _dst fs.Fs, dstFileName, url string, auto, header, noclobber bool) (fs.Object, error) {
 		calls.Add(1)
 		mu.Lock()
 		seen = append(seen, url+"|"+dstFileName)
@@ -154,4 +159,37 @@ func TestRunURLS_ProcessesCSV_ParallelCalls_AndAggregatesError(t *testing.T) {
 		},
 		seen,
 	)
+}
+
+// TestRunURLS_ReusesHTTPConnection checks that --urls shares one HTTP client
+// across URLs so sequential transfers can reuse a single connection instead of
+// opening a new connection per URL.
+func TestRunURLS_ReusesHTTPConnection(t *testing.T) {
+	t.Cleanup(resetGlobals)
+	resetGlobals()
+
+	tmp := t.TempDir()
+	var newConns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("contents"))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	csvPath := filepath.Join(tmp, "urls.csv")
+	csv := fmt.Sprintf("%s/a.txt,a.txt\n%s/b.txt,b.txt\n", srv.URL, srv.URL)
+	require.NoError(t, os.WriteFile(csvPath, []byte(csv), 0o600))
+
+	ci := fs.GetConfig(context.Background())
+	oldTransfers := ci.Transfers
+	ci.Transfers = 1
+	t.Cleanup(func() { ci.Transfers = oldTransfers })
+
+	require.NoError(t, runURLS([]string{csvPath, tmp}))
+	assert.Equal(t, int32(1), newConns.Load(), "URLs should reuse the same HTTP connection")
 }
