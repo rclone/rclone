@@ -952,6 +952,11 @@ dir1/dir2/dir3/.ignore
 The command `rclone ls --exclude-if-present .ignore dir1` does
 not list `dir3`, `file3` or `.ignore`.
 
+An excluded directory is treated as if it were not there at all, so
+`rclone sync` does not delete it or its contents at the destination.
+Use `--delete-excluded` if you want the destination copies of excluded
+directories deleted as well.
+
 ## Metadata filters {#metadata}
 
 The metadata filters work in a very similar way to the normal file
