@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -434,6 +436,162 @@ func TestVFSStatfs(t *testing.T) {
 	assert.Equal(t, used, used2)
 	assert.Equal(t, free, free2)
 	assert.Equal(t, oldTime, vfs.usageTime)
+}
+
+type blockingAboutFs struct {
+	fs.Fs
+	about func(context.Context) (*fs.Usage, error)
+	listR fs.ListRFn
+}
+
+func (f *blockingAboutFs) Features() *fs.Features {
+	features := *f.Fs.Features()
+	features.About = f.about
+	if f.listR != nil {
+		features.ListR = f.listR
+	}
+	return &features
+}
+
+func TestVFSStatfsStaleDoesNotBlock(t *testing.T) {
+	oldStatfsWait := statfsWait
+	statfsWait = 100 * time.Millisecond
+	t.Cleanup(func() { statfsWait = oldStatfsWait })
+
+	r := fstest.NewRun(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	refreshed := make(chan struct{})
+	refreshDone := make(chan struct{})
+	var releaseOnce sync.Once
+	var calls atomic.Int32
+	total := int64(100)
+	used := int64(25)
+	free := int64(75)
+	f := &blockingAboutFs{
+		Fs: r.Fremote,
+		about: func(context.Context) (*fs.Usage, error) {
+			if calls.Add(1) == 1 {
+				return &fs.Usage{Total: &total, Used: &used, Free: &free}, nil
+			}
+			close(started)
+			<-release
+			close(refreshed)
+			return &fs.Usage{Total: &total, Used: &used, Free: &free}, nil
+		},
+	}
+	opt := vfscommon.Opt
+	vfs := New(context.Background(), f, &opt)
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		select {
+		case <-refreshDone:
+		case <-time.After(time.Second):
+			t.Error("timed out waiting for Statfs")
+		}
+		cleanupVFS(t, vfs)
+	})
+
+	_, _, _ = vfs.Statfs()
+	vfs.usageTime = time.Now().Add(-time.Hour)
+	go func() {
+		vfs.Statfs()
+		close(refreshDone)
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for About")
+	}
+
+	done := make(chan struct{})
+	var gotTotal, gotUsed, gotFree int64
+	startedAt := time.Now()
+	go func() {
+		gotTotal, gotUsed, gotFree = vfs.Statfs()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Statfs blocked by About")
+	}
+	assert.GreaterOrEqual(t, time.Since(startedAt), statfsWait)
+	assert.Equal(t, total, gotTotal)
+	assert.Equal(t, used, gotUsed)
+	assert.Equal(t, free, gotFree)
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case <-refreshed:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for About refresh")
+	}
+}
+
+func TestVFSStatfsRefreshesBeforeReturning(t *testing.T) {
+	r := fstest.NewRun(t)
+	var calls atomic.Int32
+	total, used, free := int64(100), int64(25), int64(75)
+	f := &blockingAboutFs{
+		Fs: r.Fremote,
+		about: func(context.Context) (*fs.Usage, error) {
+			calls.Add(1)
+			return &fs.Usage{Total: &total, Used: &used, Free: &free}, nil
+		},
+	}
+	opt := vfscommon.Opt
+	vfs := New(context.Background(), f, &opt)
+	t.Cleanup(func() { cleanupVFS(t, vfs) })
+
+	gotTotal, gotUsed, gotFree := vfs.Statfs()
+	assert.Equal(t, int64(100), gotTotal)
+	assert.Equal(t, int64(25), gotUsed)
+	assert.Equal(t, int64(75), gotFree)
+
+	total, used, free = 200, 40, 160
+	vfs.usageMu.Lock()
+	vfs.usageTime = time.Now().Add(-time.Hour)
+	vfs.usageMu.Unlock()
+	gotTotal, gotUsed, gotFree = vfs.Statfs()
+	assert.Equal(t, int64(200), gotTotal)
+	assert.Equal(t, int64(40), gotUsed)
+	assert.Equal(t, int64(160), gotFree)
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestVFSStatfsUsedIsSizeRefreshErrors(t *testing.T) {
+	tests := []struct {
+		name     string
+		aboutErr error
+		listRErr error
+	}{
+		{name: "About", aboutErr: errors.New("About failed")},
+		{name: "ListR", listRErr: errors.New("ListR failed")},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			r := fstest.NewRun(t)
+			total, used, free := int64(100), int64(25), int64(75)
+			f := &blockingAboutFs{
+				Fs: r.Fremote,
+				about: func(context.Context) (*fs.Usage, error) {
+					return &fs.Usage{Total: &total, Used: &used, Free: &free}, test.aboutErr
+				},
+				listR: func(context.Context, string, fs.ListRCallback) error { return test.listRErr },
+			}
+			opt := vfscommon.Opt
+			opt.UsedIsSize = true
+			vfs := New(context.Background(), f, &opt)
+			t.Cleanup(func() { cleanupVFS(t, vfs) })
+			vfs.usage = &fs.Usage{Total: &total, Used: &used, Free: &free}
+			vfs.usageTime = time.Now().Add(-time.Hour)
+
+			_, _, _ = vfs.Statfs()
+			assert.Equal(t, int64(25), *vfs.usage.Used)
+			assert.Equal(t, int64(100), *vfs.usage.Total)
+			assert.Equal(t, int64(75), *vfs.usage.Free)
+		})
+	}
 }
 
 func TestVFSMkdir(t *testing.T) {
