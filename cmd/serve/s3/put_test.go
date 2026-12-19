@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -56,6 +57,11 @@ func newPutTestBackend(t *testing.T, backing string, vfsOpt *vfscommon.Options) 
 	}
 	f, err := fs.NewFs(ctx, backing)
 	require.NoError(t, err)
+	return newPutTestBackendFs(t, f, vfsOpt)
+}
+
+func newPutTestBackendFs(t *testing.T, f fs.Fs, vfsOpt *vfscommon.Options) (*s3Backend, fs.Fs, string) {
+	ctx := context.Background()
 	bucket := fmt.Sprintf("test-%d", testBackingCounter.Add(1))
 	require.NoError(t, f.Mkdir(ctx, bucket))
 	if vfsOpt == nil {
@@ -76,6 +82,45 @@ func newPutTestBackend(t *testing.T, backing string, vfsOpt *vfscommon.Options) 
 }
 
 var errBoom = errors.New("boom")
+
+// sizedPutFs commits after reading the declared size without checking for EOF.
+type sizedPutFs struct{ fs.Fs }
+
+func (f sizedPutFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	if src.Size() < 0 {
+		return nil, errors.New("size required")
+	}
+	return f.Fs.Put(ctx, io.LimitReader(in, src.Size()), src, options...)
+}
+
+func TestPutObjectKnownSizeNoPutStream(t *testing.T) {
+	fstest.Initialise()
+	ctx := context.Background()
+	f, err := fs.NewFs(ctx, ":memory,description=sized-put:")
+	require.NoError(t, err)
+	f.Features().Disable("PutStream").Disable("Copy")
+	b, _, bucket := newPutTestBackendFs(t, sizedPutFs{f}, nil)
+
+	// Fail any attempt to spool the body to disk.
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, missing)
+	}
+
+	want := bytes.Repeat([]byte("x"), 256*1024)
+	const key = "known-size.bin"
+	_, err = b.PutObject(ctx, bucket, key, nil, bytes.NewReader(want), int64(len(want)))
+	require.NoError(t, err)
+	require.Equal(t, want, readObject(t, f, bucket, key))
+
+	// A checksum failure can arrive on the read after the last byte.
+	bad := []byte("replacement")
+	_, err = b.PutObject(ctx, bucket, key, nil, failAfterReader(bad, errBoom), int64(len(bad)))
+	require.ErrorIs(t, err, errBoom)
+	failPut(t, b, bucket, key, io.EOF, gofakes3.ErrIncompleteBody)
+	require.Equal(t, want, readObject(t, f, bucket, key))
+	requireOnly(t, f, bucket, key)
+}
 
 // failureModes enumerates the ways a PUT body can fail to arrive in full:
 // an arbitrary read error, the unexpected EOF a dropped connection gives

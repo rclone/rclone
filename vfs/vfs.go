@@ -258,9 +258,9 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 		fs.Infof(f, "poll-interval is not supported by this remote")
 	}
 
-	// Warn if can't stream
+	// Warn if the remote requires a known upload size.
 	if !vfs.Opt.ReadOnly && vfs.Opt.CacheMode < vfscommon.CacheModeWrites && features.PutStream == nil {
-		fs.Logf(f, "--vfs-cache-mode writes or full is recommended for this remote as it can't stream")
+		fs.Logf(f, "This remote needs the file size before upload. If the size is unknown, consider --vfs-cache-mode writes or full")
 	}
 
 	// Warn if we handle symlinks
