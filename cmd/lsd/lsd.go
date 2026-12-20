@@ -59,7 +59,7 @@ If you just want the directory names use ` + "`rclone lsf --dirs-only`" + `.
 		ci := fs.GetConfig(context.Background())
 		cmd.CheckArgs(1, 1, command, args)
 		if recurse {
-			ci.MaxDepth = 0
+			ci.MaxDepth = -1
 		}
 		fsrc := cmd.NewFsSrc(args)
 		cmd.Run(false, false, command, func() error {
