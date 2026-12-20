@@ -400,7 +400,6 @@ func (opt *LoggerOpt) SetListFormat(ctx context.Context, cmdFlags *pflag.FlagSet
 
 	var list ListFormat
 	list.SetSeparator(opt.Separator)
-	list.SetCSV(opt.Csv)
 	list.SetDirSlash(opt.DirSlash)
 	list.SetAbsolute(opt.Absolute)
 	var JSONOpt = ListJSONOpt{
@@ -445,6 +444,8 @@ func (opt *LoggerOpt) SetListFormat(ctx context.Context, cmdFlags *pflag.FlagSet
 		}
 	}
 	opt.ListFormat = list
+	// Bind the CSV writer to the destination buffer after copying the format.
+	opt.ListFormat.SetCSV(opt.Csv)
 	opt.JSONOpt = JSONOpt
 }
 
