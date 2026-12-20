@@ -596,10 +596,14 @@ func TestStatErrors(t *testing.T) {
 
 	t.Run("Object", func(t *testing.T) {
 		b := newListErrorBackend(t, "bucket")
+		// With --vfs-cache-mode off HEAD and GET read the object from
+		// the remote without listing its directory
 		_, err := b.HeadObject(ctx, "bucket", "object.txt")
-		assert.ErrorContains(t, err, "listing failed", "HeadObject")
-		_, err = b.GetObject(ctx, "bucket", "object.txt", nil)
-		assert.ErrorContains(t, err, "listing failed", "GetObject")
+		assert.NoError(t, err, "HeadObject")
+		obj, err := b.GetObject(ctx, "bucket", "object.txt", nil)
+		if assert.NoError(t, err, "GetObject") {
+			_ = obj.Contents.Close()
+		}
 		_, err = b.CopyObject(ctx, "bucket", "object.txt", "bucket", "copy.txt", map[string]string{})
 		assert.ErrorContains(t, err, "listing failed", "CopyObject")
 		err = b.SetObjectTagging(ctx, "bucket", "object.txt", "a=1")

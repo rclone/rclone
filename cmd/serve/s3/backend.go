@@ -161,13 +161,19 @@ func (t *tenant) context() context.Context {
 // Nothing is returned if the object has changed since the metadata was
 // stored, as it has been replaced by something other than this user.
 func (t *tenant) getMeta(ctx context.Context, fp string, node vfs.Node) (om objectMeta, ok bool) {
+	return t.getMetaFor(ctx, fp, node.VFS().Fs(), node.Size(), node.ModTime())
+}
+
+// getMetaFor returns the stored metadata of the object at fp in f
+// which has the size and modTime given, as getMeta does.
+func (t *tenant) getMetaFor(ctx context.Context, fp string, f fs.Info, size int64, modTime time.Time) (om objectMeta, ok bool) {
 	om, ok = t.meta.Get(fp)
-	if !ok || om.dirMarker || om.noDirMarker || om.size != node.Size() {
+	if !ok || om.dirMarker || om.noDirMarker || om.size != size {
 		return objectMeta{}, false
 	}
-	window := fs.GetModifyWindow(ctx, node.VFS().Fs())
+	window := fs.GetModifyWindow(ctx, f)
 	if window != fs.ModTimeNotSupported {
-		if dt := node.ModTime().Sub(om.modTime); dt < -window || dt > window {
+		if dt := modTime.Sub(om.modTime); dt < -window || dt > window {
 			return objectMeta{}, false
 		}
 	}
@@ -379,10 +385,17 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
 	if err != nil {
 		return nil, err
 	}
+	if useRemote(_vfs, fp) {
+		o, err := directObject(ctx, _vfs, fp, objectName)
+		if err != nil {
+			return nil, err
+		}
+		return b.remoteObjectInfo(ctx, _vfs, fp, objectName, o), nil
+	}
 	node, err := _vfs.Stat(fp)
 	if err != nil {
 		if o := remoteObject(ctx, _vfs, fp, err); o != nil {
-			return b.remoteObjectInfo(_vfs, objectName, o), nil
+			return b.remoteObjectInfo(ctx, _vfs, fp, objectName, o), nil
 		}
 		return nil, notFound(err, gofakes3.KeyNotFound(objectName))
 	}
@@ -454,10 +467,17 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 	if err != nil {
 		return nil, err
 	}
+	if useRemote(_vfs, fp) {
+		o, err := directObject(ctx, _vfs, fp, objectName)
+		if err != nil {
+			return nil, err
+		}
+		return b.openRemoteObject(ctx, _vfs, fp, objectName, o, rangeRequest)
+	}
 	node, err := _vfs.Stat(fp)
 	if err != nil {
 		if o := remoteObject(ctx, _vfs, fp, err); o != nil {
-			return b.openRemoteObject(ctx, _vfs, objectName, o, rangeRequest)
+			return b.openRemoteObject(ctx, _vfs, fp, objectName, o, rangeRequest)
 		}
 		return nil, notFound(err, gofakes3.KeyNotFound(objectName))
 	}
@@ -551,25 +571,72 @@ func remoteObject(ctx context.Context, _vfs *vfs.VFS, fp string, statErr error) 
 	return o
 }
 
-// remoteObjectInfo returns the S3 object for o, an object which the VFS
-// did not find, without its contents.
-func (b *s3Backend) remoteObjectInfo(_vfs *vfs.VFS, objectName string, o fs.Object) *gofakes3.Object {
-	ctx := context.Background()
-	return &gofakes3.Object{
+// useRemote reports whether HEAD, GET and DELETE of the key at fp read
+// and remove the object on the remote directly instead of through the
+// VFS.
+//
+// The VFS finds a file only in the listing of its directory, and lists
+// the whole directory again when that listing is older than
+// --dir-cache-time. That takes seconds for a directory of tens of
+// thousands of objects, and blocks every other request for the
+// directory meanwhile. With --vfs-cache-mode off the VFS writes straight
+// to the remote, so once a write through this server has returned the
+// remote has it, and the VFS never holds data which the remote doesn't.
+// With a VFS cache, files still being written back exist only in the
+// VFS, so the VFS must be asked.
+//
+// Metadata files made by --vfs-metadata-extension exist only in the
+// VFS.
+func useRemote(_vfs *vfs.VFS, fp string) bool {
+	if _vfs.Opt.CacheMode != vfscommon.CacheModeOff {
+		return false
+	}
+	if ext := _vfs.Opt.MetadataExtension; ext != "" && strings.HasSuffix(fp, ext) {
+		return false
+	}
+	return true
+}
+
+// directObject reads the object at fp from the remote of _vfs, for the
+// key objectName.
+//
+// It returns gofakes3.KeyNotFound if the remote has no object at fp,
+// which includes fp being a directory.
+func directObject(ctx context.Context, _vfs *vfs.VFS, fp, objectName string) (fs.Object, error) {
+	o, err := _vfs.Fs().NewObject(ctx, fp)
+	if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorIsDir) || errors.Is(err, fs.ErrorNotAFile) {
+		return nil, gofakes3.KeyNotFound(objectName)
+	}
+	return o, err
+}
+
+// remoteObjectInfo returns the S3 object for o, the object at fp read
+// from the remote, without its contents.
+func (b *s3Backend) remoteObjectInfo(ctx context.Context, _vfs *vfs.VFS, fp, objectName string, o fs.Object) *gofakes3.Object {
+	size, modTime := o.Size(), o.ModTime(ctx)
+	obj := &gofakes3.Object{
 		Name: objectName,
 		Hash: getFileHashByte(o, b.s.etagHash(_vfs)),
 		Metadata: map[string]string{
-			"Last-Modified": formatHeaderTime(o.ModTime(ctx)),
+			"Last-Modified": formatHeaderTime(modTime),
 			"Content-Type":  fs.MimeType(ctx, o),
 		},
-		Size:     o.Size(),
+		Size:     size,
 		Contents: noOpReadCloser{},
 	}
+	if om, ok := b.tenant(ctx).getMetaFor(ctx, fp, _vfs.Fs(), size, modTime); ok {
+		maps.Copy(obj.Metadata, om.meta)
+		if om.hash != nil {
+			obj.Hash = om.hash
+		}
+		obj.PartSizes = om.partSizes
+	}
+	return obj
 }
 
-// openRemoteObject returns the S3 object for o, an object which the VFS
-// did not find, with the contents of the range in rangeRequest.
-func (b *s3Backend) openRemoteObject(ctx context.Context, _vfs *vfs.VFS, objectName string, o fs.Object, rangeRequest *gofakes3.ObjectRangeRequest) (*gofakes3.Object, error) {
+// openRemoteObject returns the S3 object for o, the object at fp read
+// from the remote, with the contents of the range in rangeRequest.
+func (b *s3Backend) openRemoteObject(ctx context.Context, _vfs *vfs.VFS, fp, objectName string, o fs.Object, rangeRequest *gofakes3.ObjectRangeRequest) (*gofakes3.Object, error) {
 	rnge, err := rangeRequest.Range(o.Size())
 	if err != nil {
 		return nil, err
@@ -582,7 +649,7 @@ func (b *s3Backend) openRemoteObject(ctx context.Context, _vfs *vfs.VFS, objectN
 	if err != nil {
 		return nil, gofakes3.ErrInternal
 	}
-	obj := b.remoteObjectInfo(_vfs, objectName, o)
+	obj := b.remoteObjectInfo(ctx, _vfs, fp, objectName, o)
 	obj.Range = rnge
 	obj.Contents = in
 	return obj, nil
@@ -894,6 +961,9 @@ func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName str
 	if err != nil {
 		return err
 	}
+	if useRemote(_vfs, fp) {
+		return b.deleteRemoteObject(ctx, _vfs, t, fp)
+	}
 	// S3 does not report an error when attempting to delete a key that does not exist, so
 	// we need to skip IsNotExist errors.
 	if err := _vfs.Remove(fp); err != nil && !os.IsNotExist(err) {
@@ -903,6 +973,43 @@ func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName str
 
 	// FIXME: unsafe operation
 	rmdirRecursive(fp, _vfs, t)
+	return nil
+}
+
+// deleteRemoteObject deletes the object at fp on the remote directly, as
+// useRemote allows, and makes the VFS forget it.
+//
+// Deleting a key which does not exist is not an error.
+func (b *s3Backend) deleteRemoteObject(ctx context.Context, _vfs *vfs.VFS, t *tenant, fp string) error {
+	o, err := _vfs.Fs().NewObject(ctx, fp)
+	switch {
+	case err == nil:
+		err = o.Remove(ctx)
+		if errors.Is(err, fs.ErrorObjectNotFound) {
+			err = nil
+		}
+	case errors.Is(err, fs.ErrorObjectNotFound), errors.Is(err, fs.ErrorIsDir), errors.Is(err, fs.ErrorNotAFile):
+		err = nil
+	}
+	if err != nil {
+		return err
+	}
+	t.removeMeta(fp)
+	b.forgetPath(_vfs, fp)
+
+	// Without empty directories on the remote the directory went with
+	// its last object, so the VFS forgets it rather than listing it to
+	// see whether it is empty. Otherwise empty directories are removed
+	// as the VFS path does.
+	dir := path.Dir(fp)
+	if !strings.ContainsAny(dir, "/\\") {
+		return nil
+	}
+	if _vfs.Fs().Features().CanHaveEmptyDirectories || t.hasDirMarker(dir) {
+		rmdirRecursive(fp, _vfs, t)
+	} else if root, err := _vfs.Root(); err == nil {
+		root.ForgetPath(dir, fs.EntryDirectory)
+	}
 	return nil
 }
 
