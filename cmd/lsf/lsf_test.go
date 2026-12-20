@@ -43,7 +43,7 @@ func TestCSVSeparator(t *testing.T) {
 	})
 	csv, format = true, "ps"
 
-	for _, invalid := range []string{"||", "\n", "\"", "\x00"} {
+	for _, invalid := range []string{"||", "\n", "\r", "\"", "\x00", "\uFFFD"} {
 		separator = invalid
 		var buf bytes.Buffer
 		require.ErrorContains(t, Lsf(ctx, f, &buf), "CSV separator")
@@ -54,6 +54,11 @@ func TestCSVSeparator(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, Lsf(ctx, f, &buf))
 	assert.Contains(t, buf.String(), "file1§0\n")
+
+	csv, separator = false, "||"
+	buf.Reset()
+	require.NoError(t, Lsf(ctx, f, &buf))
+	assert.Equal(t, "file1||0\nfile2||321\nfile3||1234\nsubdir/||-1\n", buf.String())
 }
 
 func TestRecurseFlag(t *testing.T) {
