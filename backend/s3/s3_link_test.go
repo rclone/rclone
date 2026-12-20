@@ -1,8 +1,10 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -40,6 +42,15 @@ func newLinkTestFs(t *testing.T) *Fs {
 		}
 		w.Header().Set("Content-Length", "1")
 		w.Header().Set("Last-Modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+		switch {
+		case r.URL.Query().Has("versionId"):
+			w.Header().Set("x-amz-meta-cid", "bafkr6iversion")
+		case strings.HasSuffix(r.URL.Path, "/compressed"):
+			w.Header().Set("x-amz-meta-cid", "bafkr6icompressed")
+			w.Header().Set("x-amz-meta-compression", "ZLIB")
+		case !strings.HasSuffix(r.URL.Path, "/nocid"):
+			w.Header().Set("x-amz-meta-cid", "bafkr6ifile")
+		}
 	}))
 	t.Cleanup(server.Close)
 
@@ -252,4 +263,123 @@ func TestPublicLinkRequestFixups(t *testing.T) {
 			assert.Equal(t, u.Query().Get("X-Amz-Signature"), linkSignature(t, u))
 		})
 	}
+}
+
+func newAutonomysLinkTestFs(t *testing.T) *Fs {
+	t.Helper()
+	f := newLinkTestFs(t)
+	f.opt.Provider = "Autonomys"
+	// f.c still sends requests to the test server, so this only selects the gateway.
+	f.opt.Endpoint = "https://s3.auto-drive.autonomys.xyz"
+	return f
+}
+
+func TestAutonomysGateway(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://s3.auto-drive.autonomys.xyz",
+		"https://S3.Auto-Drive.Autonomys.xyz/",
+		"https://s3.auto-drive.autonomys.xyz:443",
+	} {
+		gateway, err := autonomysGateway(endpoint)
+		require.NoError(t, err, endpoint)
+		assert.Equal(t, "https://gateway.autonomys.xyz", gateway, endpoint)
+	}
+	for _, endpoint := range []string{
+		"",
+		"http://127.0.0.1:9000",
+		"https://s3.auto-drive.autonomys.xyz.example.com",
+		"https://example.com/s3.auto-drive.autonomys.xyz",
+	} {
+		_, err := autonomysGateway(endpoint)
+		assert.ErrorContains(t, err, "mainnet endpoint", endpoint)
+	}
+	_, err := autonomysGateway("https://user:secret@example.com/?token=secret")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "secret")
+}
+
+func TestAutonomysPublicLink(t *testing.T) {
+	f := newAutonomysLinkTestFs(t)
+	ctx := context.Background()
+	link, err := f.PublicLink(ctx, "file", fs.DurationOff, false)
+	require.NoError(t, err)
+	assert.Equal(t, "https://gateway.autonomys.xyz/file/bafkr6ifile", link)
+	_, err = f.PublicLink(ctx, "dir/", fs.DurationOff, false)
+	assert.ErrorIs(t, err, fs.ErrorCantShareDirectories)
+	_, err = f.PublicLink(ctx, "missing", fs.DurationOff, false)
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	_, err = f.PublicLink(ctx, "nocid", fs.DurationOff, false)
+	assert.ErrorContains(t, err, "no CID")
+	_, err = f.PublicLink(ctx, "compressed", fs.DurationOff, false)
+	assert.ErrorContains(t, err, `compression "ZLIB"`)
+}
+
+func TestAutonomysPublicLinkVersionAt(t *testing.T) {
+	f := newAutonomysLinkTestFs(t)
+	f.opt.VersionAt = fs.Time(time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC))
+	link, err := f.PublicLink(context.Background(), "file", fs.DurationOff, false)
+	require.NoError(t, err)
+	assert.Equal(t, "https://gateway.autonomys.xyz/file/bafkr6iversion", link)
+}
+
+func TestAutonomysPublicLinkExpire(t *testing.T) {
+	var buf bytes.Buffer
+	fs.SetLogger(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	t.Cleanup(func() { fs.SetLogger(slog.Default().Handler()) })
+	f := newAutonomysLinkTestFs(t)
+	for _, test := range []struct {
+		name   string
+		expire fs.Duration
+		quiet  bool
+		notice bool
+	}{
+		{"Unset", fs.DurationOff, false, false},
+		{"Set", fs.Duration(time.Hour), false, true},
+		{"SetErrorLogLevel", fs.Duration(time.Hour), true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			buf.Reset()
+			ctx := context.Background()
+			if test.quiet {
+				var ci *fs.ConfigInfo
+				ctx, ci = fs.AddConfig(ctx)
+				ci.LogLevel = fs.LogLevelError
+			}
+			link, err := f.PublicLink(ctx, "file", test.expire, false)
+			require.NoError(t, err)
+			assert.Equal(t, "https://gateway.autonomys.xyz/file/bafkr6ifile", link)
+			assert.Equal(t, test.notice, strings.Contains(buf.String(), "--expire is ignored"), buf.String())
+		})
+	}
+}
+
+func TestAutonomysPublicLinkRefused(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		endpoint string
+		unlink   bool
+		want     string
+	}{
+		{"Unlink", "", true, "--unlink is not supported"},
+		{"Endpoint", "https://s3.example.com", false, "mainnet endpoint"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newAutonomysLinkTestFs(t)
+			if test.endpoint != "" {
+				f.opt.Endpoint = test.endpoint
+			}
+			// The object is missing, so these are refused before it is read.
+			link, err := f.PublicLink(context.Background(), "missing", fs.DurationOff, test.unlink)
+			assert.ErrorContains(t, err, test.want)
+			assert.NotErrorIs(t, err, fs.ErrorObjectNotFound)
+			assert.Equal(t, "", link)
+		})
+	}
+}
+
+func TestAutonomysCommandLink(t *testing.T) {
+	f := newAutonomysLinkTestFs(t)
+	_, err := f.Command(context.Background(), "link", []string{"file"}, nil)
+	assert.ErrorContains(t, err, `use "rclone link"`)
+	assert.NotErrorIs(t, err, fs.ErrorCommandNotFound)
 }
