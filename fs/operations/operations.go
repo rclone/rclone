@@ -1067,11 +1067,8 @@ func Count(ctx context.Context, f fs.Fs) (objects int64, size int64, sizelessObj
 func ConfigMaxDepth(ctx context.Context, recursive bool) int {
 	ci := fs.GetConfig(ctx)
 	depth := ci.MaxDepth
-	if !recursive {
+	if !recursive && depth < 0 {
 		depth = 1
-	}
-	if ci.MaxDepth == -1 {
-		depth = -1
 	}
 	return depth
 }

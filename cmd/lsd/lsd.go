@@ -58,8 +58,10 @@ If you just want the directory names use ` + "`rclone lsf --dirs-only`" + `.
 	Run: func(command *cobra.Command, args []string) {
 		ci := fs.GetConfig(context.Background())
 		cmd.CheckArgs(1, 1, command, args)
-		if recurse {
-			ci.MaxDepth = -1
+		if recurse && ci.MaxDepth == 0 {
+			return
+		} else if recurse && ci.MaxDepth < 0 {
+			ci.MaxDepth = fs.MaxLevel
 		}
 		fsrc := cmd.NewFsSrc(args)
 		cmd.Run(false, false, command, func() error {

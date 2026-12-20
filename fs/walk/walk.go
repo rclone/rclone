@@ -63,9 +63,6 @@ type Func func(path string, entries fs.DirEntries, err error) error
 //
 // NB (f, path) to be replaced by fs.Dir at some point
 func Walk(ctx context.Context, f fs.Fs, path string, includeAll bool, maxLevel int, fn Func) error {
-	if maxLevel == 0 {
-		return nil
-	}
 	ci := fs.GetConfig(ctx)
 	fi := filter.GetConfig(ctx)
 	ctx = filter.SetUseFilter(ctx, f.Features().FilterAware && !includeAll) // make filter-aware backends constrain List
@@ -150,9 +147,6 @@ func (l ListType) Filter(in *fs.DirEntries) {
 //
 // NB (f, path) to be replaced by fs.Dir at some point
 func ListR(ctx context.Context, f fs.Fs, path string, includeAll bool, maxLevel int, listType ListType, fn fs.ListRCallback) error {
-	if maxLevel == 0 {
-		return nil
-	}
 	fi := filter.GetConfig(ctx)
 	// FIXME disable this with --no-fast-list ??? `--disable ListR` will do it...
 	doListR := f.Features().ListR
@@ -371,9 +365,6 @@ func walkListR(ctx context.Context, f fs.Fs, path string, includeAll bool, maxLe
 type listDirFunc func(ctx context.Context, fs fs.Fs, includeAll bool, dir string) (entries fs.DirEntries, err error)
 
 func walk(ctx context.Context, f fs.Fs, path string, includeAll bool, maxLevel int, fn Func, listDir listDirFunc) error {
-	if maxLevel == 0 {
-		return nil
-	}
 	var (
 		wg         sync.WaitGroup      // sync closing of go routines
 		traversing sync.WaitGroup      // running directory traversals
