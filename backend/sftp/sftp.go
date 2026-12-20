@@ -2418,22 +2418,7 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 			fs.Debugf(f, "About shell command for shell type %q failed (set option shell_type to override): %v", f.shellType, err)
 			return nil, fmt.Errorf("powershell command failed: %w", err)
 		}
-		split := strings.Fields(string(stdout))
-		usage := &fs.Usage{}
-		if len(split) == 2 {
-			usedValue, usedErr := strconv.ParseInt(split[0], 10, 64)
-			if usedErr == nil {
-				usage.Used = fs.NewUsageValue(usedValue)
-			}
-			freeValue, freeErr := strconv.ParseInt(split[1], 10, 64)
-			if freeErr == nil {
-				usage.Free = fs.NewUsageValue(freeValue)
-				if usedErr == nil {
-					usage.Total = fs.NewUsageValue(usedValue + freeValue)
-				}
-			}
-		}
-		return usage, nil
+		return usageFromPowerShell(stdout)
 	}
 	// Unix/default shell
 	shellCmd := "df -k " + aboutShellPathArg
@@ -2443,7 +2428,16 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 		fs.Debugf(f, "About shell command for shell type %q failed (set option shell_type to override): %v", f.shellType, err)
 		return nil, fmt.Errorf("your remote may not have the required df utility: %w", err)
 	}
+	return usageFromDf(stdout)
+}
+
+// usageFromDf parses the output of `df -k` returning an error if none of the
+// values could be parsed.
+func usageFromDf(stdout []byte) (*fs.Usage, error) {
 	usageTotal, usageUsed, usageAvail := parseUsage(stdout)
+	if usageTotal < 0 && usageUsed < 0 && usageAvail < 0 {
+		return nil, errors.New("couldn't parse df output")
+	}
 	usage := &fs.Usage{}
 	if usageTotal >= 0 {
 		usage.Total = fs.NewUsageValue(usageTotal)
@@ -2453,6 +2447,30 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 	}
 	if usageAvail >= 0 {
 		usage.Free = fs.NewUsageValue(usageAvail)
+	}
+	return usage, nil
+}
+
+// usageFromPowerShell parses the output of the PowerShell command returning an
+// error if none of the values could be parsed.
+func usageFromPowerShell(stdout []byte) (*fs.Usage, error) {
+	split := strings.Fields(string(stdout))
+	usage := &fs.Usage{}
+	if len(split) == 2 {
+		usedValue, usedErr := strconv.ParseInt(split[0], 10, 64)
+		if usedErr == nil {
+			usage.Used = fs.NewUsageValue(usedValue)
+		}
+		freeValue, freeErr := strconv.ParseInt(split[1], 10, 64)
+		if freeErr == nil {
+			usage.Free = fs.NewUsageValue(freeValue)
+			if usedErr == nil {
+				usage.Total = fs.NewUsageValue(usedValue + freeValue)
+			}
+		}
+	}
+	if usage.Used == nil && usage.Free == nil {
+		return nil, errors.New("couldn't parse PowerShell output")
 	}
 	return usage, nil
 }
