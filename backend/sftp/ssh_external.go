@@ -136,7 +136,11 @@ func (s *sshSessionExternal) Start(cmd string) error {
 	fs.Debugf(s.f, "ssh external: running: %v", fs.SpaceSepList(s.cmd.Args))
 
 	// start the process
-	err := s.cmd.Start()
+	err := fs.CheckExec(s.cmd)
+	if err != nil {
+		return fmt.Errorf("ssh external: %w", err)
+	}
+	err = s.cmd.Start()
 	if err != nil {
 		return fmt.Errorf("ssh external: start process: %w", err)
 	}

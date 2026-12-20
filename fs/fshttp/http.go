@@ -4,8 +4,10 @@ package fshttp
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -20,11 +22,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/config/obscure"
+	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/lib/cache"
 	"github.com/rclone/rclone/lib/rest"
 	"github.com/rclone/rclone/lib/structs"
 	"github.com/youmark/pkcs8"
@@ -41,8 +46,6 @@ const (
 )
 
 var (
-	transport    *Transport
-	noTransport  = new(sync.Once)
 	cookieJar, _ = cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 	logMutex     sync.Mutex
 
@@ -52,14 +55,9 @@ var (
 		Help:     "Path to a unix domain socket to dial to, instead of opening a TCP connection directly",
 		Advanced: true,
 		Default:  "",
+		IsPath:   true,
 	}
 )
-
-// ResetTransport resets the existing transport, allowing it to take new settings.
-// Should only be used for testing.
-func ResetTransport() {
-	noTransport = new(sync.Once)
-}
 
 // LoadKeyPair loads a TLS certificate and private key from PEM-encoded files,
 // with extended support for encrypted private keys.
@@ -85,7 +83,8 @@ func ResetTransport() {
 // string. The password should be an obscured string.
 //
 // On success, it returns a fully populated tls.Certificate struct, including the
-// Leaf certificate field.
+// Leaf certificate field. It returns an error if the key doesn't belong to the
+// certificate.
 func LoadKeyPair(certFile, keyFile, password string) (cert tls.Certificate, err error) {
 	certPEM, err := os.ReadFile(certFile)
 	if err != nil {
@@ -208,14 +207,94 @@ func LoadKeyPair(certFile, keyFile, password string) (cert tls.Certificate, err 
 		return cert, fmt.Errorf("parse leaf: %w", err)
 	}
 
+	// Check the key belongs to the certificate as tls.X509KeyPair does
+	signer, ok := privKey.(crypto.Signer)
+	if !ok {
+		return cert, fmt.Errorf("unsupported private key type %T", privKey)
+	}
+	pub, ok := signer.Public().(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !pub.Equal(cert.Leaf.PublicKey) {
+		return cert, fmt.Errorf("private key in %s does not match certificate in %s", keyFile, certFile)
+	}
+
 	return cert, nil
 }
+
+// sharedTransport is an http.Transport which callers with the same
+// config share, so they share its connections.
+type sharedTransport struct {
+	*http.Transport
+	tlsErr     error
+	clientCert *clientCert // nil if there isn't one
+}
+
+// clientCert is the client certificate, which is reloaded when it
+// expires.
+type clientCert struct {
+	reloadMutex sync.Mutex // serializes reloads
+	cert        atomic.Pointer[tls.Certificate]
+}
+
+// get returns the certificate for tls.Config.GetClientCertificate. As
+// crypto/tls does for tls.Config.Certificates, it returns no
+// certificate if the server won't accept it.
+func (c *clientCert) get(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	cert := c.cert.Load()
+	if cri.SupportsCertificate(cert) != nil {
+		return new(tls.Certificate), nil
+	}
+	return cert, nil
+}
+
+// expired returns true if the certificate has expired or soon will.
+func (c *clientCert) expired() bool {
+	leaf := c.cert.Load().Leaf
+	return leaf != nil && time.Until(leaf.NotAfter) < expireWindow
+}
+
+// reload loads the certificate from the files in ci if it has expired.
+func (c *clientCert) reload(ci *fs.ConfigInfo) error {
+	c.reloadMutex.Lock()
+	defer c.reloadMutex.Unlock()
+	// It might have been reloaded while we were waiting for the lock
+	if !c.expired() {
+		return nil
+	}
+	cert, err := LoadKeyPair(ci.ClientCert, ci.ClientKey, ci.ClientPass)
+	if err != nil {
+		return fserrors.FatalError(fmt.Errorf("failed to load --client-cert/--client-key pair: %w", err))
+	}
+	c.cert.Store(&cert)
+	return nil
+}
+
+// transports holds a sharedTransport for each config
+var transports = cache.New()
 
 // NewTransportCustom returns an http.RoundTripper with the correct timeouts.
 // The customize function is called if set to give the caller an opportunity to
 // customize any defaults in the Transport.
+//
+// Without customize, the underlying http.Transport and its connections
+// are shared with other callers whose config is the same.
 func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *Transport {
 	ci := fs.GetConfig(ctx)
+	if customize == nil {
+		if key, err := json.Marshal(ci); err == nil {
+			shared, _ := transports.Get(string(key), func(string) (any, bool, error) {
+				// Don't cache a TLS error so fixing the files fixes it
+				s := newSharedTransport(ctx, ci, nil)
+				return s, false, s.tlsErr
+			})
+			return newTransport(ci, shared.(*sharedTransport))
+		}
+	}
+	return newTransport(ci, newSharedTransport(ctx, ci, customize))
+}
+
+// newSharedTransport makes the http.Transport for ci, calling
+// customize on it if set.
+func newSharedTransport(ctx context.Context, ci *fs.ConfigInfo, customize func(*http.Transport)) *sharedTransport {
 	// Start with a sensible set of defaults then override.
 	// This also means we get new stuff when it gets added to go
 	t := new(http.Transport)
@@ -243,40 +322,23 @@ func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *T
 		InsecureSkipVerify: ci.InsecureSkipVerify,
 	}
 
-	// Load client certs
-	if ci.ClientCert != "" || ci.ClientKey != "" {
-		if ci.ClientCert == "" || ci.ClientKey == "" {
-			fs.Fatalf(nil, "Both --client-cert and --client-key must be set")
-		}
-		cert, err := LoadKeyPair(ci.ClientCert, ci.ClientKey, ci.ClientPass)
-		if err != nil {
-			fs.Fatalf(nil, "Failed to load --client-cert/--client-key pair: %v", err)
-		}
-		t.TLSClientConfig.Certificates = []tls.Certificate{cert}
+	// Load client certs and CA certs. An error is returned from
+	// every request made with the transport.
+	certs, rootCAs, tlsErr := loadTLS(ci)
+	var cc *clientCert
+	if len(certs) > 0 {
+		// The certificate is reloaded when it expires, so it is
+		// supplied by GetClientCertificate rather than by
+		// Certificates, which can't be changed once in use.
+		cc = new(clientCert)
+		cc.cert.Store(&certs[0])
+		t.TLSClientConfig.GetClientCertificate = cc.get
 	}
-
-	// Load CA certs
-	if len(ci.CaCert) != 0 {
-
-		caCertPool := x509.NewCertPool()
-
-		for _, cert := range ci.CaCert {
-			caCert, err := os.ReadFile(cert)
-			if err != nil {
-				fs.Fatalf(nil, "Failed to read --ca-cert file %q : %v", cert, err)
-			}
-			ok := caCertPool.AppendCertsFromPEM(caCert)
-			if !ok {
-				fs.Fatalf(nil, "Failed to add certificates from --ca-cert file %q", cert)
-			}
-		}
-		t.TLSClientConfig.RootCAs = caCertPool
-	}
+	t.TLSClientConfig.RootCAs = rootCAs
 
 	t.DisableCompression = ci.NoGzip
-	t.DialContext = func(reqCtx context.Context, network, addr string) (net.Conn, error) {
-		return NewDialer(ctx).DialContext(reqCtx, network, addr)
-	}
+	dialer := NewDialer(ctx)
+	t.DialContext = dialer.DialContext
 	t.IdleConnTimeout = 60 * time.Second
 	t.ExpectContinueTimeout = time.Duration(ci.ExpectContinueTimeout)
 
@@ -296,16 +358,55 @@ func NewTransportCustom(ctx context.Context, customize func(*http.Transport)) *T
 		customize(t)
 	}
 
-	// Wrap that http.Transport in our own transport
-	return newTransport(ci, t)
+	shared := &sharedTransport{Transport: t, clientCert: cc}
+	if tlsErr != nil {
+		shared.tlsErr = fserrors.FatalError(tlsErr)
+	}
+	return shared
 }
 
-// NewTransport returns an http.RoundTripper with the correct timeouts
+// loadTLS returns the client certificates and the CA certificate pool
+// from the TLS options in ci.
+func loadTLS(ci *fs.ConfigInfo) (certs []tls.Certificate, rootCAs *x509.CertPool, err error) {
+	if ci.ClientCert != "" || ci.ClientKey != "" {
+		if ci.ClientCert == "" || ci.ClientKey == "" {
+			return nil, nil, errors.New("both --client-cert and --client-key must be set")
+		}
+		cert, err := LoadKeyPair(ci.ClientCert, ci.ClientKey, ci.ClientPass)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to load --client-cert/--client-key pair: %w", err)
+		}
+		certs = []tls.Certificate{cert}
+	}
+	if len(ci.CaCert) != 0 {
+		rootCAs = x509.NewCertPool()
+		for _, cert := range ci.CaCert {
+			caCert, err := os.ReadFile(cert)
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to read --ca-cert file %q: %w", cert, err)
+			}
+			if !rootCAs.AppendCertsFromPEM(caCert) {
+				return nil, nil, fmt.Errorf("failed to add certificates from --ca-cert file %q", cert)
+			}
+		}
+	}
+	return certs, rootCAs, nil
+}
+
+// CheckTLS returns an error if the TLS options in the config in ctx,
+// such as --client-cert and --ca-cert, can't be loaded.
+//
+// Transports made with these options return the error from every
+// request, so this is for checking them before any are made.
+func CheckTLS(ctx context.Context) error {
+	_, _, err := loadTLS(fs.GetConfig(ctx))
+	return err
+}
+
+// NewTransport returns a new http.RoundTripper with the timeouts and
+// other options from the config in ctx
 func NewTransport(ctx context.Context) *Transport {
-	(*noTransport).Do(func() {
-		transport = NewTransportCustom(ctx, nil)
-	})
-	return transport
+	return NewTransportCustom(ctx, nil)
 }
 
 // NewClient returns an http.Client with the correct timeouts
@@ -349,20 +450,23 @@ type Transport struct {
 	userAgent     string
 	headers       []*fs.HTTPOption
 	metrics       *Metrics
-	// Mutex for serializing attempts at reloading the certificates
-	reloadMutex sync.Mutex
+	clientCert    *clientCert // nil if there isn't one
+	// If set, every request returns this error
+	err error
 }
 
-// newTransport wraps the http.Transport passed in and logs all
+// newTransport wraps the shared transport passed in and logs all
 // roundtrips including the body if logBody is set.
-func newTransport(ci *fs.ConfigInfo, transport *http.Transport) *Transport {
+func newTransport(ci *fs.ConfigInfo, shared *sharedTransport) *Transport {
 	return &Transport{
-		Transport: transport,
-		ci:        ci,
-		dump:      ci.Dump,
-		userAgent: ci.UserAgent,
-		headers:   ci.Headers,
-		metrics:   DefaultMetrics,
+		Transport:  shared.Transport,
+		clientCert: shared.clientCert,
+		err:        shared.tlsErr,
+		ci:         ci,
+		dump:       ci.Dump,
+		userAgent:  ci.UserAgent,
+		headers:    ci.Headers,
+		metrics:    DefaultMetrics,
 	}
 }
 
@@ -461,25 +565,6 @@ func cleanCurl(cmd *http2curl.CurlCommand) {
 }
 
 var expireWindow = 30 * time.Second
-
-func isCertificateExpired(cc *tls.Config) bool {
-	return len(cc.Certificates) > 0 && cc.Certificates[0].Leaf != nil && time.Until(cc.Certificates[0].Leaf.NotAfter) < expireWindow
-}
-
-func (t *Transport) reloadCertificates() {
-	t.reloadMutex.Lock()
-	defer t.reloadMutex.Unlock()
-	// Check that the certificate is expired before trying to reload it
-	// it might have been reloaded while we were waiting to lock the mutex
-	if !isCertificateExpired(t.TLSClientConfig) {
-		return
-	}
-	cert, err := LoadKeyPair(t.ci.ClientCert, t.ci.ClientKey, t.ci.ClientPass)
-	if err != nil {
-		fs.Fatalf(nil, "Failed to load --client-cert/--client-key pair: %v", err)
-	}
-	t.TLSClientConfig.Certificates = []tls.Certificate{cert}
-}
 
 // isRetryableResponse reports whether a round trip failed in a way which
 // would trigger a low level retry - a transport error, HTTP 429 or HTTP 5xx.
@@ -631,6 +716,13 @@ func isHTTPSDowngrade(req *http.Request) bool {
 
 // RoundTrip implements the RoundTripper interface.
 func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error) {
+	if t.err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, t.err
+	}
+
 	// Refuse HTTPS to HTTP redirects here rather than in
 	// CheckRedirect since backends and libraries replace the client's
 	// CheckRedirect but still use this transport, and any credentials
@@ -643,8 +735,13 @@ func (t *Transport) RoundTrip(req *http.Request) (resp *http.Response, err error
 	}
 
 	// Check if certificates are being used and the certificates are expired
-	if isCertificateExpired(t.TLSClientConfig) {
-		t.reloadCertificates()
+	if t.clientCert != nil && t.clientCert.expired() {
+		if err := t.clientCert.reload(t.ci); err != nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, err
+		}
 	}
 
 	// Limit transactions per second if required

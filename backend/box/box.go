@@ -114,8 +114,9 @@ func init() {
 			Advanced:  true,
 			Sensitive: true,
 		}, {
-			Name: "box_config_file",
-			Help: "Box App config.json location\n\nLeave blank normally." + env.ShellExpandHelp,
+			Name:   "box_config_file",
+			Help:   "Box App config.json location\n\nLeave blank normally." + env.ShellExpandHelp,
+			IsPath: true,
 		}, {
 			Name:      "config_credentials",
 			Help:      "Box App config.json contents.\n\nLeave blank normally.",

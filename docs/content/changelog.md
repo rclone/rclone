@@ -6,6 +6,193 @@ description: "Rclone Changelog"
 
 # Changelog
 
+## v1.76.1 - 2026-12-09
+
+[See commits](https://github.com/rclone/rclone/compare/v1.76.0...v1.76.1)
+
+- Changes to be aware of
+  - rc: With no authentication, plain HTTP requests on a loopback address are refused unless the Host is an IP, `localhost` or `*.localhost` to stop DNS rebinding (Nick Craig-Wood)
+    - Use `--rc-allow-host NAME` (or `--rc-allow-host "*"`) to allow other names.
+    - This is needed for a reverse proxy on the same machine which passes the original Host to an rc with no authentication.
+    - It is also needed for a name in `/etc/hosts` pointing at 127.0.0.1, or for an rc listening on all addresses (eg `--rc-addr :5572`) which is called by the machine's own hostname.
+  - rc: Browser POST requests from another origin are refused unless `--rc-allow-origin` matches (Nick Craig-Wood)
+    - Requests with `Content-Type: application/json` are allowed, as are requests with a non-http(s) Origin and no `Sec-Fetch-Site` (eg `tauri://localhost`).
+  - rc: `--rc-serve` URLs always refuse inline remotes and connection string parameters, with or without authentication (Nick Craig-Wood)
+    - Remotes in the config file can still be served, as can bare local paths and `[:local:/path]` without parameters if authentication is configured or `--rc-no-auth` is in use.
+    - This replaces the rule from CVE-2026-49980 where authentication or `--rc-no-auth` allowed anything on the serve path.
+  - gitannex: `rcloneremotename` must be the name of a remote in the config file (Nick Craig-Wood)
+    - On the fly backends (eg `:local:`) and remotes with options (eg `remote,opt=value:`) are refused on every transfer, not just `initremote`, so existing special remotes using them will stop working.
+    - Put the options in a remote in the config file on each machine and use its name instead. Remotes defined by environment variables still work.
+  - ftp: Add `--ftp-trust-pasv-ip` for servers whose PASV reply points at a different data host (Navid Khan (Ali), Nick Craig-Wood)
+    - Since v1.76.0 rclone ignores the IP address in the server's PASV reply and connects the data connection to the control connection's host to fix the SSRF in GHSA-gg5p-4pp8-7j5x. This was missed from the v1.76.0 changelog.
+    - This breaks servers such as Online net/Scaleway Dedibackup where the data host is different, causing "connection refused" errors or hangs.
+    - Set `--ftp-trust-pasv-ip` (`trust_pasv_ip = true`) to use the IP in the PASV reply. It is off by default for security. rclone now suggests it when the data connection fails this way.
+- Security
+  - build
+    - Fix multiple CVEs by upgrading to go1.27.5 (Nick Craig-Wood)
+      - CVE-2026-97053: net/http: HTTPS proxy HTTP/2 connection pooled under target authority
+      - CVE-2026-97044: net/http: excessive CPU consumption in IDNA processing
+      - CVE-2026-97050: encoding/json: excessive memory consumption from unused JSON errors in decoding
+      - CVE-2026-97049: mime/multipart: small field names can pin large Content-Disposition headers in memory
+      - CVE-2026-97048: net/http, net/http/httputil, mime/multipart: excessive allocations in media type parsing
+      - CVE-2026-97047: net/http/httputil: excessive CPU usage in ReverseProxy when forwarding many trailers
+    - Fix multiple CVEs by upgrading to go1.27.4 (Nick Craig-Wood)
+      - CVE-2026-97054: net/http: HTTP/1 server crash due to MaxBytesReader header race
+      - CVE-2026-97033: cmd/go: unexpected code execution via --sysroot, -target, -isysroot, -Wl,-syslibroot, and -x cgo flags
+      - CVE-2026-97034: cmd/go: arbitrary command execution via GCC spec files in cgo linker search directories
+      - CVE-2026-97035: cmd/go: unexpected code execution and arbitrary file write via Clang -gen-\* and GCC -gnat\* flags in cgo
+      - CVE-2026-97036: cmd/go: arbitrary code execution during build on darwin via "-l to_library" in cgo
+      - CVE-2026-97037: cmd/go: linker script injection via split -Wl, flags and Darwin or symbol linker flags in cgo
+      - CVE-2026-97038: cmd/go: arbitrary code execution via crafted .syso files and cgo linker input files
+      - CVE-2026-97039: cmd/go: flag sanitization bypass via "#cgo pkg-config:" directives
+      - CVE-2026-97040: cmd/go, cmd/link: cgo directive injection via .syso files disguised as Go object files
+      - CVE-2026-97041: cmd/compile, cmd/link: host linker flag injection via //go:cgo_* directives
+      - CVE-2026-97042: cmd/cgo, cmd/compile, cmd/link: linker flag injection via cgo_import_dynamic and PE DLL names
+      - CVE-2026-97043: cmd/go, cmd/compile: unexpected code execution via escaped quotes in //go:cgo_ldflag
+    - Update `github.com/pkg/sftp` to v1.13.13 to fix GHSA-2cq8-f6vp-3rjq (Soheil Fakour)
+    - Update `github.com/willscott/go-nfs` to v0.1.0 to fix a denial of service in `serve nfs` GHSA-j2j9-wf64-fw9p (Nick Craig-Wood)
+    - Update `go.opentelemetry.io/otel/trace` to v1.47.0 to fix a security advisory (dependabot[bot])
+  - cache
+    - Make cache data private GHSA-v5v6-qgjq-r9hx CVE-PENDING (Nick Craig-Wood)
+    - Fix deleting directories outside the cache data directory GHSA-5f2f-778v-7g74 CVE-PENDING (Nick Craig-Wood)
+    - Fix panic on names from the remote which escape the root GHSA-5f2f-778v-7g74 CVE-PENDING (Nick Craig-Wood)
+  - config
+    - Stop newlines in saved values adding keys and remotes to the config file GHSA-3q5q-6wjr-539h CVE-PENDING (Nick Craig-Wood)
+    - Stop saved values breaking the config file or reading other keys GHSA-3q5q-6wjr-539h CVE-PENDING (Nick Craig-Wood)
+  - gitannex: Fix command execution from shared git-annex config GHSA-vmj2-h639-gg4g CVE-PENDING (Nick Craig-Wood)
+  - lib/http
+    - Fix client certificate user being read from an unverified certificate GHSA-hr55-97hj-34hr CVE-PENDING (Nick Craig-Wood)
+    - Fix client certificate users being able to log in as other users with `--auth-proxy` GHSA-hr55-97hj-34hr CVE-PENDING (Nick Craig-Wood)
+  - lib/transform: Stop `--name-transform` making path segments of `.` or `..` (Nick Craig-Wood)
+  - local
+    - Fix `--links` Move escaping the destination via a swapped symlink GHSA-g3mf-7mc3-g25h CVE-PENDING (Nick Craig-Wood)
+    - Fix `--links` DirMove escaping the destination via a swapped symlink GHSA-g3mf-7mc3-g25h CVE-PENDING (Nick Craig-Wood)
+    - Fix `--links` server-side copy on macOS escaping the destination GHSA-g3mf-7mc3-g25h CVE-PENDING (Nick Craig-Wood)
+    - Fix `--links` reading outside the root through a planted symlink GHSA-5wv3-crj9-jw4r CVE-PENDING (Nick Craig-Wood)
+    - Fix `--links` moves taking files from outside the root GHSA-5wv3-crj9-jw4r CVE-PENDING (Nick Craig-Wood)
+    - Fix writes following a skipped symlink out of the root GHSA-m37p-m8f8-xmgf CVE-PENDING (Nick Craig-Wood)
+    - Fix reads following a skipped symlink out of the root GHSA-m37p-m8f8-xmgf CVE-PENDING (Nick Craig-Wood)
+  - rc
+    - Refuse cross-origin POST requests from browsers GHSA-2cg3-8p9w-22jx CVE-PENDING (Nick Craig-Wood)
+    - Refuse unknown Host names on loopback to stop DNS rebinding GHSA-2cg3-8p9w-22jx CVE-PENDING (Nick Craig-Wood)
+    - Refuse inline remotes and connection string parameters in `--rc-serve` URLs (Nick Craig-Wood)
+    - Warn that `--rc-no-auth` on localhost lets any local user or program control rclone GHSA-2cg3-8p9w-22jx (Nick Craig-Wood)
+    - Fix unauthenticated calls reading local files with filter options GHSA-5vmm-fpmj-hqm4 CVE-PENDING (Nick Craig-Wood)
+    - Fix options set for a single call changing the global options GHSA-78p8-rcgv-5g28 CVE-PENDING (Nick Craig-Wood)
+  - serve restic: Fix `--private-repos` bypass by uploading a symlink with `--links` GHSA-5wv3-crj9-jw4r CVE-PENDING (Nick Craig-Wood)
+  - serve s3: Fix copy from an empty source bucket reading files in the serve root GHSA-4676-56q3-3xcf CVE-PENDING (Nick Craig-Wood)
+  - serve webdav: Keep WebDAV locks separate with `--auth-proxy` GHSA-gfgg-6j9x-grfq CVE-PENDING (Nick Craig-Wood)
+- Bug Fixes
+  - accounting: Fix data race in StatsInfo.RemoteStats (Navid Khan (Ali))
+  - archive create, extract: Fix the data being counted twice in the stats (b84330808)
+  - archive extract: Fix failures not being recorded on the transfer (Nick Craig-Wood)
+  - archive list: Fix errors being counted twice or not recorded on the transfer (Nick Craig-Wood)
+  - bisync: Treat an empty lock file as expired when `--max-lock` is set (Navid Khan (Ali))
+  - config
+    - Fix tokens and api keys shown in clear by `rclone config redacted` (FTCHD)
+    - Mark tokens, client secrets and 2fa codes asked during setup as sensitive (FTCHD)
+    - Keep a token passed to `config create`/`config update` (berce)
+    - Fix data race when concurrent calls first load the config (Mohammed Numaan)
+  - doc fixes (armadavalor, Dani, FTCHD, highcloudwind, Nick Craig-Wood, Roshan Ramani, sohailshk)
+  - fs
+    - Fix wrapping backends allowing multi-thread downloads the backend forbids (Nick Craig-Wood)
+    - Fix wrapping backends doing an extra transaction per file on s3, swift and ftp (Nick Craig-Wood)
+      - This changes the fast fingerprint of these remotes when wrapped, so a VFS cache using `--vfs-fast-fingerprint` will treat its cached files as changed once after upgrading.
+    - Fix secrets appearing in the debug log (FTCHD)
+    - Make SizeSuffix serialisation round-trip exactly (Navid Khan (Ali))
+  - gui: Update embedded release to 1.2.3 (Nick Craig-Wood)
+  - lib/http: Warn when `--user` is set with an empty `--pass` (Nick Craig-Wood)
+  - lib/rest: Fix ranged downloads when the server omits Content-Range (fixfon)
+  - lib/transform: Fix `--name-transform` failure on a top-level file (小卡塔克)
+  - lib/version: Fix current files with a version-like name being treated as old versions (kevin9327)
+  - ncdu: Fix deleting after Esc closes the confirm box (Dani)
+  - operations
+    - Fix dropping objects without an ID in dedupe (Huang-404-Q)
+    - Fix `--name-transform` applied twice on update (Mradul Singh)
+    - Fix `--name-transform` applying to backups (bardrop)
+    - Fix errors hashing downloaded files not being counted (Nick Craig-Wood)
+  - rc: Document the missing fields returned by config/providers and options/info (gomitrah)
+  - serve: Fix passwords and keys shown in clear by `rclone config redacted` and debug logs (FTCHD)
+  - serve dlna: Fix SSDP discovery not working (Nick Craig-Wood)
+  - serve http: Fix zip download putting the full path on subdirectories (Nick Craig-Wood)
+  - serve s3
+    - Fix CompleteMultipartUpload failing with InvalidPart while parts are being sent (Anubhav Lal)
+    - Return errors reading the remote instead of NoSuchBucket/NoSuchKey (Soujas Kudchadkar)
+  - sync: Fix move ignoring `--name-transform` on server-side directory move (luis)
+  - test info: Report errors closing the JSON file (Nick Craig-Wood)
+- Mount
+  - Fix trace log of Readlink not showing the link path (Nick Craig-Wood)
+- VFS
+  - Fix free space underflow when used exceeds `--vfs-disk-space-total-size` (Navid Khan (Ali))
+  - Fix data race on Dir.modTime when re-reading a parent's entries (Mitrahsoft)
+  - Fix failed symlink creation being reported as successful (Nick Craig-Wood)
+- Archive
+  - Fix slow multi-thread downloads from zip files (Nick Craig-Wood)
+- Chunker
+  - Fix server-side copy onto a case variant deleting chunks (Tejesh)
+- Compress
+  - Fix default level hanging zstd and disabling gzip compression (Asuka)
+- Drive
+  - Say that copyid and moveid paths without a remote are local (berce)
+  - Explain drive.file and drive.appfolder are tied to the client_id (gomitrah)
+  - Update config walkthrough to match current prompts (preservedpie)
+  - Update client_id retirement text (Nick Craig-Wood)
+- Filelu
+  - Fix multi-thread downloads re-downloading the whole file (Lajpat Bishnoi)
+- Filen
+  - Fix corrupted files when a chunk upload is retried (Enduriel)
+  - Fix large files not appearing in public links (Enduriel)
+  - Mark backend as case insensitive (Enduriel)
+- Google Photos
+  - Update client_id retirement text (Nick Craig-Wood)
+- HTTP
+  - Fix custom headers being shown in redacted config and debug log (Nick Craig-Wood)
+- Iclouddrive
+  - Fix `rclone config redacted` showing the in-progress auth session (Nick Craig-Wood)
+- Imagekit
+  - Fix downloads returning HTTP error pages as file data (Soujas K)
+- Internetarchive
+  - Fix missing metadata options during server-side copy (David Castro)
+- Internxt
+  - Fix overwriting files above `--multi-thread-cutoff` (Jean-Philippe Menil)
+  - Fix `rclone config redacted` showing the 2FA code (Nick Craig-Wood)
+- Jottacloud
+  - Fix public links pointing at the old web host (Kim)
+  - Fix `rclone config redacted` showing setup password and username (Nick Craig-Wood)
+- Mailru
+  - Fix incorrect file count in large directories (wjc)
+- Mega
+  - Fix `rclone config redacted` showing the 2fa code (FTCHD)
+- Oracleobjectstorage
+  - Fix parallel downloads failing with Invalid Range errors (David Castro)
+- Pikpak
+  - Fix a mount hanging after the captcha token expires (Yihang "Corvo" Liu)
+- Protondrive
+  - Fix `rclone config redacted` showing the 2fa code (FTCHD)
+- S3
+  - Fix US3 provider being run as Other (Greelan)
+  - Fix bucket creation and remove dead endpoint for Leviia (Benjamin B)
+  - Add Lyon and Marseille endpoints for Leviia (Benjamin B)
+- Seafile
+  - Fix 2FA config discarding the password if the server returns an invalid token GHSA-3q5q-6wjr-539h CVE-PENDING (Nick Craig-Wood)
+  - Fix slow multi-thread downloads from encrypted libraries (Nick Craig-Wood)
+  - Speed up small file uploads by reducing the pacer minimum sleep from 100ms to 10ms (Daniel Brunthaler)
+  - Explain shared folders in the docs (Daniel Brunthaler)
+- SFTP
+  - Fix broken connections being reused after a failed remote command (Nick Craig-Wood)
+- Smb
+  - Fix broken connections being reused after a failed operation (Nick Craig-Wood)
+- Storj
+  - Fix debug log always reporting a successful connection (Nick Craig-Wood)
+- Sugarsync
+  - Fix `rclone config redacted` showing the setup username (Nick Craig-Wood)
+- Swift
+  - Fix deleting large objects on servers without bulk delete (Junker der Provinz)
+  - Use the user's container when listing the account is forbidden (Deepak Jain)
+- WebDAV
+  - Fix custom headers being shown in redacted config and debug log (Nick Craig-Wood)
+  - Add Leviia Next and Siimply by Leviia to the providers (Benjamin B)
+
 ## v1.76.0 - 2026-11-06
 
 [See commits](https://github.com/rclone/rclone/compare/v1.75.0...v1.76.0)
@@ -27,26 +214,26 @@ description: "Rclone Changelog"
     - Fix multiple CVEs including CVE-2026-111943 by upgrading to go1.27.3 (Nick Craig-Wood)
     - Update `golang.org/x/net` to v0.62.0 to fix multiple CVEs (Nick Craig-Wood)
     - Update `github.com/andybalholm/brotli` to v1.2.7 to fix CVE-2026-111497 (Nick Craig-Wood)
-  - fshttp: Refuse HTTPS to HTTP redirects unless `--allow-https-downgrade` GHSA-m97j-7x65-wh93 CVE-PENDING (Nick Craig-Wood)
-  - lib/http: Stop `--htpasswd` and `--user` revealing which usernames exist through timing GHSA-hwj7-wp9g-wrv9 CVE-PENDING (Nick Craig-Wood)
+  - fshttp: Refuse HTTPS to HTTP redirects unless `--allow-https-downgrade` GHSA-m97j-7x65-wh93 CVE-2026-134353 (Nick Craig-Wood)
+  - lib/http: Stop `--htpasswd` and `--user` revealing which usernames exist through timing GHSA-hwj7-wp9g-wrv9 CVE-2026-134348 (Nick Craig-Wood)
   - local
-    - Fix user metadata escaping the root through a planted symlink GHSA-r5wv-vqqh-2r9c CVE-PENDING (Nick Craig-Wood)
+    - Fix user metadata escaping the root through a planted symlink GHSA-r5wv-vqqh-2r9c CVE-2026-134354 (Nick Craig-Wood)
     - Fix MkdirMetadata finding directories outside the root through a planted symlink (Nick Craig-Wood)
     - Fix Remove and Rmdir deleting outside the root through a planted symlink (Nick Craig-Wood)
     - Fix DirMove creating the destination parent through a planted symlink (Nick Craig-Wood)
-  - netstorage: Fix API auth headers leaking to other hosts on redirect GHSA-m97j-7x65-wh93 CVE-PENDING (Nick Craig-Wood)
+  - netstorage: Fix API auth headers leaking to other hosts on redirect GHSA-m97j-7x65-wh93 CVE-2026-134353 (Nick Craig-Wood)
   - rc
-    - Limit request size when the rc server has no authentication GHSA-f8p4-8g4j-q3m2 CVE-PENDING (Nick Craig-Wood)
-    - Reject unauthorised and unknown calls before reading the request GHSA-f8p4-8g4j-q3m2 CVE-PENDING (Nick Craig-Wood)
-  - seafile: Fix HTTPS to HTTP redirects leaking credentials GHSA-m97j-7x65-wh93 CVE-PENDING (Nick Craig-Wood)
-  - serve: Make auth proxy revocation take effect within 5 minutes GHSA-vmgx-g9c5-669p CVE-PENDING (Nick Craig-Wood)
+    - Limit request size when the rc server has no authentication GHSA-f8p4-8g4j-q3m2 CVE-2026-134349 (Nick Craig-Wood)
+    - Reject unauthorised and unknown calls before reading the request GHSA-f8p4-8g4j-q3m2 CVE-2026-134349 (Nick Craig-Wood)
+  - seafile: Fix HTTPS to HTTP redirects leaking credentials GHSA-m97j-7x65-wh93 CVE-2026-134353 (Nick Craig-Wood)
+  - serve: Make auth proxy revocation take effect within 5 minutes GHSA-vmgx-g9c5-669p CVE-2026-134351 (Nick Craig-Wood)
   - serve sftp
-    - Fix auth proxy letting a public key be used as a password GHSA-66qv-66mg-9h74 CVE-PENDING (Nick Craig-Wood)
-    - Fix auth proxy running for public keys the client can't use GHSA-66qv-66mg-9h74 CVE-PENDING (Nick Craig-Wood)
+    - Fix auth proxy letting a public key be used as a password GHSA-66qv-66mg-9h74 CVE-2026-134352 (Nick Craig-Wood)
+    - Fix auth proxy running for public keys the client can't use GHSA-66qv-66mg-9h74 CVE-2026-134352 (Nick Craig-Wood)
   - swift
-    - Fix auth token leaking to other hosts or over plaintext on redirect GHSA-m97j-7x65-wh93 CVE-PENDING (Nick Craig-Wood)
-    - Fix password being resent to another host on auth redirect GHSA-m97j-7x65-wh93 CVE-PENDING (Nick Craig-Wood)
-  - ulozto: Fix auth tokens leaking on redirects from download links GHSA-3xpx-hjg2-vrjh CVE-PENDING (Nick Craig-Wood)
+    - Fix auth token leaking to other hosts or over plaintext on redirect GHSA-m97j-7x65-wh93 CVE-2026-134353 (Nick Craig-Wood)
+    - Fix password being resent to another host on auth redirect GHSA-m97j-7x65-wh93 CVE-2026-134353 (Nick Craig-Wood)
+  - ulozto: Fix auth tokens leaking on redirects from download links GHSA-3xpx-hjg2-vrjh CVE-2026-134350 (Nick Craig-Wood)
 - New Features
   - accounting
     - Stop `--max-transfer` overshooting the limit (Nick Craig-Wood)

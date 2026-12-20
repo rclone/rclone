@@ -119,6 +119,7 @@ func init() {
 			Name:     "bearer_token_command",
 			Help:     "Command to run to get a bearer token.",
 			Advanced: true,
+			Exec:     true,
 		}, {
 			Name:     config.ConfigEncoding,
 			Help:     configEncodingHelp,
@@ -642,6 +643,9 @@ func (f *Fs) fetchBearerToken(cmd fs.SpaceSepList) (string, error) {
 		stderr bytes.Buffer
 		c      = exec.Command(cmd[0], cmd[1:]...)
 	)
+	if err := fs.CheckExec(c); err != nil {
+		return "", fmt.Errorf("bearer_token_command: %w", err)
+	}
 	c.Stdout = &stdout
 	c.Stderr = &stderr
 	var (

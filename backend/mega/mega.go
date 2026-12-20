@@ -84,6 +84,7 @@ func init() {
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:      masterKeyConfigKey,
 			Help:      "Master key (internal use only)",
@@ -91,6 +92,7 @@ func init() {
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name: "debug",
 			Help: `Output more debug from Mega.

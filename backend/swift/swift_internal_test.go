@@ -15,7 +15,6 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/fserrors"
-	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/rest"
 	"github.com/stretchr/testify/assert"
@@ -194,11 +193,6 @@ func TestRedirectRefusesHTTPSDowngrade(t *testing.T) {
 	}))
 	defer origin.Close()
 
-	// The transport is a process wide singleton so it has to be
-	// rebuilt to trust the httptest certificate, and rebuilt again
-	// afterwards so later tests don't inherit that.
-	fshttp.ResetTransport()
-	t.Cleanup(fshttp.ResetTransport)
 	ctx, ci := fs.AddConfig(context.Background())
 	ci.InsecureSkipVerify = true
 	f := newTestFs(ctx, t, origin.URL)

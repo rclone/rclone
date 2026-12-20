@@ -106,6 +106,7 @@ func init() {
 			Help:      "OAuth Access Token as a JSON blob - set automatically.",
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:     "skip_hash_validation",
 			Default:  true,
@@ -146,6 +147,7 @@ func init() {
 			Help:      "Bucket ID - set automatically.",
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}},
 	})
 }

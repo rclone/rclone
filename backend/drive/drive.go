@@ -347,8 +347,10 @@ a non root folder as its starting point.
 			Advanced:  true,
 			Sensitive: true,
 		}, {
-			Name: "service_account_file",
-			Help: "Service Account Credentials JSON file path.\n\nLeave blank normally.\nNeeded only if you want use SA instead of interactive login." + env.ShellExpandHelp,
+			Name:    "service_account_file",
+			Help:    "Service Account Credentials JSON file path.\n\nLeave blank normally.\nNeeded only if you want use SA instead of interactive login." + env.ShellExpandHelp,
+			Written: true,
+			IsPath:  true,
 		}, {
 			Name:      "service_account_credentials",
 			Help:      "Service Account Credentials JSON blob.\n\nLeave blank normally.\nNeeded only if you want use SA instead of interactive login.",
@@ -532,6 +534,7 @@ is buffered in memory one per transfer.
 
 Reducing this will reduce memory usage but decrease performance.`,
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:    "acknowledge_abuse",
 			Default: false,
