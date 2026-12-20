@@ -1067,8 +1067,11 @@ func Count(ctx context.Context, f fs.Fs) (objects int64, size int64, sizelessObj
 func ConfigMaxDepth(ctx context.Context, recursive bool) int {
 	ci := fs.GetConfig(ctx)
 	depth := ci.MaxDepth
-	if !recursive && depth < 0 {
+	if !recursive && depth == 0 {
 		depth = 1
+	}
+	if depth < 0 {
+		depth = -1
 	}
 	return depth
 }
@@ -1556,7 +1559,7 @@ func Rmdirs(ctx context.Context, f fs.Fs, dir string, leaveRoot bool) error {
 	ci := fs.GetConfig(ctx)
 	fi := filter.GetConfig(ctx)
 	dirEmpty := make(map[string]bool)
-	dirEmpty[dir] = !leaveRoot
+	dirEmpty[dir] = !leaveRoot && ci.MaxDepth != 0
 	err := walk.Walk(ctx, f, dir, false, ci.MaxDepth, func(dirPath string, entries fs.DirEntries, err error) error {
 		if err != nil {
 			err = fs.CountError(ctx, err)
