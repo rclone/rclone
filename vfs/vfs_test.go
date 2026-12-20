@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/mockfs"
+	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -434,6 +437,272 @@ func TestVFSStatfs(t *testing.T) {
 	assert.Equal(t, used, used2)
 	assert.Equal(t, free, free2)
 	assert.Equal(t, oldTime, vfs.usageTime)
+}
+
+// newStatfsTestVFS returns a mockfs with a controllable About and a VFS using
+// a one hour DirCacheTime.
+func newStatfsTestVFS(t *testing.T, usedIsSize bool) (*mockfs.Fs, *VFS) {
+	t.Helper()
+	ctx := context.Background()
+	f, err := mockfs.NewFs(ctx, "mock", "root", nil)
+	require.NoError(t, err)
+	mock := f.(*mockfs.Fs)
+	opt := vfscommon.Opt
+	opt.DirCacheTime = fs.Duration(time.Hour)
+	opt.UsedIsSize = usedIsSize
+	vfs := New(ctx, mock, &opt)
+	t.Cleanup(func() { vfs.Shutdown() })
+	return mock, vfs
+}
+
+func statfsUsage(total, used, free int64) *fs.Usage {
+	return &fs.Usage{
+		Total: fs.NewUsageValue(total),
+		Used:  fs.NewUsageValue(used),
+		Free:  fs.NewUsageValue(free),
+	}
+}
+
+func statfsResult(vfs *VFS) [3]int64 {
+	total, used, free := vfs.Statfs()
+	return [3]int64{total, used, free}
+}
+
+type failingListFs struct {
+	*mockfs.Fs
+	fail atomic.Bool
+}
+
+var _ fs.Fs = (*failingListFs)(nil)
+
+func (f *failingListFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	if f.fail.Load() {
+		return nil, errors.New("list failed")
+	}
+	return f.Fs.List(ctx, dir)
+}
+
+func TestVFSStatfsAboutError(t *testing.T) {
+	fallback := [3]int64{unknownFreeBytes, 0, unknownFreeBytes}
+
+	t.Run("cold cache falls back and retries after backoff", func(t *testing.T) {
+		mock, vfs := newStatfsTestVFS(t, false)
+		calls := 0
+		mock.Features().About = func(ctx context.Context) (*fs.Usage, error) {
+			calls++
+			if calls == 1 {
+				return nil, errors.New("about failed")
+			}
+			return statfsUsage(100, 40, 60), nil
+		}
+
+		assert.Equal(t, fallback, statfsResult(vfs))
+		assert.Equal(t, 1, calls)
+
+		// The failure is not retried inside the backoff.
+		assert.Equal(t, fallback, statfsResult(vfs))
+		assert.Equal(t, 1, calls)
+
+		vfs.usageErrTime = time.Now().Add(-2 * time.Minute)
+		assert.Equal(t, [3]int64{100, 40, 60}, statfsResult(vfs))
+		assert.Equal(t, 2, calls)
+		assert.True(t, vfs.usageErrTime.IsZero())
+	})
+
+	t.Run("warm cache keeps previous usage", func(t *testing.T) {
+		mock, vfs := newStatfsTestVFS(t, false)
+		var aboutErr error
+		calls := 0
+		mock.Features().About = func(ctx context.Context) (*fs.Usage, error) {
+			calls++
+			if aboutErr != nil {
+				return nil, aboutErr
+			}
+			if calls == 3 {
+				return statfsUsage(200, 80, 120), nil
+			}
+			return statfsUsage(100, 40, 60), nil
+		}
+
+		assert.Equal(t, [3]int64{100, 40, 60}, statfsResult(vfs))
+		aboutErr = errors.New("about failed")
+		vfs.usageTime = time.Now().Add(-2 * time.Hour)
+		assert.Equal(t, [3]int64{100, 40, 60}, statfsResult(vfs))
+		assert.Equal(t, 2, calls)
+
+		vfs.usageErrTime = time.Now().Add(-2 * time.Minute)
+		aboutErr = nil
+		assert.Equal(t, [3]int64{200, 80, 120}, statfsResult(vfs))
+		assert.Equal(t, 3, calls)
+	})
+
+	t.Run("usedIsSize skips walk on About error", func(t *testing.T) {
+		mock, vfs := newStatfsTestVFS(t, true)
+		mock.AddObject(mockobject.New("file.txt").WithContent([]byte("hello world"), mockobject.SeekModeNone))
+		calls := 0
+		mock.Features().About = func(ctx context.Context) (*fs.Usage, error) {
+			calls++
+			return nil, errors.New("about failed")
+		}
+
+		assert.Equal(t, fallback, statfsResult(vfs))
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, fallback, statfsResult(vfs))
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("nil usage is an error", func(t *testing.T) {
+		mock, vfs := newStatfsTestVFS(t, true)
+		calls := 0
+		mock.Features().About = func(ctx context.Context) (*fs.Usage, error) {
+			calls++
+			return nil, nil
+		}
+
+		assert.Equal(t, fallback, statfsResult(vfs))
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("walk error keeps previous usage", func(t *testing.T) {
+		mock, vfs := newStatfsTestVFS(t, true)
+		mock.AddObject(mockobject.New("file.txt").WithContent([]byte("hello world"), mockobject.SeekModeNone))
+		calls := 0
+		mock.Features().About = func(ctx context.Context) (*fs.Usage, error) {
+			calls++
+			if calls == 1 {
+				return statfsUsage(100, 40, 60), nil
+			}
+			return statfsUsage(200, 80, 120), nil
+		}
+		wrapped := &failingListFs{Fs: mock}
+		vfs.f = wrapped
+
+		assert.Equal(t, [3]int64{100, 11, 89}, statfsResult(vfs))
+		wrapped.fail.Store(true)
+		vfs.usageTime = time.Now().Add(-2 * time.Hour)
+		assert.Equal(t, [3]int64{100, 11, 89}, statfsResult(vfs))
+		assert.Equal(t, 2, calls)
+
+		// The failed walk is not retried inside the backoff.
+		assert.Equal(t, [3]int64{100, 11, 89}, statfsResult(vfs))
+		assert.Equal(t, 2, calls)
+
+		vfs.usageErrTime = time.Now().Add(-2 * time.Minute)
+		wrapped.fail.Store(false)
+		assert.Equal(t, [3]int64{200, 11, 189}, statfsResult(vfs))
+		assert.Equal(t, 3, calls)
+	})
+
+	t.Run("panic propagates and clears the refresh latch", func(t *testing.T) {
+		mock, vfs := newStatfsTestVFS(t, false)
+		calls := 0
+		mock.Features().About = func(ctx context.Context) (*fs.Usage, error) {
+			calls++
+			if calls == 1 {
+				panic("about panicked")
+			}
+			return statfsUsage(100, 40, 60), nil
+		}
+
+		assert.PanicsWithValue(t, "about panicked", func() { vfs.Statfs() })
+		assert.False(t, vfs.usageRefreshing)
+		assert.False(t, vfs.usageErrTime.IsZero())
+		assert.Equal(t, 1, calls)
+
+		assert.Equal(t, fallback, statfsResult(vfs))
+		assert.Equal(t, 1, calls)
+
+		vfs.usageErrTime = time.Now().Add(-2 * time.Minute)
+		assert.Equal(t, [3]int64{100, 40, 60}, statfsResult(vfs))
+		assert.Equal(t, 2, calls)
+	})
+}
+
+func TestVFSStatfsUsedIsSize(t *testing.T) {
+	t.Run("about usage is copied and not mutated", func(t *testing.T) {
+		mock, vfs := newStatfsTestVFS(t, true)
+		mock.AddObject(mockobject.New("file.txt").WithContent([]byte("hello world"), mockobject.SeekModeNone))
+		about := statfsUsage(100, 40, 60)
+		mock.Features().About = func(ctx context.Context) (*fs.Usage, error) {
+			return about, nil
+		}
+
+		assert.Equal(t, [3]int64{100, 11, 89}, statfsResult(vfs))
+		assert.Equal(t, int64(100), *about.Total)
+		assert.Equal(t, int64(40), *about.Used)
+		assert.Equal(t, int64(60), *about.Free)
+	})
+
+	t.Run("about without total keeps free", func(t *testing.T) {
+		mock, vfs := newStatfsTestVFS(t, true)
+		mock.AddObject(mockobject.New("file.txt").WithContent([]byte("hello world"), mockobject.SeekModeNone))
+		mock.Features().About = func(ctx context.Context) (*fs.Usage, error) {
+			return &fs.Usage{
+				Used: fs.NewUsageValue(int64(40)),
+				Free: fs.NewUsageValue(int64(60)),
+			}, nil
+		}
+
+		assert.Equal(t, [3]int64{71, 11, 60}, statfsResult(vfs))
+	})
+
+	t.Run("no about", func(t *testing.T) {
+		mock, vfs := newStatfsTestVFS(t, true)
+		mock.AddObject(mockobject.New("file.txt").WithContent([]byte("hello world"), mockobject.SeekModeNone))
+		mock.Features().About = nil
+
+		assert.Equal(t, [3]int64{unknownFreeBytes + 11, 11, unknownFreeBytes}, statfsResult(vfs))
+	})
+}
+
+func TestVFSStatfsConcurrentRefresh(t *testing.T) {
+	mock, vfs := newStatfsTestVFS(t, false)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	var calls atomic.Int32
+	mock.Features().About = func(ctx context.Context) (*fs.Usage, error) {
+		if calls.Add(1) == 1 {
+			return statfsUsage(100, 40, 60), nil
+		}
+		startOnce.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return statfsUsage(200, 80, 120), nil
+	}
+
+	assert.Equal(t, [3]int64{100, 40, 60}, statfsResult(vfs))
+	assert.Equal(t, int32(1), calls.Load())
+
+	// Make the cache stale and start a refresh which blocks in About.
+	vfs.usageTime = time.Now().Add(-2 * time.Hour)
+	refreshDone := make(chan struct{})
+	go func() {
+		defer close(refreshDone)
+		vfs.Statfs()
+	}()
+	<-started
+
+	// A concurrent Statfs returns the previous usage without calling About.
+	result := make(chan [3]int64, 1)
+	go func() { result <- statfsResult(vfs) }()
+	select {
+	case got := <-result:
+		assert.Equal(t, [3]int64{100, 40, 60}, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Statfs blocked on a refresh in progress")
+	}
+	assert.Equal(t, int32(2), calls.Load())
+
+	unblock()
+	<-refreshDone
+	assert.Equal(t, int32(2), calls.Load())
+	assert.Equal(t, [3]int64{200, 80, 120}, statfsResult(vfs))
 }
 
 func TestVFSMkdir(t *testing.T) {
