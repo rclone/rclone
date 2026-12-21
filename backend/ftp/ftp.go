@@ -688,6 +688,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (ff fs.Fs
 	opt.Enc = commandEncoding(opt.Enc)
 	pass := ""
 	if opt.AskPassword && opt.Pass == "" {
+		if fs.IsRCRequest(ctx) {
+			return nil, errors.New("ask_password can't be used over the rc as there is no terminal to ask on: set the password in the config instead")
+		}
 		pass = config.GetPassword("FTP server password")
 	} else {
 		pass, err = obscure.Reveal(opt.Pass)
@@ -714,6 +717,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (ff fs.Fs
 	}
 	u := protocol + path.Join(dialAddr+"/", root)
 	ci := fs.GetConfig(ctx)
+	// The TLS config is used directly, so check the TLS options here
+	// as the transport's requests would
+	if err := fshttp.CheckTLS(ctx); err != nil {
+		return nil, err
+	}
 	f := &Fs{
 		name:     name,
 		root:     root,
