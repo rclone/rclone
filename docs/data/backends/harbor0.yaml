@@ -1,0 +1,27 @@
+backend: harbor0
+name: harbor0
+tier: Tier 3
+maintainers: External
+features_score: 4
+integration_tests: Passing
+data_integrity: Hash
+performance: High
+adoption: Rarely used
+docs: Full
+security: High
+virtual: false
+remote: 'TestHarbor0:'
+features:
+- About
+- CanHaveEmptyDirectories
+- CaseInsensitive
+- CleanUp
+- DirCacheFlush
+- DirMove
+- Move
+- Purge
+- ReadMimeType
+- WriteMimeType
+hashes:
+- sha256
+precision: 1000000
