@@ -335,6 +335,117 @@ func TestReservedCharactersInPathAreEscaped(t *testing.T) {
 	assert.NotContains(t, capturedPath, "my;test", "raw semicolons should not appear in path")
 }
 
+func TestFailedPutPreservesExistingObject(t *testing.T) {
+	var existing atomic.Value
+	existing.Store("existing")
+	var deleteRequests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.WriteHeader(http.StatusMultiStatus)
+			_, err := fmt.Fprint(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/file.txt</d:href><d:propstat><d:prop><d:getcontentlength>8</d:getcontentlength><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`)
+			require.NoError(t, err)
+		case http.MethodPut:
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+		case http.MethodDelete:
+			deleteRequests.Add(1)
+			existing.Store("")
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer ts.Close()
+
+	configfile.Install()
+	ctx := context.Background()
+	f, err := webdav.NewFs(ctx, remoteName, "", configmap.Simple{
+		"type": "webdav",
+		"url":  ts.URL,
+	})
+	require.NoError(t, err)
+	src := object.NewStaticObjectInfo("file.txt", time.Now(), int64(len("new contents")), true, nil, f)
+
+	_, err = f.Put(ctx, strings.NewReader("new contents"), src)
+	require.Error(t, err)
+	assert.Equal(t, int32(0), deleteRequests.Load(), "failed replacement must not delete the existing object")
+	assert.Equal(t, "existing", existing.Load(), "failed replacement should leave the existing object in place")
+}
+
+func TestFailedPutRemovesNewPartialObject(t *testing.T) {
+	var deleteRequests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPut:
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+		case http.MethodDelete:
+			deleteRequests.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer ts.Close()
+
+	configfile.Install()
+	ctx := context.Background()
+	f, err := webdav.NewFs(ctx, remoteName, "", configmap.Simple{
+		"type": "webdav",
+		"url":  ts.URL,
+	})
+	require.NoError(t, err)
+	src := object.NewStaticObjectInfo("file.txt", time.Now(), int64(len("new contents")), true, nil, f)
+
+	_, err = f.Put(ctx, strings.NewReader("new contents"), src)
+	require.Error(t, err)
+	assert.Equal(t, int32(1), deleteRequests.Load(), "failed upload to a new path should remove its partial object")
+}
+
+func TestPutContinuesAfterFailedPreUploadLookup(t *testing.T) {
+	var propfindRequests atomic.Int32
+	var putRequests atomic.Int32
+	var uploadedBody atomic.Value
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			if propfindRequests.Add(1) == 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusMultiStatus)
+			_, err := fmt.Fprint(w, fileInfoResponse)
+			require.NoError(t, err)
+		case http.MethodPut:
+			putRequests.Add(1)
+			requestBody, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			uploadedBody.Store(string(requestBody))
+			w.WriteHeader(http.StatusCreated)
+		default:
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer ts.Close()
+
+	configfile.Install()
+	ctx := context.Background()
+	f, err := webdav.NewFs(ctx, remoteName, "", configmap.Simple{
+		"type": "webdav",
+		"url":  ts.URL,
+	})
+	require.NoError(t, err)
+	body := "new contents"
+	src := object.NewStaticObjectInfo("file.txt", time.Now(), int64(len(body)), true, nil, f)
+
+	_, err = f.Put(ctx, strings.NewReader(body), src)
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), propfindRequests.Load(), "expected pre-upload lookup and post-upload metadata read")
+	assert.Equal(t, int32(1), putRequests.Load())
+	assert.Equal(t, body, uploadedBody.Load())
+}
+
 const fileInfoResponse = `<d:multistatus xmlns:d="DAV:">
 <d:response>
  <d:href>/file.txt</d:href>
