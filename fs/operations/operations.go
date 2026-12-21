@@ -2107,6 +2107,27 @@ func MoveCaseInsensitive(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileNam
 	return newDst, err
 }
 
+// renamedObject is an fs.Object with its Remote overridden
+type renamedObject struct {
+	fs.Object
+	remote string
+}
+
+// Remote returns the overridden remote name
+func (o renamedObject) Remote() string {
+	return o.remote
+}
+
+// String returns the overridden remote name
+func (o renamedObject) String() string {
+	return o.remote
+}
+
+// Metadata returns metadata for the underlying object
+func (o renamedObject) Metadata(ctx context.Context) (fs.Metadata, error) {
+	return fs.GetMetadata(ctx, o.Object)
+}
+
 // moveOrCopyFile moves or copies a single file possibly to a new name
 func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName string, srcFileName string, cp bool, allowOverlap bool) (err error) {
 	ci := fs.GetConfig(ctx)
@@ -2114,6 +2135,17 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 		return errors.New("can't use --no-check-dest with --immutable")
 	}
 	logger, usingLogger := GetLogger(ctx)
+	if usingLogger && dstFileName != srcFileName {
+		// Report the source under the name it will have on the destination
+		srcLogger := logger
+		logger = func(ctx context.Context, sigil Sigil, src, dst fs.DirEntry, err error) {
+			if o, ok := src.(fs.Object); ok && o.Remote() == srcFileName {
+				src = renamedObject{Object: o, remote: dstFileName}
+			}
+			srcLogger(ctx, sigil, src, dst, err)
+		}
+		ctx = WithLogger(ctx, logger)
+	}
 	dstFilePath := path.Join(fdst.Root(), dstFileName)
 	srcFilePath := path.Join(fsrc.Root(), srcFileName)
 	if fdst.Name() == fsrc.Name() && dstFilePath == srcFilePath && !allowOverlap {
