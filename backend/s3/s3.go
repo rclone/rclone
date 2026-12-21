@@ -3377,7 +3377,56 @@ func (f *Fs) Hashes() hash.Set {
 
 // PublicLink generates a public link to the remote path (usually readable by anyone)
 func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, unlink bool) (link string, err error) {
+	if f.opt.Provider == "Autonomys" {
+		return f.autonomysPublicLink(ctx, remote, expire, unlink)
+	}
 	return f.publicLink(ctx, remote, expire, &s3.GetObjectInput{})
+}
+
+// autonomysGateway returns the gateway which serves the objects stored
+// through the Auto Drive S3 endpoint by their CID.
+func autonomysGateway(endpoint string) (string, error) {
+	if u, err := url.Parse(endpoint); err == nil && strings.EqualFold(u.Hostname(), "s3.auto-drive.autonomys.xyz") {
+		return "https://gateway.autonomys.xyz", nil
+	}
+	return "", errors.New("public links need the Auto Drive mainnet endpoint s3.auto-drive.autonomys.xyz")
+}
+
+// autonomysPublicLink returns the permanent gateway link for the object,
+// as Auto Drive doesn't accept presigned URLs.
+func (f *Fs) autonomysPublicLink(ctx context.Context, remote string, expire fs.Duration, unlink bool) (link string, err error) {
+	if unlink {
+		return "", errors.New("--unlink is not supported: Auto Drive gateway links are permanent and can't be removed")
+	}
+	gateway, err := autonomysGateway(f.opt.Endpoint)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasSuffix(remote, "/") {
+		return "", fs.ErrorCantShareDirectories
+	}
+	obj, err := f.NewObject(ctx, remote)
+	if err != nil {
+		return "", err
+	}
+	o := obj.(*Object)
+	err = o.readMetaData(ctx)
+	if err != nil {
+		return "", err
+	}
+	// The compression metadata marks the stored bytes as zlib data, which
+	// S3 returns as stored but the gateway serves decompressed.
+	if compression := o.meta["compression"]; compression != "" {
+		return "", fmt.Errorf("%q is stored with compression %q, which the gateway serves decompressed, so it has no gateway link", remote, compression)
+	}
+	cid := o.meta["cid"]
+	if cid == "" {
+		return "", fmt.Errorf("no CID was returned for %q, so it has no gateway link", remote)
+	}
+	if expire.IsSet() {
+		fs.LogfCtx(ctx, f, "Auto Drive gateway links are permanent, so --expire is ignored")
+	}
+	return gateway + "/file/" + url.PathEscape(cid), nil
 }
 
 func (f *Fs) publicLink(ctx context.Context, remote string, expire fs.Duration, req *s3.GetObjectInput) (link string, err error) {
@@ -3667,6 +3716,9 @@ It doesn't return anything.`,
 func (f *Fs) Command(ctx context.Context, name string, arg []string, opt map[string]string) (out any, err error) {
 	switch name {
 	case "link":
+		if f.opt.Provider == "Autonomys" {
+			return nil, errors.New("the link command is not supported by Auto Drive, as its gateway can't override response headers: use \"rclone link\" for the gateway link")
+		}
 		if len(arg) != 1 || arg[0] == "" {
 			return nil, errors.New("link requires exactly one file path argument")
 		}
