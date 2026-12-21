@@ -1,0 +1,28 @@
+backend: mailru-vkworkspace
+name: Mail.ru Cloud for VK Workspace
+tier: Tier 4
+maintainers: External
+features_score: 4
+integration_tests: Passing
+data_integrity: Hash
+performance: Medium
+adoption: New
+docs: Basic
+security: High
+virtual: false
+remote: 'TestMailruWorkspace:'
+features:
+- About
+- CanHaveEmptyDirectories
+- CaseInsensitive
+- CleanUp
+- Copy
+- DirMove
+- ListP
+- Move
+- PublicLink
+- Purge
+- ServerSideAcrossConfigs
+hashes:
+- mailru
+precision: 1000000000
