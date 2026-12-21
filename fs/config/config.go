@@ -702,10 +702,32 @@ func CreateRemote(ctx context.Context, name string, Type string, keyValues rc.Pa
 		}
 	}
 	if !opts.Continue {
+		if _, err := fs.Find(Type); err != nil {
+			return nil, fmt.Errorf("couldn't find backend for type %q", Type)
+		}
+		data := LoadedData()
+		oldValues := make(map[string]string)
+		for _, key := range data.GetKeyList(name) {
+			if value, found := data.GetValue(name, key); found {
+				oldValues[key] = value
+			}
+		}
 		// Delete the old config if it exists
-		LoadedData().DeleteSection(name)
+		data.DeleteSection(name)
 		// Set the type
-		LoadedData().SetValue(name, "type", Type)
+		data.SetValue(name, "type", Type)
+		out, err = UpdateRemote(ctx, name, keyValues, opts)
+		if err != nil {
+			data.DeleteSection(name)
+			for key, value := range oldValues {
+				data.SetValue(name, key, value)
+			}
+			// A backend config step may save the partial section, so persist the restore and drop remotes cached from it.
+			SaveConfig()
+			cache.ClearConfig(name)
+			return nil, err
+		}
+		return out, nil
 	}
 	// Set the remaining values
 	return UpdateRemote(ctx, name, keyValues, opts)
