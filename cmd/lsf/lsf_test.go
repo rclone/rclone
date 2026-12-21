@@ -31,6 +31,36 @@ subdir/
 `, buf.String())
 }
 
+func TestCSVSeparator(t *testing.T) {
+	fstest.Initialise()
+	ctx := context.Background()
+	f, err := fs.NewFs(ctx, "testfiles")
+	require.NoError(t, err)
+
+	oldCSV, oldSeparator, oldFormat := csv, separator, format
+	t.Cleanup(func() {
+		csv, separator, format = oldCSV, oldSeparator, oldFormat
+	})
+	csv, format = true, "ps"
+
+	for _, invalid := range []string{"||", "\n", "\r", "\"", "\x00", "\uFFFD"} {
+		separator = invalid
+		var buf bytes.Buffer
+		require.ErrorContains(t, Lsf(ctx, f, &buf), "CSV separator")
+		assert.Empty(t, buf.String())
+	}
+
+	separator = "§"
+	var buf bytes.Buffer
+	require.NoError(t, Lsf(ctx, f, &buf))
+	assert.Contains(t, buf.String(), "file1§0\n")
+
+	csv, separator = false, "||"
+	buf.Reset()
+	require.NoError(t, Lsf(ctx, f, &buf))
+	assert.Equal(t, "file1||0\nfile2||321\nfile3||1234\nsubdir/||-1\n", buf.String())
+}
+
 func TestRecurseFlag(t *testing.T) {
 	fstest.Initialise()
 	buf := new(bytes.Buffer)
