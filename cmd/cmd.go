@@ -335,11 +335,14 @@ func Run(Retry bool, showStats bool, cmd *cobra.Command, f func() error) {
 	// Log the final error message and exit
 	if cmdErr != nil {
 		nerrs := accounting.GlobalStats().GetErrors()
+		var msg string
 		if nerrs <= 1 {
-			fs.Logf(nil, "Failed to %s: %v", cmd.Name(), cmdErr)
+			msg = fmt.Sprintf("Failed to %s: %v", cmd.Name(), cmdErr)
 		} else {
-			fs.Logf(nil, "Failed to %s with %d errors: last error was: %v", cmd.Name(), nerrs, cmdErr)
+			msg = fmt.Sprintf("Failed to %s with %d errors: last error was: %v", cmd.Name(), nerrs, cmdErr)
 		}
+		fs.Log(nil, msg)
+		fslog.PrintToConsole(msg)
 	}
 	resolveExitCode(cmdErr)
 }
@@ -581,7 +584,9 @@ func Main() {
 		if strings.HasPrefix(err.Error(), "unknown command") && selfupdateEnabled {
 			Root.PrintErrf("You could use '%s selfupdate' to get latest features.\n\n", Root.CommandPath())
 		}
-		fs.Logf(nil, "Fatal error: %v", err)
+		msg := fmt.Sprintf("Fatal error: %v", err)
+		fs.Log(nil, msg)
+		fslog.PrintToConsole(msg)
 		os.Exit(exitcode.UsageError)
 	}
 }
