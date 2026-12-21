@@ -193,16 +193,19 @@ func init() {
 			Help:      "Device ID used for authorization.",
 			Advanced:  true,
 			Sensitive: true,
+			Written:   true,
 		}, {
 			Name:      "captcha_token",
 			Help:      "Captcha token - set automatically.",
 			Hide:      fs.OptionHideBoth,
 			Sensitive: true,
+			Written:   true,
 		}, {
 			Name:      config.ConfigToken,
 			Help:      "OAuth Access Token as a JSON blob - set automatically.",
 			Hide:      fs.OptionHideBoth,
 			Sensitive: true,
+			Written:   true,
 		}, {
 			Name:     "user_agent",
 			Default:  defaultUserAgent,

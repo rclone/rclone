@@ -77,6 +77,7 @@ func init() {
 			Help:      "Web API login token - set automatically.",
 			Hide:      fs.OptionHideBoth,
 			Sensitive: true,
+			Written:   true,
 		}},
 	}
 	fs.Register(fsi)

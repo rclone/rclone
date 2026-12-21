@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -55,10 +56,17 @@ func NewFs(ctx context.Context, path string) (Fs, error) {
 	if ConfigFileHasSection(path) {
 		Logf(nil, "%q refers to a local folder, use %q to refer to your remote or %q to hide this warning", path, path+":", "./"+path)
 	}
-	fsInfo, configName, fsPath, config, err := ConfigFs(path)
+	fsInfo, configName, fsPath, connectionStringConfig, err := ParseRemote(path)
 	if err != nil {
 		return nil, err
 	}
+	if IsRCRequest(ctx) {
+		err = CheckRCRemoteConfig(ctx, fsInfo, connectionStringConfig, OptionSourceRCRemote)
+		if err != nil {
+			return nil, err
+		}
+	}
+	config := configMap(fsInfo.Prefix, fsInfo.Options, configName, connectionStringConfig, true)
 	overridden := fsInfo.Options.Overridden(config)
 	if len(overridden) > 0 {
 		extraConfig := overridden.String()
@@ -130,14 +138,25 @@ func addConfigToContext(ctx context.Context, configName string, config configmap
 	if err != nil {
 		return ctx, fmt.Errorf("failed to set override config variables %q: %w", overrideKeys, err)
 	}
+	err = ci.Check()
+	if err != nil {
+		return ctx, fmt.Errorf("invalid override config variables %q: %w", overrideKeys, err)
+	}
 	Debugf(configName, "Set overridden config %q for backend startup", overrideKeys)
 	// Set the global context unless this Fs is being created for an rc request
 	if len(globalConfig) != 0 && !IsRCRequest(ctx) {
 		globalCI := GetConfig(context.Background())
-		err = configstruct.Set(globalConfig, globalCI)
+		// Check a copy so an invalid value leaves the global config alone
+		newGlobalCI := *globalCI
+		err = configstruct.Set(globalConfig, &newGlobalCI)
 		if err != nil {
 			return ctx, fmt.Errorf("failed to set global config variables %q: %w", globalKeys, err)
 		}
+		err = newGlobalCI.Check()
+		if err != nil {
+			return ctx, fmt.Errorf("invalid global config variables %q: %w", globalKeys, err)
+		}
+		*globalCI = newGlobalCI
 		Debugf(configName, "Set global config %q at backend startup", overrideKeys)
 	}
 	return newCtx, nil
@@ -158,6 +177,51 @@ func ConfigFs(path string) (fsInfo *RegInfo, configName, fsPath string, config *
 	config = ConfigMap(fsInfo.Prefix, fsInfo.Options, configName, connectionStringConfig)
 	return
 }
+
+// CheckRCRemoteConfig returns an error if config for a remote of type
+// fsInfo, set by an rc call from source, sets options which can't be
+// set that way, either the backend's own options or main options in
+// override.* and global.* keys.
+func CheckRCRemoteConfig(ctx context.Context, fsInfo *RegInfo, config configmap.Simple, source OptionSource) error {
+	keys := slices.Sorted(maps.Keys(config))
+	parent := GetConfig(ctx)
+	for _, key := range keys {
+		var opt *Option
+		isMain := true
+		if name, ok := strings.CutPrefix(key, "override."); ok {
+			opt = ConfigOptionsInfo.Get(name)
+		} else if name, ok := strings.CutPrefix(key, "global."); ok {
+			opt = ConfigOptionsInfo.Get(name)
+		} else {
+			opt = fsInfo.Options.Get(key)
+			isMain = false
+		}
+		if opt == nil {
+			continue
+		}
+		if err := opt.CheckSource(source, config[key]); err != nil {
+			return err
+		}
+		if !isMain {
+			continue
+		}
+		// Check each key on its own as override.* and global.*
+		// keys for the same option are both used, global.* when
+		// the remote is used outside the rc.
+		_, ci := AddConfig(ctx)
+		if err := configstruct.Set(configmap.Simple{opt.Name: config[key]}, ci); err != nil {
+			continue // addConfigToContext reports this
+		}
+		if err := ci.CheckRC(parent); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ErrInteractiveRC is returned when the interactive option is set by
+// an rc call, which has no terminal to ask the questions on.
+var ErrInteractiveRC = errors.New(`"interactive" can't be set over the rc as there is no terminal to ask on`)
 
 // ParseRemote deconstructs a path into configName, fsPath, looking up
 // the fsName in the config file (returning NotFoundInConfigFile if not found)

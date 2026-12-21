@@ -128,6 +128,7 @@ func newOptions() []fs.Option {
 			Value: "~/.oci/config",
 			Help:  "oci configuration file location",
 		}},
+		IsPath: true,
 	}, {
 		Name:     "config_profile",
 		Help:     "Profile name inside the oci config file",
@@ -303,6 +304,7 @@ with the object. Please note only one of sse_customer_key_file|sse_customer_key|
 			Value: "",
 			Help:  "None",
 		}},
+		IsPath: true,
 	}, {
 		Name: "sse_customer_key",
 		Help: `To use SSE-C, the optional header that specifies the base64-encoded 256-bit encryption key to use to

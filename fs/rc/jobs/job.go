@@ -115,6 +115,12 @@ func (job *Job) run(ctx context.Context, fn rc.Func, in rc.Params) {
 			job.finish(nil, fmt.Errorf("panic received: %v", r))
 		}
 	}()
+	// Don't start a job whose context is already done, e.g. the later
+	// parts of a batch which has been stopped, as fn may not check it.
+	if err := ctx.Err(); err != nil {
+		job.finish(nil, err)
+		return
+	}
 	job.finish(fn(ctx, in))
 }
 

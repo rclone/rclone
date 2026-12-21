@@ -85,6 +85,7 @@ func (r *regInfoValues) Get(key string) (value string, ok bool) {
 type setConfigFile struct {
 	section string
 	options Options // if set, keys written must be one of these
+	running bool    // set if the backend is running rather than being configured, so keys written should be marked Written
 }
 
 // Set a config item into the config file
@@ -96,14 +97,25 @@ type setConfigFile struct {
 // Writing a key which isn't in options is an internal error as it
 // won't be redacted or settable with flags or environment variables.
 // It panics in tests so these are caught.
+//
+// A running backend writing a key whose option isn't marked Written
+// is logged, and panics in tests, so the marking can be kept complete.
 func (s setConfigFile) Set(key, value string) {
 	section := s.section
-	if s.options != nil && s.options.Get(key) == nil {
-		msg := fmt.Sprintf("internal error: saving config %q in section %q which has no config option", key, section)
-		if testing.Testing() {
-			panic(msg)
+	if s.options != nil {
+		if opt := s.options.Get(key); opt == nil {
+			msg := fmt.Sprintf("internal error: saving config %q in section %q which has no config option", key, section)
+			if testing.Testing() {
+				panic(msg)
+			}
+			Errorf(nil, "%s", msg)
+		} else if s.running && !opt.Written {
+			msg := fmt.Sprintf("internal error: saving config %q in section %q whose option isn't marked Written", key, section)
+			if testing.Testing() {
+				panic(msg)
+			}
+			Debugf(nil, "%s", msg)
 		}
-		Errorf(nil, "%s", msg)
 	}
 	if !ConfigFileHasSection(section) {
 		Debugf(nil, "Not saving config %q as section %q is not in the config file", key, section)
@@ -138,6 +150,12 @@ func (section getConfigFile) Get(key string) (value string, ok bool) {
 //
 // This can be used for global settings if prefix is "" and configName is ""
 func ConfigMap(prefix string, options Options, configName string, connectionStringConfig configmap.Simple) (config *configmap.Map) {
+	return configMap(prefix, options, configName, connectionStringConfig, false)
+}
+
+// configMap is ConfigMap with running set if the map is for a running
+// backend rather than one being configured.
+func configMap(prefix string, options Options, configName string, connectionStringConfig configmap.Simple, running bool) (config *configmap.Map) {
 	// Create the config
 	config = configmap.New()
 
@@ -174,6 +192,6 @@ func ConfigMap(prefix string, options Options, configName string, connectionStri
 	}
 
 	// Set Config
-	config.AddSetter(setConfigFile{section: configName, options: options})
+	config.AddSetter(setConfigFile{section: configName, options: options, running: running})
 	return config
 }

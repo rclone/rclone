@@ -28,6 +28,7 @@ var OptionsInfo = fs.Options{{
 	Default: "",
 	Help:    "Path to local files to serve on the HTTP server",
 	Groups:  "RC",
+	IsPath:  true,
 }, {
 	Name:    "rc_serve",
 	Default: false,
@@ -84,6 +85,15 @@ var OptionsInfo = fs.Options{{
 	Help:    "Enable the Prometheus metrics path at the remote control server",
 	Groups:  "RC,Metrics",
 }, {
+	Name:    "rc_enable_command",
+	Default: false,
+	Help:    "Enable core/command which runs rclone commands over the rc",
+	Groups:  "RC",
+	// core/command can do anything rclone can, so only allow
+	// enabling it at startup.
+	Global: true,
+	Exec:   true,
+}, {
 	Name:    "rc_job_expire_duration",
 	Default: fs.Duration(60 * time.Second),
 	Help:    "Expire finished async jobs older than this value",
@@ -124,6 +134,7 @@ type Options struct {
 	WebGUINoOpenBrowser bool                   `config:"rc_web_gui_no_open_browser"` // set to disable auto opening browser **DEPRECATED**
 	WebGUIFetchURL      string                 `config:"rc_web_fetch_url"`           // set the default url for fetching webgui **DEPRECATED**
 	EnableMetrics       bool                   `config:"rc_enable_metrics"`          // set to disable prometheus metrics on /metrics
+	EnableCommand       bool                   `config:"rc_enable_command"`          // set to enable core/command
 	MetricsHTTP         libhttp.Config         `config:"metrics"`
 	MetricsAuth         libhttp.AuthConfig     `config:"metrics"`
 	MetricsTemplate     libhttp.TemplateConfig `config:"metrics"`
