@@ -142,10 +142,7 @@ func Tree(fsrc fs.Fs, outFile io.Writer, opts *tree.Options) error {
 	opts.Fs = NewFs(dirs)
 	opts.OutFile = outFile
 	inf := tree.New("/")
-	var nd, nf int
-	if d, f := inf.Visit(opts); f != 0 {
-		nd, nf = nd+d, nf+f
-	}
+	nd, nf := inf.Visit(opts)
 	inf.Print(opts)
 	// Print footer report
 	if !noReport {
