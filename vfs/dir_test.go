@@ -16,11 +16,13 @@ import (
 	"unsafe"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/unicode/norm"
 )
 
 func dirCreate(t *testing.T) (r *fstest.Run, vfs *VFS, dir *Dir, item fstest.Item) {
@@ -927,6 +929,124 @@ func TestDirModTimeRace(t *testing.T) {
 		err := root._readDirFromEntries(entries, nil, time.Now())
 		root.mu.Unlock()
 		require.NoError(t, err)
+	}
+	close(stop)
+	wg.Wait()
+}
+
+// TestDirStatNormalizedIndex checks that finding a directory entry by a
+// differently normalised name sees entries added, deleted and re-read
+// after the lookup index was first built.
+func TestDirStatNormalizedIndex(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CaseInsensitive = true
+	_, vfs := newTestVFSOpt(t, &opt)
+	dir, err := vfs.Root()
+	require.NoError(t, err)
+
+	nfc := norm.NFC.String("café.txt")
+	nfd := norm.NFD.String(nfc)
+	require.NotEqual(t, nfc, nfd)
+
+	stat := func(name string) (Node, error) {
+		t.Helper()
+		return dir.stat(name)
+	}
+
+	dir.AddVirtual("Hello.txt", 1, false)
+	dir.AddVirtual(nfc, 1, false)
+
+	// A miss builds the index, entries are found by case and unicode form
+	_, err = stat("nothing.txt")
+	assert.Equal(t, ENOENT, err)
+	node, err := stat("HELLO.TXT")
+	require.NoError(t, err)
+	assert.Equal(t, "Hello.txt", node.Name())
+	node, err = stat(nfd)
+	require.NoError(t, err)
+	assert.Equal(t, nfc, node.Name())
+
+	// An entry added after the index was built is found
+	dir.AddVirtual("New.txt", 1, false)
+	node, err = stat("NEW.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "New.txt", node.Name())
+
+	// An entry deleted after the index was built is gone
+	dir.DelVirtual("Hello.txt")
+	_, err = stat("HELLO.TXT")
+	assert.Equal(t, ENOENT, err)
+
+	// Two entries with the same normalised name are an error
+	dir.AddVirtual("Dup.txt", 1, false)
+	dir.AddVirtual("DUP.txt", 1, false)
+	_, err = stat("dUp.txt")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "duplicate filename")
+
+	// A name normalisation leaves unchanged isn't in the index, but
+	// still counts towards a duplicate
+	dir.AddVirtual("same.txt", 1, false)
+	dir.AddVirtual("SAME.txt", 1, false)
+	_, err = stat("Same.txt")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "duplicate filename")
+	dir.DelVirtual("SAME.txt")
+	node, err = stat("Same.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "same.txt", node.Name())
+
+	// Entries replaced by re-reading the directory are found
+	dir.mu.Lock()
+	err = dir._readDirFromEntries(fs.DirEntries{object.NewMemoryObject("Read.txt", t1, []byte("x"))}, nil, time.Now())
+	dir.mu.Unlock()
+	require.NoError(t, err)
+	node, err = stat("READ.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "Read.txt", node.Name())
+}
+
+// TestDirStatNormalizedConcurrent checks that finding entries by a
+// differently normalised name is safe while entries with the same
+// normalised name are being added and deleted.
+func TestDirStatNormalizedConcurrent(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.CaseInsensitive = true
+	_, vfs := newTestVFSOpt(t, &opt)
+	dir, err := vfs.Root()
+	require.NoError(t, err)
+
+	const n = 20
+	for i := range n {
+		dir.AddVirtual(fmt.Sprintf("File%03d.txt", i), 1, false)
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Go(func() {
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_, err := dir.stat(fmt.Sprintf("missing%d.txt", i))
+				assert.Equal(t, ENOENT, err)
+				// This normalises to the same name as the entries being
+				// added and deleted below, so it is found, or is a duplicate
+				// while the other spelling is present.
+				_, err = dir.stat(fmt.Sprintf("fILE%03d.TXT", i%n))
+				if err != nil {
+					assert.Contains(t, err.Error(), "duplicate filename")
+				}
+			}
+		})
+	}
+	for i := range 4000 {
+		name := fmt.Sprintf("FILE%03d.txt", i%n)
+		dir.AddVirtual(name, 1, false)
+		dir.DelVirtual(name)
 	}
 	close(stop)
 	wg.Wait()

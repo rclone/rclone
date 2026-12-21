@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ type Dir struct {
 	entry   fs.Directory
 	read    time.Time         // time directory entry last read
 	items   map[string]Node   // directory entries - can be empty but not nil
+	norm    *normIndex        // index of items by normalised name, nil if not built
 	virtual map[string]vState // virtual directory entries - may be nil
 
 	modTimeMu sync.Mutex // protects the following - leaf lock: take no other locks while holding it
@@ -240,6 +242,7 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 	if !hasVirtual {
 		d.read = time.Time{}
 		d.items = make(map[string]Node)
+		d.norm = nil
 		d.cleanupTimer.Stop()
 	} else {
 		d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
@@ -439,6 +442,7 @@ func (d *Dir) addObject(node Node) {
 	d.mu.Lock()
 	leaf := node.Name()
 	d.items[leaf] = node
+	d.norm.add(leaf)
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
 	}
@@ -502,6 +506,7 @@ func (d *Dir) AddVirtual(leaf string, size int64, isDir bool) {
 func (d *Dir) delObject(leaf string) {
 	d.mu.Lock()
 	delete(d.items, leaf)
+	d.norm.del(leaf)
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
 	}
@@ -727,6 +732,7 @@ func (mv manageVirtuals) end(d *Dir) {
 // set the last read time - must be called with the lock held
 func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree, when time.Time) error {
 	var err error
+	d.norm = nil // d.items is about to change
 	mv := d._newManageVirtuals()
 	for _, entry := range entries {
 		name := path.Base(entry.Remote())
@@ -864,6 +870,75 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 	return f, nil
 }
 
+// normIndex holds the real names of the directory entries keyed by
+// their normalised name. The nodes themselves are in d.items.
+//
+// Names which normalisation leaves unchanged are left out: stat finds
+// those by looking up the normalised name in d.items directly.
+type normIndex struct {
+	normUnicode bool
+	normCase    bool
+	items       map[string][]string // normalised name -> real names
+}
+
+// add records the entry called leaf. It is a no-op on a nil index.
+func (n *normIndex) add(leaf string) {
+	if n == nil {
+		return
+	}
+	key := operations.ToNormal(leaf, n.normUnicode, n.normCase)
+	if key == leaf {
+		return
+	}
+	if !slices.Contains(n.items[key], leaf) {
+		n.items[key] = append(n.items[key], leaf)
+	}
+}
+
+// del removes the entry called leaf. It is a no-op on a nil index.
+func (n *normIndex) del(leaf string) {
+	if n == nil {
+		return
+	}
+	key := operations.ToNormal(leaf, n.normUnicode, n.normCase)
+	if key == leaf {
+		return
+	}
+	names := slices.DeleteFunc(n.items[key], func(name string) bool { return name == leaf })
+	if len(names) == 0 {
+		delete(n.items, key)
+	} else {
+		n.items[key] = names
+	}
+}
+
+// _normalizedItems returns the real names of the directory entries
+// keyed by their name normalised with ToNormal.
+//
+// The index is built on first use so looking up a name which isn't
+// in the directory doesn't normalise every entry each time. It is kept
+// up to date as entries are added and deleted and discarded when the
+// directory is re-read. Must be called with d.mu held.
+func (d *Dir) _normalizedItems(normUnicode, normCase bool) map[string][]string {
+	if n := d.norm; n != nil && n.normUnicode == normUnicode && n.normCase == normCase {
+		return n.items
+	}
+	// Size the map for the names normalisation changes, which may be none
+	type entry struct{ key, name string }
+	var entries []entry
+	for name := range d.items {
+		if key := operations.ToNormal(name, normUnicode, normCase); key != name {
+			entries = append(entries, entry{key, name})
+		}
+	}
+	n := &normIndex{normUnicode: normUnicode, normCase: normCase, items: make(map[string][]string, len(entries))}
+	for _, e := range entries {
+		n.items[e.key] = append(n.items[e.key], e.name)
+	}
+	d.norm = n
+	return n.items
+}
+
 // stat a single item in the directory
 //
 // returns ENOENT if not found.
@@ -898,19 +973,27 @@ func (d *Dir) stat(leaf string) (Node, error) {
 	if !ok && (normUnicode || normCase) {
 		leafNormalized := operations.ToNormal(leaf, normUnicode, normCase) // this handles both case and unicode normalization
 		d.mu.Lock()
-		for name, node := range d.items {
-			if operations.ToNormal(name, normUnicode, normCase) == leafNormalized {
-				if ok {
-					// duplicate normalized match is an error
-					d.mu.Unlock()
-					return nil, fmt.Errorf("duplicate filename %q detected with case/unicode normalization settings", leaf)
-				}
-				// found a normalized match
-				ok = true
-				item = node
-			}
+		matches := d._normalizedItems(normUnicode, normCase)[leafNormalized]
+		nMatches := len(matches)
+		for _, name := range matches {
+			item = d.items[name]
+		}
+		// An entry whose name is already normal isn't in the index. Like
+		// the indexed names it matches only if it normalises to leafNormalized.
+		if node, found := d.items[leafNormalized]; found && operations.ToNormal(leafNormalized, normUnicode, normCase) == leafNormalized {
+			nMatches++
+			item = node
 		}
 		d.mu.Unlock()
+		switch nMatches {
+		case 0:
+		case 1:
+			// found a normalized match
+			ok = true
+		default:
+			// duplicate normalized match is an error
+			return nil, fmt.Errorf("duplicate filename %q detected with case/unicode normalization settings", leaf)
+		}
 	}
 
 	if !ok {
