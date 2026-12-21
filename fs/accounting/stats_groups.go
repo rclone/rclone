@@ -3,6 +3,7 @@ package accounting
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/rclone/rclone/fs/rc"
@@ -370,7 +371,7 @@ func (sg *statsGroups) get(group string) *StatsInfo {
 func (sg *statsGroups) names() []string {
 	sg.mu.Lock()
 	defer sg.mu.Unlock()
-	return sg.order
+	return slices.Clone(sg.order)
 }
 
 // sum returns aggregate stats that contains summation of all groups.
