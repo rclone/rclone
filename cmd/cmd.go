@@ -326,8 +326,9 @@ func Run(Retry bool, showStats bool, cmd *cobra.Command, f func() error) {
 		}
 	}
 
-	// clear cache and shutdown backends
+	// clear cache and shutdown backends, including any not in the cache
 	cache.Clear()
+	fs.ShutdownAll(context.Background())
 	if lastErr := accounting.GlobalStats().GetLastError(); cmdErr == nil {
 		cmdErr = lastErr
 	}

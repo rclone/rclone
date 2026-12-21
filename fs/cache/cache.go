@@ -44,8 +44,8 @@ func createOnFirstUse() {
 		c.SetExpireDuration(time.Duration(ci.FsCacheExpireDuration))
 		c.SetExpireInterval(time.Duration(ci.FsCacheExpireInterval))
 		c.SetFinalizer(func(value any) {
-			if s, ok := value.(fs.Shutdowner); ok {
-				_ = fs.CountError(context.Background(), s.Shutdown(context.Background()))
+			if f, ok := value.(fs.Fs); ok {
+				_ = fs.CountError(context.Background(), fs.Shutdown(context.Background(), f))
 			}
 		})
 	})

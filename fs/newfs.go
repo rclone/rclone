@@ -99,6 +99,7 @@ func NewFs(ctx context.Context, path string) (Fs, error) {
 	f, err := fsInfo.NewFs(ctx, configName, fsPath, config)
 	if f != nil && (err == nil || err == ErrorIsFile) {
 		addReverse(f, fsInfo)
+		addLiveBackend(f)
 	}
 	return f, err
 }

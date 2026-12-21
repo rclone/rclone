@@ -364,7 +364,9 @@ func (ft *Features) Fill(ctx context.Context, f Fs) *Features {
 		ft.Command = do.Command
 	}
 	if do, ok := f.(Shutdowner); ok {
-		ft.Shutdown = do.Shutdown
+		ft.Shutdown = func(ctx context.Context) error {
+			return shutdownOnce(ctx, f, do.Shutdown)
+		}
 	}
 	return ft.DisableList(GetConfig(ctx).DisableFeatures)
 }
