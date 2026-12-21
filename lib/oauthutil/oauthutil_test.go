@@ -148,6 +148,37 @@ func TestConfigOauthPKCE(t *testing.T) {
 	}
 }
 
+// TestClientCredentialsEndpointParams checks that the EndpointParams
+// are sent with the client credentials token request.
+func TestClientCredentialsEndpointParams(t *testing.T) {
+	var form url.Values
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		form = r.PostForm
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"access_token":"access","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer tokenServer.Close()
+
+	m := configmap.Simple{}
+	ctx := Context(context.Background(), tokenServer.Client())
+	_, ts, err := NewClientCredentialsClient(ctx, "remote", m, &Config{
+		ClientID:             "client_id",
+		ClientSecret:         "client_secret",
+		TokenURL:             tokenServer.URL + "/token",
+		EndpointParams:       url.Values{"extra": {"value"}},
+		ClientCredentialFlow: true,
+		AuthStyle:            oauth2.AuthStyleInParams,
+	}, tokenServer.Client())
+	require.NoError(t, err)
+
+	token, err := ts.Token()
+	require.NoError(t, err)
+	assert.Equal(t, "access", token.AccessToken)
+	assert.Equal(t, "client_credentials", form.Get("grant_type"))
+	assert.Equal(t, "value", form.Get("extra"))
+}
+
 // TestScopedTokenSource checks that a token for other scopes is
 // fetched with the current refresh token, or with client credentials,
 // and that it is cached without touching the stored token.

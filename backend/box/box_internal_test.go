@@ -1,6 +1,7 @@
 package box
 
 import (
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/rclone/rclone/backend/box/api"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/lib/jwtutil"
+	"github.com/rclone/rclone/lib/oauthutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -102,6 +105,62 @@ func TestJWTAssertion(t *testing.T) {
 		"sub":          "enterprise-id",
 		"box_sub_type": "enterprise",
 	}, payload)
+}
+
+// Test the client credentials token request carries the Box subject
+func TestClientCredentialsSubject(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		m         configmap.Simple
+		wantType  string
+		wantID    string
+		wantEmpty bool
+	}{{
+		name:     "enterprise",
+		m:        configmap.Simple{"box_sub_type": "enterprise", "box_subject_id": "12345"},
+		wantType: "enterprise",
+		wantID:   "12345",
+	}, {
+		name:     "user",
+		m:        configmap.Simple{"box_subject_id": "67890"},
+		wantType: "user",
+		wantID:   "67890",
+	}, {
+		name:      "no subject",
+		m:         configmap.Simple{"box_sub_type": "enterprise"},
+		wantEmpty: true,
+	}} {
+		t.Run(test.name, func(t *testing.T) {
+			var form url.Values
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.NoError(t, r.ParseForm())
+				form = r.PostForm
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"access-token","token_type":"bearer","expires_in":3600}`))
+			}))
+			defer ts.Close()
+
+			m := test.m
+			m["client_id"] = "client-id"
+			m["client_secret"] = "client-secret"
+			m["client_credentials"] = "true"
+			m["token_url"] = ts.URL
+			_, tokenSource, err := oauthutil.NewClient(context.Background(), "test", m, getOAuthConfig(m))
+			require.NoError(t, err)
+			_, err = tokenSource.Token()
+			require.NoError(t, err)
+			assert.Nil(t, oauthConfig.EndpointParams, "the global oauthConfig must not be modified")
+
+			assert.Equal(t, "client_credentials", form.Get("grant_type"))
+			if test.wantEmpty {
+				assert.NotContains(t, form, "box_subject_type")
+				assert.NotContains(t, form, "box_subject_id")
+			} else {
+				assert.Equal(t, test.wantType, form.Get("box_subject_type"))
+				assert.Equal(t, test.wantID, form.Get("box_subject_id"))
+			}
+		})
+	}
 }
 
 // Test box_config_file has ~ and environment variables expanded
