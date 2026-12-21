@@ -768,6 +768,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 
 // Retry runs fn up to maxTries times if it returns a retriable error
 func Retry(ctx context.Context, o any, maxTries int, fn func() error) (err error) {
+	maxTries = max(maxTries, 1) // always try at least once
 	for tries := 1; tries <= maxTries; tries++ {
 		// Call the function which might error
 		err = fn()
@@ -925,10 +926,7 @@ func ListLong(ctx context.Context, f fs.Fs, w io.Writer) error {
 // HashSum returns the human-readable hash for ht passed in.  This may
 // be UNSUPPORTED or ERROR. If it isn't returning a valid hash it will
 // return an error.
-func HashSum(ctx context.Context, ht hash.Type, base64Encoded bool, downloadFlag bool, o fs.Object) (string, error) {
-	var sum string
-	var err error
-
+func HashSum(ctx context.Context, ht hash.Type, base64Encoded bool, downloadFlag bool, o fs.Object) (sum string, err error) {
 	// If downloadFlag is true, download and hash the file.
 	// If downloadFlag is false, call o.Hash asking the remote for the hash
 	if downloadFlag {
@@ -937,6 +935,8 @@ func HashSum(ctx context.Context, ht hash.Type, base64Encoded bool, downloadFlag
 
 		tr := accounting.Stats(ctx).NewTransfer(o, nil)
 		defer func() {
+			// Mark the returned error as counted so that callers don't count it again
+			err = fs.CountError(ctx, err)
 			tr.Done(ctx, err)
 		}()
 
