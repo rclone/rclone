@@ -25,11 +25,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1011,6 +1013,43 @@ func TestCopyURLDownloadHeaders(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(contents)), o.Size())
 	assert.Equal(t, "test-value", gotHeader, "DownloadHeaders should be sent in the HTTP request")
+}
+
+func TestCopyURLConnections(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+
+	contents := "file contents\n"
+	var newConns, closedConns atomic.Int32
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := w.Write([]byte(contents))
+		assert.NoError(t, err)
+	}))
+	ts.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			newConns.Add(1)
+		case http.StateClosed:
+			closedConns.Add(1)
+		}
+	}
+	ts.Start()
+	defer ts.Close()
+
+	// CopyURL doesn't leave an idle connection behind
+	_, err := operations.CopyURL(ctx, r.Fremote, "file1", ts.URL, false, false, false)
+	require.NoError(t, err)
+	assert.Eventually(t, func() bool { return closedConns.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+
+	// CopyURLWithClient reuses the connection of the client it is given
+	newConns.Store(0)
+	client := fshttp.NewClient(ctx)
+	defer client.CloseIdleConnections()
+	for i := range 3 {
+		_, err = operations.CopyURLWithClient(ctx, client, r.Fremote, fmt.Sprintf("file%d", i+2), ts.URL, false, false, false)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, int32(1), newConns.Load())
 }
 
 func TestCopyURLToWriter(t *testing.T) {
