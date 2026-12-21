@@ -53,6 +53,8 @@ func TestRemoteFirstNoListing(t *testing.T) {
 	oldDirCacheTime := vfscommon.Opt.DirCacheTime
 	vfscommon.Opt.DirCacheTime = fs.Duration(time.Nanosecond)
 	t.Cleanup(func() { vfscommon.Opt.DirCacheTime = oldDirCacheTime })
+	// A miss asks the VFS only with these, see missNeedsVFS
+	exactNames(t)
 	ctx := context.Background()
 	f, err := fs.NewFs(ctx, ":memory:"+random.String(16))
 	require.NoError(t, err)
@@ -159,4 +161,63 @@ func TestRemoteFirstNoListing(t *testing.T) {
 		assert.Equal(t, contents, data)
 		assert.Equal(t, 0, cf.listed(dir))
 	})
+}
+
+// TestRemoteFirstDeleteLastPutThroughServer checks that the directories
+// of a key PUT through the server leave the listing when the key is
+// deleted. The PUT makes them in the VFS, where they stay as virtual
+// entries on a remote which can't have empty directories, unless the
+// DELETE removes them.
+func TestRemoteFirstDeleteLastPutThroughServer(t *testing.T) {
+	fstest.Initialise()
+	exactNames(t)
+	ctx := context.Background()
+	f, err := fs.NewFs(ctx, ":memory:"+random.String(16))
+	require.NoError(t, err)
+	require.False(t, f.Features().CanHaveEmptyDirectories)
+	putTestObject(t, f, "mybucket", "keep")
+	putTestObject(t, f, "mybucket", "a/keep")
+	c := newMinioClient(t, f)
+	for _, key := range []string{"sub/file", "a/b/c/file"} {
+		_, err = c.PutObject(ctx, "mybucket", key, bytes.NewReader([]byte("x")), 1, minio.PutObjectOptions{})
+		require.NoError(t, err)
+		require.NoError(t, c.RemoveObject(ctx, "mybucket", key, minio.RemoveObjectOptions{}))
+	}
+	keys := listKeysWithMinioClient(t, c, "mybucket", minio.ListObjectsOptions{Recursive: true})
+	assert.Equal(t, []string{"a/keep", "keep"}, keys)
+	keys = listKeysWithMinioClient(t, c, "mybucket", minio.ListObjectsOptions{})
+	assert.ElementsMatch(t, []string{"a/", "keep"}, keys)
+}
+
+// exactNames turns off --vfs-case-insensitive and Unicode normalization
+// for the test, as they are on by default on some systems.
+func exactNames(t *testing.T) {
+	ci := fs.GetConfig(context.Background())
+	oldNorm, oldCase := ci.NoUnicodeNormalization, vfscommon.Opt.CaseInsensitive
+	ci.NoUnicodeNormalization, vfscommon.Opt.CaseInsensitive = true, false
+	t.Cleanup(func() { ci.NoUnicodeNormalization, vfscommon.Opt.CaseInsensitive = oldNorm, oldCase })
+}
+
+// TestRemoteFirstMissAsksVFS checks that with --vfs-case-insensitive a
+// key which the remote does not have exactly is still found through
+// the VFS, for HEAD, GET and DELETE.
+func TestRemoteFirstMissAsksVFS(t *testing.T) {
+	fstest.Initialise()
+	exactNames(t)
+	vfscommon.Opt.CaseInsensitive = true
+	ctx := context.Background()
+	f, err := fs.NewFs(ctx, ":memory:"+random.String(16))
+	require.NoError(t, err)
+	putTestObject(t, f, "mybucket", "dir/one")
+	c := newMinioClient(t, f)
+
+	_, err = c.StatObject(ctx, "mybucket", "dir/ONE", minio.StatObjectOptions{})
+	require.NoError(t, err)
+	obj, err := c.GetObject(ctx, "mybucket", "dir/ONE", minio.GetObjectOptions{})
+	require.NoError(t, err)
+	_, err = io.ReadAll(obj)
+	require.NoError(t, err)
+	require.NoError(t, c.RemoveObject(ctx, "mybucket", "dir/ONE", minio.RemoveObjectOptions{}))
+	_, err = f.NewObject(ctx, "mybucket/dir/one")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 }

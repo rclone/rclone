@@ -23,6 +23,7 @@ import (
 	"github.com/ncw/swift/v2"
 	"github.com/rclone/gofakes3"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/filter"
 	fshash "github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/vfs"
@@ -176,6 +177,16 @@ func (t *tenant) getMetaFor(ctx context.Context, fp string, f fs.Info, size int6
 		if dt := modTime.Sub(om.modTime); dt < -window || dt > window {
 			return objectMeta{}, false
 		}
+	}
+	return om, true
+}
+
+// getMetaBySize returns the stored metadata of the object at fp which
+// has the size given, without checking its modification time.
+func (t *tenant) getMetaBySize(fp string, size int64) (om objectMeta, ok bool) {
+	om, ok = t.meta.Get(fp)
+	if !ok || om.dirMarker || om.noDirMarker || om.size != size {
+		return objectMeta{}, false
 	}
 	return om, true
 }
@@ -385,12 +396,14 @@ func (b *s3Backend) HeadObject(ctx context.Context, bucketName, objectName strin
 	if err != nil {
 		return nil, err
 	}
-	if useRemote(_vfs, fp) {
+	if useRemote(ctx, _vfs, fp) {
 		o, err := directObject(ctx, _vfs, fp, objectName)
 		if err != nil {
 			return nil, err
 		}
-		return b.remoteObjectInfo(ctx, _vfs, fp, objectName, o), nil
+		if o != nil {
+			return b.remoteObjectInfo(ctx, _vfs, fp, objectName, o), nil
+		}
 	}
 	node, err := _vfs.Stat(fp)
 	if err != nil {
@@ -467,12 +480,14 @@ func (b *s3Backend) GetObject(ctx context.Context, bucketName, objectName string
 	if err != nil {
 		return nil, err
 	}
-	if useRemote(_vfs, fp) {
+	if useRemote(ctx, _vfs, fp) {
 		o, err := directObject(ctx, _vfs, fp, objectName)
 		if err != nil {
 			return nil, err
 		}
-		return b.openRemoteObject(ctx, _vfs, fp, objectName, o, rangeRequest)
+		if o != nil {
+			return b.openRemoteObject(ctx, _vfs, fp, objectName, o, rangeRequest)
+		}
 	}
 	node, err := _vfs.Stat(fp)
 	if err != nil {
@@ -587,24 +602,43 @@ func remoteObject(ctx context.Context, _vfs *vfs.VFS, fp string, statErr error) 
 //
 // Metadata files made by --vfs-metadata-extension exist only in the
 // VFS.
-func useRemote(_vfs *vfs.VFS, fp string) bool {
+//
+// The VFS also applies the filters to the names it finds. The remote
+// does not, so with filters the VFS must be asked.
+func useRemote(ctx context.Context, _vfs *vfs.VFS, fp string) bool {
 	if _vfs.Opt.CacheMode != vfscommon.CacheModeOff {
 		return false
 	}
 	if ext := _vfs.Opt.MetadataExtension; ext != "" && strings.HasSuffix(fp, ext) {
 		return false
 	}
+	if !filter.GetConfig(ctx).InActive() {
+		return false
+	}
 	return true
+}
+
+// missNeedsVFS returns whether the VFS must look for a name which the
+// remote does not have exactly. With --vfs-case-insensitive the VFS
+// finds a name which differs only in case, and with Unicode
+// normalization one which differs only in its normalization.
+func missNeedsVFS(ctx context.Context, _vfs *vfs.VFS) bool {
+	return _vfs.Opt.CaseInsensitive || !fs.GetConfig(ctx).NoUnicodeNormalization
 }
 
 // directObject reads the object at fp from the remote of _vfs, for the
 // key objectName.
 //
-// It returns gofakes3.KeyNotFound if the remote has no object at fp,
-// which includes fp being a directory.
+// If the remote has no object at fp, which includes fp being a
+// directory, it returns a nil object and no error when the VFS must
+// look for the name (see missNeedsVFS), and gofakes3.KeyNotFound
+// otherwise.
 func directObject(ctx context.Context, _vfs *vfs.VFS, fp, objectName string) (fs.Object, error) {
 	o, err := _vfs.Fs().NewObject(ctx, fp)
 	if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorIsDir) || errors.Is(err, fs.ErrorNotAFile) {
+		if missNeedsVFS(ctx, _vfs) {
+			return nil, nil
+		}
 		return nil, gofakes3.KeyNotFound(objectName)
 	}
 	return o, err
@@ -624,7 +658,17 @@ func (b *s3Backend) remoteObjectInfo(ctx context.Context, _vfs *vfs.VFS, fp, obj
 		Size:     size,
 		Contents: noOpReadCloser{},
 	}
-	if om, ok := b.tenant(ctx).getMetaFor(ctx, fp, _vfs.Fs(), size, modTime); ok {
+	// With --no-modtime the VFS gives a file the modification time of
+	// its directory, and the metadata was stored with that time, so it
+	// can only be matched by size.
+	var om objectMeta
+	var ok bool
+	if _vfs.Opt.NoModTime {
+		om, ok = b.tenant(ctx).getMetaBySize(fp, size)
+	} else {
+		om, ok = b.tenant(ctx).getMetaFor(ctx, fp, _vfs.Fs(), size, modTime)
+	}
+	if ok {
 		maps.Copy(obj.Metadata, om.meta)
 		if om.hash != nil {
 			obj.Hash = om.hash
@@ -961,8 +1005,12 @@ func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName str
 	if err != nil {
 		return err
 	}
-	if useRemote(_vfs, fp) {
-		return b.deleteRemoteObject(ctx, _vfs, t, fp)
+	// A read only VFS refuses the delete below
+	if useRemote(ctx, _vfs, fp) && !_vfs.Opt.ReadOnly {
+		found, err := b.deleteRemoteObject(ctx, _vfs, t, fp)
+		if err != nil || found || !missNeedsVFS(ctx, _vfs) {
+			return err
+		}
 	}
 	// S3 does not report an error when attempting to delete a key that does not exist, so
 	// we need to skip IsNotExist errors.
@@ -979,38 +1027,82 @@ func (b *s3Backend) deleteObject(ctx context.Context, bucketName, objectName str
 // deleteRemoteObject deletes the object at fp on the remote directly, as
 // useRemote allows, and makes the VFS forget it.
 //
-// Deleting a key which does not exist is not an error.
-func (b *s3Backend) deleteRemoteObject(ctx context.Context, _vfs *vfs.VFS, t *tenant, fp string) error {
+// It returns whether the remote had the object. Deleting a key which
+// does not exist is not an error.
+func (b *s3Backend) deleteRemoteObject(ctx context.Context, _vfs *vfs.VFS, t *tenant, fp string) (found bool, err error) {
 	o, err := _vfs.Fs().NewObject(ctx, fp)
 	switch {
 	case err == nil:
+		found = true
 		err = o.Remove(ctx)
 		if errors.Is(err, fs.ErrorObjectNotFound) {
 			err = nil
 		}
 	case errors.Is(err, fs.ErrorObjectNotFound), errors.Is(err, fs.ErrorIsDir), errors.Is(err, fs.ErrorNotAFile):
-		err = nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return found, err
 	}
 	t.removeMeta(fp)
 	b.forgetPath(_vfs, fp)
 
-	// Without empty directories on the remote the directory went with
-	// its last object, so the VFS forgets it rather than listing it to
-	// see whether it is empty. Otherwise empty directories are removed
-	// as the VFS path does.
-	dir := path.Dir(fp)
-	if !strings.ContainsAny(dir, "/\\") {
-		return nil
-	}
-	if _vfs.Fs().Features().CanHaveEmptyDirectories || t.hasDirMarker(dir) {
+	if _vfs.Fs().Features().CanHaveEmptyDirectories {
 		rmdirRecursive(fp, _vfs, t)
-	} else if root, err := _vfs.Root(); err == nil {
-		root.ForgetPath(dir, fs.EntryDirectory)
+		return true, nil
 	}
-	return nil
+	// Without empty directories on the remote a directory went with its
+	// last object. The VFS may still hold it, for example as a virtual
+	// entry made by a PUT through this server, and would list it until
+	// restarted. So remove each parent which the remote no longer has,
+	// asking the remote with one page of its listing rather than letting
+	// the VFS list the whole directory.
+	for dir := path.Dir(fp); strings.ContainsAny(dir, "/\\"); dir = path.Dir(dir) {
+		if t.hasDirMarker(dir) {
+			return true, nil
+		}
+		empty, err := remoteDirEmpty(ctx, _vfs.Fs(), dir)
+		if err != nil || !empty {
+			return true, nil
+		}
+		if err := _vfs.Remove(dir); err != nil && !os.IsNotExist(err) {
+			return true, nil
+		}
+		t.removeMeta(dir)
+	}
+	return true, nil
+}
+
+// errDirNotEmpty stops a listing at its first entry.
+var errDirNotEmpty = errors.New("directory not empty")
+
+// remoteDirEmpty returns whether dir has no entries on the remote f.
+//
+// With a paged listing it reads only the first page. Without one it
+// lists the whole directory.
+func remoteDirEmpty(ctx context.Context, f fs.Fs, dir string) (bool, error) {
+	var err error
+	if listP := f.Features().ListP; listP != nil {
+		err = listP(ctx, dir, func(entries fs.DirEntries) error {
+			if len(entries) > 0 {
+				return errDirNotEmpty
+			}
+			return nil
+		})
+	} else {
+		var entries fs.DirEntries
+		entries, err = f.List(ctx, dir)
+		if err == nil && len(entries) > 0 {
+			err = errDirNotEmpty
+		}
+	}
+	switch {
+	case err == nil, errors.Is(err, fs.ErrorDirNotFound):
+		return true, nil
+	case errors.Is(err, errDirNotEmpty):
+		return false, nil
+	}
+	return false, err
 }
 
 // CreateBucket creates a new bucket.
