@@ -11,13 +11,16 @@ import (
 	"compress/gzip"
 	"context"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	_ "github.com/rclone/rclone/backend/local"
 	_ "github.com/rclone/rclone/backend/memory"
@@ -27,6 +30,7 @@ import (
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/filter"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/fstest"
@@ -781,4 +785,100 @@ func testPathTraversal(t *testing.T, baseURL string) {
 		fstest.NewItem("served-root/inside.txt", "INSIDE", modTime),
 		fstest.NewItem("served-root/dir/inside-dir.txt", "INSIDE DIR", modTime),
 	}, []string{"served-root", "served-root/dir"}, fs.GetModifyWindow(ctx, outside))
+}
+
+// listCountingFs counts the directory listings made on the backend.
+type listCountingFs struct {
+	fs.Fs
+	lists atomic.Int64
+}
+
+func (f *listCountingFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	f.lists.Add(1)
+	return f.Fs.List(ctx, dir)
+}
+
+// startListCountingServer serves n directories, each holding one file, under
+// dir with --dir-cache-time 0.
+func startListCountingServer(t *testing.T, name, dir string, n int) (*listCountingFs, string) {
+	t.Helper()
+	ctx := context.Background()
+	mem, err := fs.NewFs(ctx, ":memory:"+name)
+	require.NoError(t, err)
+	for i := 0; i < n; i++ {
+		remote := fmt.Sprintf("%s/d%03d/f.txt", dir, i)
+		_, err = mem.Put(ctx, strings.NewReader("hello"), object.NewStaticObjectInfo(remote, time.Now(), 5, true, nil, nil))
+		require.NoError(t, err)
+	}
+	f := &listCountingFs{Fs: mem}
+
+	opt := Opt
+	opt.HTTP.ListenAddr = []string{testBindAddress}
+	vfsOpt := vfscommon.Opt
+	vfsOpt.DirCacheTime = 0
+	w, err := newWebDAV(ctx, f, &opt, &vfsOpt, &proxy.Opt)
+	require.NoError(t, err)
+	go func() { require.NoError(t, w.Serve()) }()
+	t.Cleanup(func() { assert.NoError(t, w.Shutdown()) })
+	return f, w.server.URLs()[0]
+}
+
+func propfind(t *testing.T, url, depth, body string) string {
+	t.Helper()
+	req, err := http.NewRequest("PROPFIND", url, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Depth", depth)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusMultiStatus, resp.StatusCode)
+	out, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return string(out)
+}
+
+// A Depth: 1 PROPFIND must not list the backend again for every child.
+func TestPropfindListingsDoNotGrowWithChildren(t *testing.T) {
+	const namedProps = `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop>` +
+		`<d:resourcetype/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>`
+	for _, tc := range []struct {
+		name     string
+		dir      string
+		body     string
+		maxLists int64 // the lookups of the directory itself, which don't depend on the children
+	}{
+		{"allprop", "big", "", 5},
+		{"named props", "big", namedProps, 5},
+		{"nested", "a/b/big", "", 13},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count := func(n int) int64 {
+				f, base := startListCountingServer(t, fmt.Sprintf("%s-%d", strings.ReplaceAll(tc.name, " ", ""), n), tc.dir, n)
+				body := propfind(t, base+tc.dir+"/", "1", tc.body)
+				assert.Equal(t, n+1, strings.Count(body, "<D:response>"))
+				return f.lists.Load()
+			}
+			few, many := count(3), count(30)
+			assert.Equal(t, few, many)
+			assert.LessOrEqual(t, many, tc.maxLists)
+		})
+	}
+}
+
+// With --dir-cache-time 0 a later PROPFIND must see changes made to the
+// backend after an earlier one.
+func TestPropfindListingDoesNotOutliveRequest(t *testing.T) {
+	ctx := context.Background()
+	f, base := startListCountingServer(t, "outlive", "big", 2)
+
+	body := propfind(t, base+"big/", "1", "")
+	assert.Equal(t, 3, strings.Count(body, "<D:response>"))
+	assert.NotContains(t, body, "late")
+
+	_, err := f.Put(ctx, strings.NewReader("hi"), object.NewStaticObjectInfo("big/late/f.txt", time.Now(), 2, true, nil, nil))
+	require.NoError(t, err)
+
+	body = propfind(t, base+"big/", "1", "")
+	assert.Equal(t, 4, strings.Count(body, "<D:response>"))
+	assert.Contains(t, body, "late")
 }
