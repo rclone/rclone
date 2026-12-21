@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -441,7 +442,7 @@ func (d *Dir) addObject(node Node) {
 	d.mu.Lock()
 	leaf := node.Name()
 	d.items[leaf] = node
-	d.norm.add(leaf, node)
+	d.norm.add(leaf)
 	if d.virtual == nil {
 		d.virtual = make(map[string]vState)
 	}
@@ -869,24 +870,23 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 	return f, nil
 }
 
-// normIndex holds the directory entries keyed by normalised name and
-// then by their real name.
+// normIndex holds the real names of the directory entries keyed by
+// their normalised name. The nodes themselves are in d.items.
 type normIndex struct {
 	normUnicode bool
 	normCase    bool
-	items       map[string]map[string]Node
+	items       map[string][]string // normalised name -> real names
 }
 
-// add records node as the entry called leaf. It is a no-op on a nil index.
-func (n *normIndex) add(leaf string, node Node) {
+// add records the entry called leaf. It is a no-op on a nil index.
+func (n *normIndex) add(leaf string) {
 	if n == nil {
 		return
 	}
 	key := operations.ToNormal(leaf, n.normUnicode, n.normCase)
-	if n.items[key] == nil {
-		n.items[key] = make(map[string]Node)
+	if !slices.Contains(n.items[key], leaf) {
+		n.items[key] = append(n.items[key], leaf)
 	}
-	n.items[key][leaf] = node
 }
 
 // del removes the entry called leaf. It is a no-op on a nil index.
@@ -895,26 +895,28 @@ func (n *normIndex) del(leaf string) {
 		return
 	}
 	key := operations.ToNormal(leaf, n.normUnicode, n.normCase)
-	delete(n.items[key], leaf)
-	if len(n.items[key]) == 0 {
+	names := slices.DeleteFunc(n.items[key], func(name string) bool { return name == leaf })
+	if len(names) == 0 {
 		delete(n.items, key)
+	} else {
+		n.items[key] = names
 	}
 }
 
-// _normalizedItems returns the directory entries keyed by their name
-// normalised with ToNormal.
+// _normalizedItems returns the real names of the directory entries
+// keyed by their name normalised with ToNormal.
 //
 // The index is built on first use so looking up a name which isn't
 // in the directory doesn't normalise every entry each time. It is kept
 // up to date as entries are added and deleted and discarded when the
 // directory is re-read. Must be called with d.mu held.
-func (d *Dir) _normalizedItems(normUnicode, normCase bool) map[string]map[string]Node {
+func (d *Dir) _normalizedItems(normUnicode, normCase bool) map[string][]string {
 	if n := d.norm; n != nil && n.normUnicode == normUnicode && n.normCase == normCase {
 		return n.items
 	}
-	d.norm = &normIndex{normUnicode: normUnicode, normCase: normCase, items: make(map[string]map[string]Node, len(d.items))}
-	for name, node := range d.items {
-		d.norm.add(name, node)
+	d.norm = &normIndex{normUnicode: normUnicode, normCase: normCase, items: make(map[string][]string, len(d.items))}
+	for name := range d.items {
+		d.norm.add(name)
 	}
 	return d.norm.items
 }
@@ -955,8 +957,8 @@ func (d *Dir) stat(leaf string) (Node, error) {
 		d.mu.Lock()
 		matches := d._normalizedItems(normUnicode, normCase)[leafNormalized]
 		nMatches := len(matches)
-		for _, node := range matches {
-			item = node
+		for _, name := range matches {
+			item = d.items[name]
 		}
 		d.mu.Unlock()
 		switch nMatches {
