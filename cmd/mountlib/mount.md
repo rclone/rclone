@@ -485,6 +485,11 @@ Since mounting requires the `fusermount` or `fusermount3` program,
 rclone will use the fallback PATH of `/bin:/usr/bin` in this scenario.
 Please ensure that `fusermount`/`fusermount3` is present on this PATH.
 
+If rclone @ runs as a systemd user service on a laptop, it can stop the
+system from suspending. See
+[suspend with mounts running as user services](/install/#linux-suspend)
+for the reason and a unit which works around it.
+
 ### Rclone as Unix mount helper
 
 The core Unix program `/bin/mount` normally takes the `-t FSTYPE` argument
