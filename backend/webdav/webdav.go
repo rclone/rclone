@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os/exec"
 	"path"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -329,6 +330,23 @@ func (srt *safeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 	return srt.rt.RoundTrip(req)
 }
 
+// emptyBodyRoundTripper removes typed nil request bodies before they reach the
+// HTTP transport, which otherwise treats them as unknown-length bodies.
+type emptyBodyRoundTripper struct {
+	rt http.RoundTripper
+}
+
+// RoundTrip sends the request after removing a typed nil body with zero length.
+func (rt emptyBodyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.ContentLength == 0 && req.Body != nil {
+		body := reflect.ValueOf(req.Body)
+		if body.Kind() == reflect.Pointer && body.IsNil() {
+			req.Body = nil
+		}
+	}
+	return rt.rt.RoundTrip(req)
+}
+
 // itemIsDir returns true if the item is a directory
 //
 // When a client sees a resourcetype it doesn't recognize it should
@@ -563,7 +581,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		// Add NTLM layer
 		client.Transport = &safeRoundTripper{
 			fs: f,
-			rt: ntlmssp.Negotiator{RoundTripper: t},
+			rt: ntlmssp.Negotiator{RoundTripper: emptyBodyRoundTripper{rt: t}},
 		}
 	}
 	// Refuse redirects that downgrade HTTPS to plaintext HTTP and
@@ -1124,6 +1142,13 @@ func (f *Fs) _mkdir(ctx context.Context, dirPath string) error {
 	}
 	err := f.pacer.Call(func() (bool, error) {
 		resp, err := f.srv.Call(ctx, &opts)
+		if err == nil && resp != nil && f.opt.Vendor == "sharepoint-ntlm" && resp.StatusCode != http.StatusCreated {
+			err = &api.Error{
+				Status:     resp.Status,
+				StatusCode: resp.StatusCode,
+				Message:    "unexpected successful status for MKCOL",
+			}
+		}
 		return f.shouldRetry(ctx, resp, err)
 	})
 	if apiErr, ok := err.(*api.Error); ok {

@@ -106,6 +106,74 @@ func TestChunkedUploadRetriesOnlyFailedChunk(t *testing.T) {
 	}
 }
 
+func TestSharepointNTLMMkdirDoesNotSendChunkedBody(t *testing.T) {
+	var transferEncodings [][]string
+	var contentLengths []int64
+	var authHeaders []string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "MKCOL" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		transferEncodings = append(transferEncodings, append([]string(nil), r.TransferEncoding...))
+		contentLengths = append(contentLengths, r.ContentLength)
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		if len(authHeaders) == 1 {
+			w.Header().Set("Www-Authenticate", "NTLM")
+			w.WriteHeader(http.StatusUnauthorized)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
+	})
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+	configfile.Install()
+	ctx, _ := fs.AddConfig(context.Background())
+	m := configmap.Simple{
+		"type":   "webdav",
+		"url":    ts.URL,
+		"vendor": "sharepoint-ntlm",
+		"user":   `DOMAIN\\user`,
+		"pass":   obscure.MustObscure("password"),
+	}
+	f, err := webdav.NewFs(ctx, remoteName, "", m)
+	require.NoError(t, err)
+	require.NoError(t, f.Mkdir(ctx, "folder"))
+	require.Len(t, transferEncodings, 2, "MKCOL should be resent during the NTLM handshake")
+	for i := range transferEncodings {
+		assert.Empty(t, transferEncodings[i], "MKCOL request %d must not use transfer encoding", i+1)
+		assert.Equal(t, int64(0), contentLengths[i], "MKCOL request %d must have a known empty body", i+1)
+	}
+	assert.Empty(t, authHeaders[0], "first request should be anonymous")
+	assert.Contains(t, authHeaders[1], "NTLM ", "second request should carry the NTLM negotiate message")
+}
+
+func TestSharepointNTLMMkdirRejectsOKResponse(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "MKCOL" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "<html>MKCOL failed</html>")
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+	configfile.Install()
+	ctx, _ := fs.AddConfig(context.Background())
+	m := configmap.Simple{
+		"type":   "webdav",
+		"url":    ts.URL,
+		"vendor": "sharepoint-ntlm",
+		"user":   `DOMAIN\\user`,
+		"pass":   obscure.MustObscure("password"),
+	}
+	f, err := webdav.NewFs(ctx, remoteName, "", m)
+	require.NoError(t, err)
+	require.Error(t, f.Mkdir(ctx, "folder"), "MKCOL 200 responses must be verified rather than accepted")
+}
+
 var (
 	remoteName = "TestWebDAV"
 	headers    = []string{"X-Potato", "sausage", "X-Rhubarb", "cucumber"}
