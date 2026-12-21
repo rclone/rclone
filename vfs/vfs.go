@@ -23,6 +23,7 @@ package vfs
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -178,19 +179,21 @@ var (
 
 // VFS represents the top level filing system
 type VFS struct {
-	f           fs.Fs
-	ctx         context.Context
-	root        *Dir
-	Opt         vfscommon.Options
-	cache       *vfscache.Cache
-	cancel      context.CancelFunc
-	cancelCache context.CancelFunc
-	usageMu     sync.Mutex
-	usageTime   time.Time
-	usage       *fs.Usage
-	pollMu      sync.Mutex
-	pollChan    chan time.Duration
-	inUse       atomic.Int32 // count of number of opens
+	f               fs.Fs
+	ctx             context.Context
+	root            *Dir
+	Opt             vfscommon.Options
+	cache           *vfscache.Cache
+	cancel          context.CancelFunc
+	cancelCache     context.CancelFunc
+	usageMu         sync.Mutex
+	usageTime       time.Time
+	usage           *fs.Usage
+	usageErrTime    time.Time
+	usageRefreshing bool
+	pollMu          sync.Mutex
+	pollChan        chan time.Duration
+	inUse           atomic.Int32 // count of number of opens
 }
 
 // Keep track of active VFS keyed on fs.ConfigString(f)
@@ -695,50 +698,164 @@ func fillInMissingSizes(total, used, free, unknownFree int64) (newTotal, newUsed
 }
 
 // If the total size isn't known then we will aim for this many bytes free (1 PiB)
-const unknownFreeBytes = 1 << 50
+const (
+	unknownFreeBytes = 1 << 50
+	statfsRetryTime  = time.Minute
+)
 
-// Statfs returns into about the filing system if known
-//
-// The values will be -1 if they aren't known
-//
-// This information is cached for the DirCacheTime interval
-func (vfs *VFS) Statfs() (total, used, free int64) {
-	// defer log.Trace("/", "")("total=%d, used=%d, free=%d", &total, &used, &free)
-	vfs.usageMu.Lock()
-	defer vfs.usageMu.Unlock()
-	total, used, free = -1, -1, -1
-	doAbout := vfs.f.Features().About
-	if (doAbout != nil || vfs.Opt.UsedIsSize) && (vfs.usageTime.IsZero() || time.Since(vfs.usageTime) >= time.Duration(vfs.Opt.DirCacheTime)) {
-		var err error
-		ctx := vfs.ctx
-		if doAbout == nil {
-			vfs.usage = &fs.Usage{}
-		} else {
-			vfs.usage, err = doAbout(ctx)
+// cloneUsage returns a deep copy of u so the cached usage is VFS-owned and
+// never shares memory with the backend's About result.
+func cloneUsage(u *fs.Usage) *fs.Usage {
+	if u == nil {
+		return nil
+	}
+	out := &fs.Usage{}
+	if u.Total != nil {
+		v := *u.Total
+		out.Total = &v
+	}
+	if u.Used != nil {
+		v := *u.Used
+		out.Used = &v
+	}
+	if u.Free != nil {
+		v := *u.Free
+		out.Free = &v
+	}
+	if u.Trashed != nil {
+		v := *u.Trashed
+		out.Trashed = &v
+	}
+	if u.Other != nil {
+		v := *u.Other
+		out.Other = &v
+	}
+	if u.Objects != nil {
+		v := *u.Objects
+		out.Objects = &v
+	}
+	return out
+}
+
+// lookupUsage runs the About and UsedIsSize lookups without holding usageMu.
+func (vfs *VFS) lookupUsage(ctx context.Context, doAbout func(context.Context) (*fs.Usage, error)) (*fs.Usage, error) {
+	var (
+		usage *fs.Usage
+		err   error
+	)
+	if doAbout == nil {
+		usage = &fs.Usage{}
+	} else {
+		usage, err = doAbout(ctx)
+		if err == nil && usage == nil {
+			err = errors.New("nil usage returned")
 		}
-		if vfs.Opt.UsedIsSize {
-			var usedBySizeAlgorithm int64
-			// Algorithm from `rclone size`
-			err = walk.ListR(ctx, vfs.f, "", true, -1, walk.ListObjects, func(entries fs.DirEntries) error {
-				entries.ForObject(func(o fs.Object) {
-					usedBySizeAlgorithm += o.Size()
-				})
-				return nil
-			})
-			vfs.usage.Used = &usedBySizeAlgorithm
-			// if we read a Total size then we should calculate Free from it
-			if vfs.usage.Total != nil {
-				vfs.usage.Free = nil
-			}
-		}
-		vfs.usageTime = time.Now()
-		if err != nil {
-			fs.Errorf(vfs.f, "Statfs failed: %v", err)
-			return
+		if err == nil {
+			usage = cloneUsage(usage)
 		}
 	}
+	if err != nil {
+		return nil, err
+	}
+	if vfs.Opt.UsedIsSize {
+		var usedBySizeAlgorithm int64
+		// Algorithm from `rclone size`
+		err = walk.ListR(ctx, vfs.f, "", true, -1, walk.ListObjects, func(entries fs.DirEntries) error {
+			entries.ForObject(func(o fs.Object) {
+				usedBySizeAlgorithm += o.Size()
+			})
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		usage.Used = &usedBySizeAlgorithm
+		// if we read a Total size then we should calculate Free from it
+		if usage.Total != nil {
+			usage.Free = nil
+		}
+	}
+	return usage, nil
+}
 
-	if u := vfs.usage; u != nil {
+// refreshUsage runs the usage lookup and updates the cached state.
+//
+// It records the outcome under usageMu and logs any error outside the lock. A
+// panic in the lookup is recorded as a failure and re-panicked unchanged.
+func (vfs *VFS) refreshUsage(ctx context.Context, doAbout func(context.Context) (*fs.Usage, error)) {
+	var (
+		usage      *fs.Usage
+		err        error
+		panicValue any
+	)
+	func() {
+		defer func() {
+			panicValue = recover()
+		}()
+		usage, err = vfs.lookupUsage(ctx, doAbout)
+	}()
+
+	var firstFailure bool
+	vfs.usageMu.Lock()
+	vfs.usageRefreshing = false
+	if panicValue != nil {
+		vfs.usageErrTime = time.Now()
+	} else if err != nil {
+		firstFailure = vfs.usageErrTime.IsZero()
+		vfs.usageErrTime = time.Now()
+	} else {
+		vfs.usage = usage
+		vfs.usageTime = time.Now()
+		vfs.usageErrTime = time.Time{}
+	}
+	vfs.usageMu.Unlock()
+
+	if panicValue != nil {
+		panic(panicValue)
+	}
+	if err != nil {
+		if firstFailure {
+			fs.Errorf(vfs.f, "Statfs failed: %v", err)
+		} else {
+			fs.Debugf(vfs.f, "Statfs failed: %v", err)
+		}
+	}
+}
+
+// Statfs returns info about the filing system if known
+//
+// A non-negative DiskSpaceTotalSize overrides total first. Missing values are
+// then derived from the known ones: when total is unknown and free is known,
+// total becomes free + used (using 0 if used is unknown); when total and free
+// are both unknown, free becomes unknownFreeBytes and total becomes
+// unknownFreeBytes plus any known used; when used is unknown it becomes
+// total - free if free is known, otherwise 0; an unknown free becomes
+// total - used, clamped at 0. With UsedIsSize About's used is replaced by the
+// walked size and free is cleared when total is known.
+//
+// Successful lookups are cached for the DirCacheTime interval. A failed lookup
+// keeps any previous result and is retried after statfsRetryTime.
+func (vfs *VFS) Statfs() (total, used, free int64) {
+	// defer log.Trace("/", "")("total=%d, used=%d, free=%d", &total, &used, &free)
+	doAbout := vfs.f.Features().About
+	vfs.usageMu.Lock()
+	stale := vfs.usageTime.IsZero() || time.Since(vfs.usageTime) >= time.Duration(vfs.Opt.DirCacheTime)
+	retryAllowed := vfs.usageErrTime.IsZero() || time.Since(vfs.usageErrTime) >= statfsRetryTime
+	refresh := (doAbout != nil || vfs.Opt.UsedIsSize) && stale && retryAllowed && !vfs.usageRefreshing
+	if refresh {
+		vfs.usageRefreshing = true
+	}
+	u := vfs.usage
+	vfs.usageMu.Unlock()
+	if refresh {
+		vfs.refreshUsage(vfs.ctx, doAbout)
+		vfs.usageMu.Lock()
+		u = vfs.usage
+		vfs.usageMu.Unlock()
+	}
+
+	total, used, free = -1, -1, -1
+	if u != nil {
 		if u.Total != nil {
 			total = *u.Total
 		}
@@ -754,8 +871,7 @@ func (vfs *VFS) Statfs() (total, used, free int64) {
 		total = int64(vfs.Opt.DiskSpaceTotalSize)
 	}
 
-	total, used, free = fillInMissingSizes(total, used, free, unknownFreeBytes)
-	return
+	return fillInMissingSizes(total, used, free, unknownFreeBytes)
 }
 
 // Remove removes the named file or (empty) directory.
