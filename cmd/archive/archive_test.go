@@ -4,6 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/binary"
+	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -191,6 +194,70 @@ func TestArchiveStdout(t *testing.T) {
 	err = list.ArchiveList(ctx, r.Flocal, archiveName, listFile)
 	require.NoError(t, err)
 	assert.Equal(t, 0, len(expected), expected)
+}
+
+func TestArchiveZipLocalHeaders(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+	contents := map[string]string{
+		"a.txt":         "hello\n",
+		"c.txt":         "bye\n",
+		"signature.bin": "before PK\x07\x08 after",
+		"empty.txt":     "",
+		"dir/file.txt":  "nested file",
+	}
+	for name, content := range contents {
+		r.WriteFile(name, content, t1)
+	}
+	require.NoError(t, create.ArchiveCreate(ctx, r.Fremote, "test.zip", r.Flocal, "", ""))
+	obj, err := r.Fremote.NewObject(ctx, "test.zip")
+	require.NoError(t, err)
+	rc, err := obj.Open(ctx)
+	require.NoError(t, err)
+	data, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	require.NoError(t, err)
+	require.Len(t, zr.File, len(contents)+1)
+	var offset int64
+	for _, entry := range zr.File {
+		t.Run(entry.Name, func(t *testing.T) {
+			header := data[offset : offset+30]
+			require.Equal(t, []byte("PK\x03\x04"), header[:4])
+			method := binary.LittleEndian.Uint16(header[8:10])
+			flags := binary.LittleEndian.Uint16(header[6:8])
+			crc := binary.LittleEndian.Uint32(header[14:18])
+			compressed := binary.LittleEndian.Uint32(header[18:22])
+			size := binary.LittleEndian.Uint32(header[22:26])
+			assert.Zero(t, flags&8, "local header must not require a data descriptor")
+			assert.Equal(t, uint32(entry.CompressedSize64), compressed)
+			if entry.FileInfo().IsDir() {
+				assert.Equal(t, uint16(zip.Store), method)
+				assert.Zero(t, crc)
+				assert.Zero(t, size)
+				return
+			}
+			content, found := contents[entry.Name]
+			require.True(t, found)
+			assert.Equal(t, uint16(zip.Deflate), method)
+			assert.Equal(t, crc32.ChecksumIEEE([]byte(content)), crc)
+			assert.Equal(t, uint32(len(content)), size)
+			rc, err := entry.Open()
+			require.NoError(t, err)
+			got, err := io.ReadAll(rc)
+			require.NoError(t, err)
+			require.NoError(t, rc.Close())
+			assert.Equal(t, content, string(got))
+		})
+		start, err := entry.DataOffset()
+		require.NoError(t, err)
+		offset = start + int64(entry.CompressedSize64)
+		if entry.Flags&8 != 0 {
+			offset += 16
+		}
+	}
+	assert.Equal(t, []byte("PK\x01\x02"), data[offset:offset+4], "file data must be followed by the central directory")
 }
 
 func testArchive(t *testing.T) {

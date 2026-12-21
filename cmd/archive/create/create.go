@@ -4,6 +4,7 @@
 package create
 
 import (
+	"archive/zip"
 	"context"
 	"errors"
 	"fmt"
@@ -133,7 +134,7 @@ will make an archive with the contents:
 var (
 	archiveFormats = map[string]archives.CompressedArchive{
 		"zip": archives.CompressedArchive{
-			Archival: archives.Zip{ContinueOnError: true},
+			Archival: zipArchive{Zip: archives.Zip{Compression: zip.Deflate, ContinueOnError: true}},
 		},
 		"tar": archives.CompressedArchive{
 			Archival: archives.Tar{ContinueOnError: true},
