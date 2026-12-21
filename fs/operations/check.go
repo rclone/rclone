@@ -357,7 +357,7 @@ func checkIdenticalDownload(ctx context.Context, src, dst fs.Object) (equal bool
 	if err != nil {
 		return false, fmt.Errorf("failed to open %q: %w", src, err)
 	}
-	tr2 := accounting.Stats(ctx).NewTransfer(dst, nil)
+	tr2 := accounting.Stats(ctx).NewTransfer(src, nil)
 	defer func() {
 		tr2.Done(ctx, nil) // error handling is done by the caller
 	}()
