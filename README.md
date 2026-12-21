@@ -109,6 +109,7 @@ directories to and from different cloud storage providers.
 - ownCloud [:page_facing_up:](https://rclone.org/webdav/#owncloud)
 - pCloud [:page_facing_up:](https://rclone.org/pcloud/)
 - Petabox [:page_facing_up:](https://rclone.org/s3/#petabox)
+- Pethost [:page_facing_up:](https://rclone.org/sftp/#pethost)
 - PikPak [:page_facing_up:](https://rclone.org/pikpak/)
 - Pixeldrain [:page_facing_up:](https://rclone.org/pixeldrain/)
 - premiumize.me [:page_facing_up:](https://rclone.org/premiumizeme/)
