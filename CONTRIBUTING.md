@@ -685,7 +685,10 @@ So when the backend is idle, with no calls in progress:
   the time, make it refer to the state it needs rather than the `Fs`,
   and stop it when the `Fs` is garbage collected with
   `runtime.AddCleanup(f, stop, thing)`, where `thing` must not refer
-  to `f`. See the internxt and box backends for examples.
+  to `f`. See the internxt and box backends for examples. If the work
+  needs most of the `Fs`, it can hold a `weak.Pointer` to the `Fs`
+  instead, and do nothing once the `Fs` has gone. See the seafile
+  backend.
 - **Don't** rely on `Shutdown` to stop background work: a backend may
   never be shut down before rclone exits.
 
