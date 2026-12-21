@@ -21,5 +21,6 @@ func TestIntegration(t *testing.T) {
 		UnimplementableObjectMethods:    []string{"MimeType", "ID", "GetTier", "SetTier", "Metadata", "SetMetadata"},
 		UnimplementableDirectoryMethods: []string{"Metadata", "SetMetadata", "SetModTime"},
 		SkipInvalidUTF8:                 true, // invalid UTF-8 confuses the cache
+		SkipGarbageCollected:            true, // goroutines started by NewFs keep the Fs alive
 	})
 }

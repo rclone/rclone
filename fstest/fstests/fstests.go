@@ -343,6 +343,7 @@ type Opt struct {
 	SkipDirectoryCheckWrap          bool     // if set skip DirectoryCheckWrap
 	SkipInvalidUTF8                 bool     // if set skip invalid UTF-8 checks
 	SkipLeadingDot                  bool     // if set skip leading dot checks
+	SkipGarbageCollected            bool     // if set skip FsIsGarbageCollected
 	QuickTestOK                     bool     // if set, run this test with make quicktest
 }
 
@@ -712,6 +713,9 @@ func Run(t *testing.T, opt *Opt) {
 		// goroutine, timer or global registration, keeps it alive.
 		t.Run("FsIsGarbageCollected", func(t *testing.T) {
 			skipIfNotOk(t)
+			if opt.SkipGarbageCollected {
+				t.Skip("skipping as SkipGarbageCollected is set")
+			}
 			// Connection pools refer to the backend until their idle
 			// timeout, so shorten it. Check with an idle timeout of 0
 			// too, as then nothing drains the pool.
