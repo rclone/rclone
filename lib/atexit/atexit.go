@@ -14,13 +14,18 @@ import (
 )
 
 var (
-	fns          = make(map[FnHandle]bool)
-	fnsMutex     sync.Mutex
-	exitChan     chan os.Signal
-	exitOnce     sync.Once
-	registerOnce sync.Once
-	signalled    atomic.Int32
-	runCalled    atomic.Int32
+	fns             = make(map[FnHandle]bool)
+	fnsMutex        sync.Mutex
+	exitChan        chan os.Signal
+	exitOnce        sync.Once
+	registerOnce    sync.Once
+	signalled       atomic.Int32
+	runCalled       atomic.Int32
+	gracefulFns     = make(map[FnHandle]bool)
+	gracefulMu      sync.Mutex
+	gracefulChan    chan os.Signal
+	gracefulOnce    sync.Once
+	gracefulStopped atomic.Bool
 )
 
 // FnHandle is the type of the handle returned by function `Register`
@@ -89,6 +94,78 @@ func IgnoreSignals() {
 		close(exitChan)
 		exitChan = nil
 	}
+	gracefulOnce.Do(func() {})
+	gracefulMu.Lock()
+	if gracefulChan != nil {
+		signal.Stop(gracefulChan)
+		close(gracefulChan)
+		gracefulChan = nil
+	}
+	gracefulMu.Unlock()
+}
+
+// StartGracefulSignalHandler starts listening for graceful stop signals (SIGUSR1 on Unix).
+func StartGracefulSignalHandler() {
+	if running() || len(gracefulSignals) == 0 {
+		return
+	}
+	gracefulOnce.Do(func() {
+		ch := make(chan os.Signal, 1)
+		gracefulMu.Lock()
+		gracefulChan = ch
+		gracefulMu.Unlock()
+		signal.Notify(ch, gracefulSignals...)
+		go func() {
+			for sig := range ch {
+				fs.Infof(nil, "Signal received: %s - requesting graceful stop", sig)
+				GracefulStop()
+			}
+		}()
+	})
+}
+
+// RegisterGraceful registers a function to be called when a graceful stop is requested.
+// Returns a handle which can be passed to UnregisterGraceful.
+func RegisterGraceful(fn func()) FnHandle {
+	StartGracefulSignalHandler()
+	gracefulMu.Lock()
+	gracefulFns[&fn] = true
+	gracefulMu.Unlock()
+	return &fn
+}
+
+// UnregisterGraceful unregisters a function previously registered with RegisterGraceful.
+func UnregisterGraceful(handle FnHandle) {
+	if handle == nil {
+		return
+	}
+	gracefulMu.Lock()
+	delete(gracefulFns, handle)
+	gracefulMu.Unlock()
+}
+
+// GracefulStop marks a graceful stop as requested and invokes all registered handlers.
+func GracefulStop() {
+	gracefulStopped.Store(true)
+	gracefulMu.Lock()
+	snapshot := make([]func(), 0, len(gracefulFns))
+	for fnHandle := range gracefulFns {
+		snapshot = append(snapshot, *fnHandle)
+	}
+	gracefulMu.Unlock()
+	for _, fn := range snapshot {
+		fn()
+	}
+}
+
+// GracefulStopped reports whether a graceful stop has been requested.
+func GracefulStopped() bool {
+	return gracefulStopped.Load()
+}
+
+// ResetGraceful resets the graceful stop flag. Intended for use in tests.
+func ResetGraceful() {
+	gracefulStopped.Store(false)
 }
 
 // Run all the at exit functions if they haven't been run already
