@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -750,16 +751,38 @@ func init() {
 	globalConfig.LogLevel = InitialLogLevel()
 }
 
-// LogReload is written by fs/log to set variables which should really
-// be there but we can't move due to them being visible here in the rc.
-var LogReload = func(*ConfigInfo) error { return nil }
+// The functions Reload calls, added by AddReloadHook
+var (
+	reloadHooksMu sync.Mutex
+	reloadHooks   []func(*ConfigInfo) error
+)
+
+// AddReloadHook adds fn to the functions Reload calls, in the order
+// added, to apply a changed config to state kept outside it, such as
+// the log level or a rate limiter. It is usually called from init.
+//
+// fn may be called again with the previous config to undo a change
+// which failed, so it should apply whatever config it is given.
+func AddReloadHook(fn func(*ConfigInfo) error) {
+	reloadHooksMu.Lock()
+	defer reloadHooksMu.Unlock()
+	reloadHooks = append(reloadHooks, fn)
+}
 
 // Reload assumes the config has been edited and does what is necessary to make it live
 func (ci *ConfigInfo) Reload(ctx context.Context) error {
 	if err := ci.Check(); err != nil {
 		return err
 	}
-	return LogReload(ci)
+	reloadHooksMu.Lock()
+	hooks := slices.Clone(reloadHooks)
+	reloadHooksMu.Unlock()
+	for _, hook := range hooks {
+		if err := hook(ci); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CheckRC returns an error if ci, set by an rc call starting from

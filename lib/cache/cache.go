@@ -14,6 +14,7 @@ type Cache struct {
 	mu             sync.Mutex
 	cache          map[string]*cacheEntry
 	expireRunning  bool
+	expireTimer    *time.Timer   // runs cacheExpire if expireRunning
 	expireDuration time.Duration // expire the cache entry when it is older than this
 	expireInterval time.Duration // interval to run the cache expire
 	finalize       func(value any)
@@ -35,6 +36,8 @@ func New() *Cache {
 //
 // If it is less than or equal to 0 then things are never cached
 func (c *Cache) SetExpireDuration(d time.Duration) *Cache {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.expireDuration = d
 	return c
 }
@@ -51,7 +54,17 @@ func (c *Cache) SetExpireInterval(d time.Duration) *Cache {
 	if d <= 0 {
 		d = 100 * 365 * 24 * time.Hour
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if d == c.expireInterval {
+		return c
+	}
 	c.expireInterval = d
+	// Restart a waiting expiry with the new interval. If Stop fails
+	// cacheExpire is running and will use the new interval.
+	if c.expireRunning && c.expireTimer.Stop() {
+		c.expireTimer = time.AfterFunc(c.expireInterval, c.cacheExpire)
+	}
 	return c
 }
 
@@ -74,7 +87,7 @@ type CreateFunc func(key string) (value any, ok bool, error error)
 func (c *Cache) used(entry *cacheEntry) {
 	entry.lastUsed = time.Now()
 	if !c.expireRunning {
-		time.AfterFunc(c.expireInterval, c.cacheExpire)
+		c.expireTimer = time.AfterFunc(c.expireInterval, c.cacheExpire)
 		c.expireRunning = true
 	}
 }
@@ -251,7 +264,7 @@ func (c *Cache) cacheExpire() {
 		}
 	}
 	if len(c.cache) != 0 {
-		time.AfterFunc(c.expireInterval, c.cacheExpire)
+		c.expireTimer = time.AfterFunc(c.expireInterval, c.cacheExpire)
 		c.expireRunning = true
 	} else {
 		c.expireRunning = false
