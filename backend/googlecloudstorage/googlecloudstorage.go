@@ -563,18 +563,19 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			return nil, fmt.Errorf("failed configuring Google Cloud Storage Service Account: %w", err)
 		}
 	} else if opt.EnvAuth {
-		oAuthClient, err = google.DefaultClient(ctx, storage.DevstorageFullControlScope)
+		oAuthClient, err = google.DefaultClient(oauthutil.Context(ctx, fshttp.NewClient(ctx)), storage.DevstorageFullControlScope)
 		if err != nil {
 			return nil, fmt.Errorf("failed to configure Google Cloud Storage: %w", err)
 		}
 	} else if opt.AccessToken != "" {
 		ts := oauth2.Token{AccessToken: opt.AccessToken}
-		oAuthClient = oauth2.NewClient(ctx, oauth2.StaticTokenSource(&ts))
+		oAuthClient = oauth2.NewClient(oauthutil.Context(ctx, fshttp.NewClient(ctx)), oauth2.StaticTokenSource(&ts))
 	} else {
 		oAuthClient, _, err = oauthutil.NewClient(ctx, name, m, storageConfig)
 		if err != nil {
-			ctx := context.Background()
-			oAuthClient, err = google.DefaultClient(ctx, storage.DevstorageFullControlScope)
+			// The token source keeps this context for later token
+			// fetches, so it must outlive the ctx passed to NewFs.
+			oAuthClient, err = google.DefaultClient(oauthutil.Context(context.Background(), fshttp.NewClient(ctx)), storage.DevstorageFullControlScope)
 			if err != nil {
 				return nil, fmt.Errorf("failed to configure Google Cloud Storage: %w", err)
 			}
