@@ -872,6 +872,9 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 
 // normIndex holds the real names of the directory entries keyed by
 // their normalised name. The nodes themselves are in d.items.
+//
+// Names which normalisation leaves unchanged are left out: stat finds
+// those by looking up the normalised name in d.items directly.
 type normIndex struct {
 	normUnicode bool
 	normCase    bool
@@ -884,6 +887,9 @@ func (n *normIndex) add(leaf string) {
 		return
 	}
 	key := operations.ToNormal(leaf, n.normUnicode, n.normCase)
+	if key == leaf {
+		return
+	}
 	if !slices.Contains(n.items[key], leaf) {
 		n.items[key] = append(n.items[key], leaf)
 	}
@@ -895,6 +901,9 @@ func (n *normIndex) del(leaf string) {
 		return
 	}
 	key := operations.ToNormal(leaf, n.normUnicode, n.normCase)
+	if key == leaf {
+		return
+	}
 	names := slices.DeleteFunc(n.items[key], func(name string) bool { return name == leaf })
 	if len(names) == 0 {
 		delete(n.items, key)
@@ -914,11 +923,20 @@ func (d *Dir) _normalizedItems(normUnicode, normCase bool) map[string][]string {
 	if n := d.norm; n != nil && n.normUnicode == normUnicode && n.normCase == normCase {
 		return n.items
 	}
-	d.norm = &normIndex{normUnicode: normUnicode, normCase: normCase, items: make(map[string][]string, len(d.items))}
+	// Size the map for the names normalisation changes, which may be none
+	type entry struct{ key, name string }
+	var entries []entry
 	for name := range d.items {
-		d.norm.add(name)
+		if key := operations.ToNormal(name, normUnicode, normCase); key != name {
+			entries = append(entries, entry{key, name})
+		}
 	}
-	return d.norm.items
+	n := &normIndex{normUnicode: normUnicode, normCase: normCase, items: make(map[string][]string, len(entries))}
+	for _, e := range entries {
+		n.items[e.key] = append(n.items[e.key], e.name)
+	}
+	d.norm = n
+	return n.items
 }
 
 // stat a single item in the directory
@@ -959,6 +977,12 @@ func (d *Dir) stat(leaf string) (Node, error) {
 		nMatches := len(matches)
 		for _, name := range matches {
 			item = d.items[name]
+		}
+		// An entry whose name is already normal isn't in the index. Like
+		// the indexed names it matches only if it normalises to leafNormalized.
+		if node, found := d.items[leafNormalized]; found && operations.ToNormal(leafNormalized, normUnicode, normCase) == leafNormalized {
+			nMatches++
+			item = node
 		}
 		d.mu.Unlock()
 		switch nMatches {

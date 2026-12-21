@@ -984,6 +984,18 @@ func TestDirStatNormalizedIndex(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "duplicate filename")
 
+	// A name normalisation leaves unchanged isn't in the index, but
+	// still counts towards a duplicate
+	dir.AddVirtual("same.txt", 1, false)
+	dir.AddVirtual("SAME.txt", 1, false)
+	_, err = stat("Same.txt")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "duplicate filename")
+	dir.DelVirtual("SAME.txt")
+	node, err = stat("Same.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "same.txt", node.Name())
+
 	// Entries replaced by re-reading the directory are found
 	dir.mu.Lock()
 	err = dir._readDirFromEntries(fs.DirEntries{object.NewMemoryObject("Read.txt", t1, []byte("x"))}, nil, time.Now())
