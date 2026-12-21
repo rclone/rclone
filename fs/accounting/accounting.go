@@ -61,6 +61,43 @@ func Start(ctx context.Context) {
 	}
 }
 
+type listErrorKey struct{}
+
+// listErrorRecorder counts listing errors noted with RecordListError.
+type listErrorRecorder struct {
+	mu sync.Mutex
+	n  int
+}
+
+// WithListErrors returns a context on which RecordListError notes listing
+// failures, and a function that reports whether any were noted.
+//
+// A backend may count a listing error and return no entries so the walk
+// can continue. The returned function tells that apart from an empty directory.
+func WithListErrors(ctx context.Context) (context.Context, func() bool) {
+	rec := &listErrorRecorder{}
+	ctx = context.WithValue(ctx, listErrorKey{}, rec)
+	return ctx, func() bool {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		return rec.n > 0
+	}
+}
+
+// RecordListError counts err in the stats. If ctx came from WithListErrors,
+// the error is noted there as well.
+func RecordListError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if rec, ok := ctx.Value(listErrorKey{}).(*listErrorRecorder); ok {
+		rec.mu.Lock()
+		rec.n++
+		rec.mu.Unlock()
+	}
+	return Stats(ctx).Error(err)
+}
+
 // Account limits and accounts for one transfer
 type Account struct {
 	stats *StatsInfo
