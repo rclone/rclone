@@ -2,10 +2,12 @@ package webdav
 
 /*
    Chunked upload based on the tus protocol for ownCloud Infinite Scale
+   and OpenCloud
    See https://tus.io/protocols/resumable-upload
 */
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -19,7 +21,7 @@ import (
 
 func (o *Object) updateViaTus(ctx context.Context, in io.Reader, contentType string, src fs.ObjectInfo, options ...fs.OpenOption) (err error) {
 
-	fn := filepath.Base(src.Remote())
+	fn := filepath.Base(o.Remote())
 	metadata := map[string]string{
 		"filename": fn,
 		"mtime":    strconv.FormatInt(src.ModTime(ctx).Unix(), 10),
@@ -30,7 +32,10 @@ func (o *Object) updateViaTus(ctx context.Context, in io.Reader, contentType str
 	fingerprint := ""
 
 	// create an upload from a file.
-	upload := NewUpload(in, src.Size(), metadata, fingerprint)
+	upload, err := NewUpload(in, src.Size(), metadata, fingerprint)
+	if err != nil {
+		return err
+	}
 
 	// create the uploader.
 	uploader, err := o.CreateUploader(ctx, upload, options...)
@@ -72,7 +77,16 @@ func (o *Object) CreateUploader(ctx context.Context, u *Upload, options ...fs.Op
 	//		return nil, ErrFingerprintNotSet
 	//	}
 
-	l := int64(0)
+	// Send the first chunk with the creation request (tus
+	// creation-with-upload), which saves a round trip.
+	first := make([]byte, min(max(u.size, 0), int64(o.fs.opt.ChunkSize)))
+	if _, err := u.stream.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	if _, err := io.ReadFull(u.stream, first); err != nil {
+		return nil, fmt.Errorf("reading first chunk failed: %w", err)
+	}
+	l := int64(len(first))
 	p := o.filePath()
 	// cut the filename off
 	dir, _ := filepath.Split(p)
@@ -86,7 +100,8 @@ func (o *Object) CreateUploader(ctx context.Context, u *Upload, options ...fs.Op
 		NoResponse:    true,
 		RootURL:       o.fs.endpointURL,
 		ContentLength: &l,
-		ExtraHeaders:  o.extraHeaders(ctx, o),
+		ContentType:   "application/offset+octet-stream",
+		ExtraHeaders:  map[string]string{},
 		Options:       options,
 	}
 	opts.ExtraHeaders["Upload-Length"] = strconv.FormatInt(u.size, 10)
@@ -95,18 +110,26 @@ func (o *Object) CreateUploader(ctx context.Context, u *Upload, options ...fs.Op
 	// opts.ExtraHeaders["mtime"] = strconv.FormatInt(src.ModTime(ctx).Unix(), 10)
 
 	var tusLocation string
+	var offset int64
 	// rclone http call
 	err := o.fs.pacer.CallNoRetry(func() (bool, error) {
 		var retry bool
+		opts.Body = bytes.NewReader(first)
 		res, err := o.fs.srv.Call(ctx, &opts)
 		retry, tusLocation, err = o.fs.getTusLocationOrRetry(ctx, res, err)
+		if err == nil && tusLocation != "" {
+			// Upload-Offset says how much of the body the server kept;
+			// without it the upload starts from 0.
+			offset, _ = strconv.ParseInt(res.Header.Get("Upload-Offset"), 10, 64)
+		}
 		return retry, err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("making upload directory failed: %w", err)
 	}
 
-	uploader := NewUploader(o.fs, tusLocation, u, 0)
+	u.updateProgress(offset)
+	uploader := NewUploader(o.fs, tusLocation, u, offset)
 
 	return uploader, nil
 }
