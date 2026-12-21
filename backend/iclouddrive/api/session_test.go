@@ -150,3 +150,55 @@ func TestExtractHeadersDeletesEmptyCookies(t *testing.T) {
 	assert.Equal(t, "keep", s.Cookies[0].Name)
 	assert.Equal(t, "keep=value", s.GetCookieString())
 }
+
+func TestSRPCompleteRecordsManagedAuthType(t *testing.T) {
+	s := NewSession()
+	s.srv = rest.NewClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		assert.Equal(t, "/appleauth/auth/signin/complete", req.URL.Path)
+		return &http.Response{StatusCode: http.StatusConflict, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"authType":"managed"}`)), Request: req}, nil
+	})})
+	require.NoError(t, s.authSRPComplete(context.Background(), "user", "m1", "m2", "c"))
+	assert.True(t, s.Requires2FA())
+	assert.True(t, s.IsManagedAccount())
+}
+
+func TestValidateManagedCode(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		grantCode string
+		wantPaths []string
+		wantErr   bool
+	}{
+		{"accepted", "grant", []string{"/appleauth/auth/verify/managed", "/appleauth/auth/2sv/trust", "/setup/ws/1/accountLogin"}, false},
+		{"no grant code", "", []string{"/appleauth/auth/verify/managed"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var paths []string
+			var sent map[string]any
+			s := NewSession()
+			s.AuthType = "managed"
+			s.srv = rest.NewClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				paths = append(paths, req.URL.Path)
+				header := http.Header{"Content-Type": {"application/json"}}
+				body := "{}"
+				if req.URL.Path == "/appleauth/auth/verify/managed" {
+					require.NoError(t, json.NewDecoder(req.Body).Decode(&sent))
+					if tc.grantCode != "" {
+						header.Set("X-Apple-OAuth-Grant-Code", tc.grantCode)
+					}
+					body = `{"suppressResend":false}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})})
+			err := s.Validate2FACode(context.Background(), "123456")
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantPaths, paths)
+			assert.Equal(t, map[string]any{"code": "123456"}, sent)
+		})
+	}
+}
