@@ -477,9 +477,44 @@ func (fsys *FS) Utimens(path string, tmsp []fuse.Timespec) (errc int) {
 }
 
 // Mknod creates a file node.
+//
+// OpenBSD's FUSE implementation creates regular files via Mknod rather than
+// Create. On OpenBSD we support regular-file creation by delegating to
+// CreateEx and Release; other platforms return -ENOSYS as before.
 func (fsys *FS) Mknod(path string, mode uint32, dev uint64) (errc int) {
 	defer log.Trace(path, "mode=0x%X, dev=0x%X", mode, dev)("errc=%d", &errc)
-	return -fuse.ENOSYS
+	if runtime.GOOS != "openbsd" {
+		return -fuse.ENOSYS
+	}
+	return fsys.mknodRegularFile(path, mode)
+}
+
+func (fsys *FS) mknodRegularFile(path string, mode uint32) (errc int) {
+	defer func() {
+		if errc == -fuse.ENOSYS {
+			errc = -fuse.EOPNOTSUPP
+		}
+	}()
+
+	if mode&fuse.S_IFMT != fuse.S_IFREG {
+		return -fuse.EOPNOTSUPP
+	}
+
+	_, errc = fsys.lookupNode(path)
+	if errc == 0 {
+		return -fuse.EEXIST
+	}
+	if errc != -fuse.ENOENT {
+		return errc
+	}
+
+	fi := fuse.FileInfo_t{
+		Flags: fuse.O_WRONLY | fuse.O_CREAT | fuse.O_EXCL,
+	}
+	if errc = fsys.CreateEx(path, mode, &fi); errc != 0 {
+		return errc
+	}
+	return fsys.Release(path, fi.Fh)
 }
 
 // Fsync synchronizes file contents.
