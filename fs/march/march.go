@@ -152,7 +152,11 @@ func (m *March) makeListDir(ctx context.Context, f fs.Fs, includeAll bool, keyFn
 		mu.Lock()
 		if !started {
 			dirCtx := filter.SetUseFilter(ctx, f.Features().FilterAware && !includeAll) // make filter-aware backends constrain List
-			dirs, dirsErr = walk.NewDirTree(dirCtx, f, m.Dir, includeAll, ci.MaxDepth)
+			maxDepth := ci.MaxDepth
+			if maxDepth == 0 {
+				maxDepth = 1
+			}
+			dirs, dirsErr = walk.NewDirTree(dirCtx, f, m.Dir, includeAll, maxDepth)
 			started = true
 		}
 		if dirsErr != nil {

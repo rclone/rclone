@@ -1556,7 +1556,7 @@ func Rmdirs(ctx context.Context, f fs.Fs, dir string, leaveRoot bool) error {
 	ci := fs.GetConfig(ctx)
 	fi := filter.GetConfig(ctx)
 	dirEmpty := make(map[string]bool)
-	dirEmpty[dir] = !leaveRoot
+	dirEmpty[dir] = !leaveRoot && ci.MaxDepth != 0
 	err := walk.Walk(ctx, f, dir, false, ci.MaxDepth, func(dirPath string, entries fs.DirEntries, err error) error {
 		if err != nil {
 			err = fs.CountError(ctx, err)
