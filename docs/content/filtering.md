@@ -399,7 +399,7 @@ processed in.
 `--exclude` has no effect when combined with `--files-from`,
 `--files-from-raw` or `--files-from0` flags.
 
-E.g. `rclone ls remote: --exclude *.bak` excludes all .bak files
+E.g. `rclone ls remote: --exclude "*.bak"` excludes all .bak files
 from listing.
 
 E.g. `rclone size remote: --exclude "/dir/**"` returns the total size of
@@ -745,10 +745,13 @@ E.g. `--include "zaphod.txt"` does not match a file `Zaphod.txt`. With
 
 ## Quoting shell metacharacters
 
-Rclone commands with filter patterns containing shell metacharacters may
-not as work as expected in your shell and may require quoting.
+Quote filter patterns so the shell passes them to rclone unchanged.
+For example, if the current directory contains one file named `local.bak`,
+Bash expands an unquoted `--exclude *.bak` to `--exclude local.bak`.
+Other `.bak` files on the remote then pass through the filter. With several
+matching files, rclone can receive extra arguments and reject the command.
 
-E.g. linux, OSX (`*` metacharacter)
+These forms all pass the pattern `*.jpg` to rclone in Bash.
 
 - `--include \*.jpg`
 - `--include '*.jpg'`
