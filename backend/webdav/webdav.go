@@ -1066,6 +1066,10 @@ func (f *Fs) createObject(remote string, modTime time.Time, size int64) (o *Obje
 // The new object may have been created if an error is returned
 func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
 	o := f.createObject(src.Remote(), src.ModTime(ctx), src.Size())
+	// Use existing metadata to protect the object from failed uploads.
+	if existing, err := f.newObjectWithInfo(ctx, src.Remote(), nil); err == nil {
+		o = existing.(*Object)
+	}
 	return o, o.Update(ctx, in, src, options...)
 }
 
@@ -1805,8 +1809,10 @@ func (o *Object) updateSimple(ctx context.Context, body io.Reader, getBody func(
 		// haven't been able to think of a better method to find out if the server has
 		// finished - ncw
 		time.Sleep(1 * time.Second)
-		// Remove failed upload
-		_ = o.Remove(ctx)
+		// Deleting the path after a failed update would also delete the previous object.
+		if !o.hasMetaData {
+			_ = o.Remove(ctx)
+		}
 		return err
 	}
 	return nil
