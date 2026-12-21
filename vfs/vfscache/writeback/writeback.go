@@ -68,6 +68,7 @@ type writeBackItem struct {
 	index     int                // index into the priority queue for update
 	expiry    time.Time          // When this expires we will write it back
 	uploading bool               // True if item is being processed by upload() method
+	removing  bool               // True while remote deletion owns cancellation and retry
 	onHeap    bool               // true if this item is on the items heap
 	cancel    context.CancelFunc // To cancel the upload with
 	done      chan struct{}      // closed when the cancellation completes
@@ -309,6 +310,45 @@ func (wb *WriteBack) Remove(id Handle) (found bool) {
 	return wb._remove(id)
 }
 
+// RemoveIf cancels queued writeback while removeFn removes the remote file.
+// A failed removal returns the pending upload to the queue.
+func (wb *WriteBack) RemoveIf(id Handle, removeFn func() error) error {
+	wb.mu.Lock()
+	wbItem := wb.lookup[id]
+	restore := false
+	if wbItem != nil {
+		wbItem.removing = true
+		if wbItem.uploading {
+			wb._cancelUpload(wbItem)
+		}
+		// Cancellation can finish a successful upload, which removes its
+		// lookup entry. Only an upload that still needs writing is restored.
+		restore = wb.lookup[id] == wbItem
+		wb._removeItem(wbItem)
+		if restore {
+			wb._delItem(wbItem)
+		}
+		wb._resetTimer()
+	}
+	wb.mu.Unlock()
+
+	// Remote deletion may block. Other files must remain free to upload,
+	// and the callback must see the object produced by a completed upload.
+	err := removeFn()
+	if err != nil && restore {
+		wb.mu.Lock()
+		if wb.lookup[id] == nil {
+			wbItem.removing = false
+			wb._addItem(wbItem)
+			wb._pushItem(wbItem)
+			wb.items._update(wbItem, wb._newExpiry())
+			wb._resetTimer()
+		}
+		wb.mu.Unlock()
+	}
+	return err
+}
+
 // Rename should be called when a file might be uploading and it gains
 // a new name. This will cancel the upload and put it back in the
 // queue.
@@ -375,9 +415,12 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 		} else {
 			fs.Errorf(wbItem.name, "vfs cache: failed to upload try #%d, will retry in %v: %v", wbItem.tries, wbItem.delay, err)
 		}
-		// push the item back on the queue for retry
-		wb._pushItem(wbItem)
-		wb.items._update(wbItem, time.Now().Add(wbItem.delay))
+		// Removal owns the retry until remote deletion finishes. Otherwise a
+		// zero-delay retry could start before cancellation regains wb.mu.
+		if !wbItem.removing {
+			wb._pushItem(wbItem)
+			wb.items._update(wbItem, time.Now().Add(wbItem.delay))
+		}
 	} else {
 		fs.Infof(wbItem.name, "vfs cache: upload succeeded try #%d", wbItem.tries)
 		// show that we are done with the item

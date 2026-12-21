@@ -782,3 +782,86 @@ func TestWriteBackCancelUpload(t *testing.T) {
 	checkInLookup(t, wb, wbItem)
 	assert.True(t, pi.cancelled)
 }
+
+func TestWriteBackRemoveIf(t *testing.T) {
+	for _, uploading := range []bool{false, true} {
+		for _, fail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("uploading=%v/fail=%v", uploading, fail), func(t *testing.T) {
+				wb, cancel := newTestWriteBack(t)
+				defer cancel()
+				pi := newPutItem(t)
+				id := wb.Add(0, "one", 10, true, pi.put)
+				wb.mu.Lock()
+				wbItem := wb.lookup[id]
+				wb.mu.Unlock()
+				if uploading {
+					<-pi.started
+				}
+				deleteErr := errors.New("delete failed")
+				err := wb.RemoveIf(id, func() error {
+					checkNotOnHeap(t, wb, wbItem)
+					checkNotInLookup(t, wb, wbItem)
+					if uploading {
+						assert.True(t, pi.cancelled)
+					}
+					if fail {
+						return deleteErr
+					}
+					return nil
+				})
+				if fail {
+					require.ErrorIs(t, err, deleteErr)
+					checkOnHeap(t, wb, wbItem)
+					checkInLookup(t, wb, wbItem)
+					<-pi.started
+					pi.finish(nil)
+					waitUntilNoTransfers(t, wb)
+				} else {
+					require.NoError(t, err)
+				}
+				checkNotOnHeap(t, wb, wbItem)
+				checkNotInLookup(t, wb, wbItem)
+			})
+		}
+	}
+}
+
+func TestWriteBackRemoveIfUploadCompletes(t *testing.T) {
+	wb, cancel := newTestWriteBack(t)
+	defer cancel()
+	started := make(chan struct{})
+	completed := false
+	id := wb.Add(0, "one", 10, true, func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		// A backend may finish successfully despite cancellation. The
+		// removal callback must then see the newly stored object.
+		completed = true
+		return nil
+	})
+	<-started
+	deleteErr := errors.New("delete failed")
+	require.ErrorIs(t, wb.RemoveIf(id, func() error {
+		assert.True(t, completed)
+		return deleteErr
+	}), deleteErr)
+	assert.Empty(t, wb.Queue())
+}
+
+func TestWriteBackRemoveIfImmediateRetry(t *testing.T) {
+	for range 100 {
+		wb, cancel := newTestWriteBack(t)
+		wb.opt.WriteBack = 0
+		pi := newPutItem(t)
+		id := wb.Add(0, "one", 10, true, pi.put)
+		<-pi.started
+		err := wb.RemoveIf(id, func() error {
+			uploading, queued := wb.Stats()
+			assert.Zero(t, uploading, "cancelled upload restarted during removal")
+			assert.Zero(t, queued)
+			return nil
+		})
+		cancel()
+		require.NoError(t, err)
+	}
+}
