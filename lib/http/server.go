@@ -466,7 +466,7 @@ func (s *Server) initAuth() {
 	if altUsernameEnabled {
 		s.usingAuth = true
 		if s.auth.UserFromHeader != "" {
-			s.mux.Use(MiddlewareAuthGetUserFromHeader(s.auth.UserFromHeader))
+			s.mux.Use(MiddlewareAuthGetUserFromHeaderValue(s.auth.UserFromHeader, s.auth.UserFromHeaderValue))
 		} else if s.tlsConfig != nil && s.tlsConfig.ClientAuth != tls.NoClientCert {
 			s.mux.Use(MiddlewareAuthCertificateUser())
 		} else {
