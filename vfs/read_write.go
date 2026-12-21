@@ -98,6 +98,10 @@ func (fh *RWFileHandle) openPending() (err error) {
 	fh.file.muRW.Lock()
 	defer fh.file.muRW.Unlock()
 
+	if fh.file.isRemoved() {
+		return ENOENT
+	}
+
 	o := fh.file.getObject()
 	err = fh.item.Open(o)
 	if err != nil {
@@ -261,6 +265,11 @@ func (fh *RWFileHandle) _readAt(b []byte, off int64, release bool) (n int, err e
 	}
 	if fh.writeOnly() {
 		return n, EBADF
+	}
+	// An unuploaded file loses its cached size on removal. Report the
+	// deferred open failure before treating that missing size as EOF.
+	if !fh.opened && fh.file.isRemoved() {
+		return n, ENOENT
 	}
 	if off >= fh._size() {
 		return n, io.EOF
