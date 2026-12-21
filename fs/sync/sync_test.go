@@ -29,6 +29,7 @@ import (
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/lib/atexit"
 	"github.com/rclone/rclone/lib/transform"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -3285,4 +3286,58 @@ func TestSyncDoesNotDeleteWhenSourceIsMissing(t *testing.T) {
 			r.CheckRemoteItems(t, file1, file2)
 		})
 	}
+}
+
+func TestSyncGracefulStop(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping test on non local remote")
+	}
+	r := fstest.NewRun(t)
+	t.Cleanup(atexit.ResetGraceful)
+
+	ci.CheckFirst = true
+	ci.OrderBy = "size"
+	ci.Transfers = 1
+	ci.Checkers = 1
+	ci.DeleteMode = fs.DeleteModeAfter
+
+	const bytesPerSecond = 16 * 1024
+	accounting.TokenBucket.SetBwLimit(fs.BwPair{Tx: fs.SizeSuffix(bytesPerSecond), Rx: fs.SizeSuffix(bytesPerSecond)})
+	t.Cleanup(func() {
+		accounting.TokenBucket.SetBwLimit(fs.BwPair{Tx: -1, Rx: -1})
+	})
+
+	r.Fremote.Features().Disable("Copy")
+
+	file1 := r.WriteFile("file1", string(make([]byte, 16)), t1)
+	file2 := r.WriteFile("file2", string(make([]byte, 16*1024)), t1)
+	file3 := r.WriteFile("file3", string(make([]byte, 32*1024)), t1)
+	remoteOnly := r.WriteObject(ctx, "remote-only", "keep me", t1)
+	r.CheckLocalItems(t, file1, file2, file3)
+	r.CheckRemoteItems(t, remoteOnly)
+
+	accounting.GlobalStats().ResetCounters()
+	t.Cleanup(func() {
+		accounting.GlobalStats().ResetCounters()
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- Sync(ctx, r.Fremote, r.Flocal, false)
+	}()
+
+	// Wait until file1 finishes and file2 has started transferring.
+	require.Eventually(t, func() bool {
+		return accounting.GlobalStats().GetBytes() > 16
+	}, 10*time.Second, 5*time.Millisecond)
+
+	atexit.GracefulStop()
+
+	err := <-done
+	require.ErrorIs(t, err, ErrorGracefulStop)
+	assert.True(t, fserrors.IsNoRetryError(err))
+	r.CheckRemoteItems(t, file1, file2, remoteOnly)
+	assert.Equal(t, int64(2), accounting.GlobalStats().GetTransfers())
 }

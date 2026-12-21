@@ -3,6 +3,7 @@ package atexit
 import (
 	"os"
 	"runtime"
+	"sync/atomic"
 	"testing"
 
 	"github.com/rclone/rclone/lib/exitcode"
@@ -38,4 +39,30 @@ func TestExitCode(t *testing.T) {
 
 	// Never a real signal
 	assert.Equal(t, exitCode(&fakeSignal{}), exitcode.UncategorizedError)
+}
+
+func TestGracefulStop(t *testing.T) {
+	t.Cleanup(ResetGraceful)
+
+	var called atomic.Int32
+	var unregistered atomic.Int32
+
+	h1 := RegisterGraceful(func() {
+		called.Add(1)
+	})
+	defer UnregisterGraceful(h1)
+
+	h2 := RegisterGraceful(func() {
+		unregistered.Add(1)
+	})
+	UnregisterGraceful(h2)
+
+	assert.False(t, GracefulStopped())
+	GracefulStop()
+	assert.True(t, GracefulStopped())
+	assert.Equal(t, int32(1), called.Load())
+	assert.Equal(t, int32(0), unregistered.Load())
+
+	ResetGraceful()
+	assert.False(t, GracefulStopped())
 }
