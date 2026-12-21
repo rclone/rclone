@@ -28,8 +28,9 @@ type WriteFileHandle struct {
 	cancel      context.CancelFunc // fails the streaming upload, unblocking a stalled write
 	offset      int64
 	flags       int
-	closed      bool // set if handle has been closed
-	writeCalled bool // set the first time Write() is called
+	closed      bool  // set if handle has been closed
+	finishErr   error // report an internal rename close failure to the writer
+	writeCalled bool  // set the first time Write() is called
 	opened      bool
 	truncated   bool
 }
@@ -234,22 +235,60 @@ func (fh *WriteFileHandle) closeWithError(reason error) (err error) {
 	if err == nil {
 		fh.file.setObject(fh.o)
 		err = writeCloseErr
-	} else {
-		if fh.file.getObject() == nil {
-			// Remove vfs file entry when no object is present
-			_ = fh.file.Remove()
-		}
-		if reason != nil {
-			// The upload's own error is usually just the cancellation
-			// the abandon caused - reason is the cause worth reporting.
-			err = reason
-		}
+	} else if reason != nil {
+		// The upload's own error is usually just the cancellation
+		// the abandon caused - reason is the cause worth reporting.
+		err = reason
 	}
 	return err
 }
 
+// finishUpload commits accepted writes before rename reuses the pathname.
+// Call with file.muRW held; public Close can recursively remove the File.
+func (fh *WriteFileHandle) finishUpload() error {
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	if !fh.closed {
+		fh.finishErr = fh.close()
+	}
+	return fh.finishErr
+}
+
+// cancelUpload stops the upload before its name can be reused. Call with
+// file.muRW held; cancellation must precede mu because Write can hold it
+// while blocked on the upload.
+func (fh *WriteFileHandle) cancelUpload() {
+	fh.cancel()
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	if fh.closed {
+		return
+	}
+	if !fh.opened {
+		fh.closed = true
+		fh.file.delWriter(fh)
+		return
+	}
+	_ = fh.closeWithError(context.Canceled)
+}
+
+// removeOnError runs after mu is released: File.Remove may need to stop
+// this handle while holding file.muRW.
+func (fh *WriteFileHandle) removeOnError(err error) {
+	if err == nil || err == ECLOSED {
+		return
+	}
+	fh.mu.Lock()
+	closed := fh.closed
+	fh.mu.Unlock()
+	if closed && fh.file.getObject() == nil {
+		_ = fh.file.Remove()
+	}
+}
+
 // Close closes the file
-func (fh *WriteFileHandle) Close() error {
+func (fh *WriteFileHandle) Close() (err error) {
+	defer func() { fh.removeOnError(err) }()
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
 	return fh.close()
@@ -265,7 +304,8 @@ func (fh *WriteFileHandle) Close() error {
 // same as Close.
 //
 // It returns ECLOSED if the handle has already been closed.
-func (fh *WriteFileHandle) CloseWithError(reason error) error {
+func (fh *WriteFileHandle) CloseWithError(reason error) (err error) {
+	defer func() { fh.removeOnError(err) }()
 	// Don't let an EOF-like reason be mistaken for a clean end of stream
 	// by whatever is reading the other end of the pipe.
 	if reason != nil && (errors.Is(reason, io.EOF) || errors.Is(reason, io.ErrUnexpectedEOF)) {
@@ -298,12 +338,13 @@ func (fh *WriteFileHandle) CloseWithError(reason error) error {
 //
 // Filesystems shouldn't assume that flush will always be called after
 // some writes, or that if will be called at all.
-func (fh *WriteFileHandle) Flush() error {
+func (fh *WriteFileHandle) Flush() (err error) {
+	defer func() { fh.removeOnError(err) }()
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
 	if fh.closed {
 		fs.Debugf(fh.remote, "WriteFileHandle.Flush nothing to do")
-		return nil
+		return fh.finishErr
 	}
 	// fs.Debugf(fh.remote, "WriteFileHandle.Flush")
 	// If Write hasn't been called then ignore the Flush - Release
@@ -313,7 +354,7 @@ func (fh *WriteFileHandle) Flush() error {
 		_, err := fh.writeAt([]byte{}, fh.offset)
 		return err
 	}
-	err := fh.close()
+	err = fh.close()
 	if err != nil {
 		fs.Errorf(fh.remote, "WriteFileHandle.Flush error: %v", err)
 		//} else {
@@ -326,7 +367,8 @@ func (fh *WriteFileHandle) Flush() error {
 //
 // It isn't called directly from userspace so the error is ignored by
 // the kernel
-func (fh *WriteFileHandle) Release() error {
+func (fh *WriteFileHandle) Release() (err error) {
+	defer func() { fh.removeOnError(err) }()
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
 	if fh.closed {
@@ -334,7 +376,7 @@ func (fh *WriteFileHandle) Release() error {
 		return nil
 	}
 	fs.Debugf(fh.remote, "WriteFileHandle.Release closing")
-	err := fh.close()
+	err = fh.close()
 	if err != nil {
 		fs.Errorf(fh.remote, "WriteFileHandle.Release error: %v", err)
 		//} else {

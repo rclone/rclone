@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"testing"
@@ -503,4 +504,222 @@ func TestWriteFileHandleCloseWithErrorStalled(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the blocked write was never unblocked")
 	}
+}
+
+func TestWriteFileHandleRemove(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeMinimal} {
+		for _, state := range []string{"Pending", "Writing", "Replacement"} {
+			t.Run(mode.String()+"/"+state, func(t *testing.T) {
+				opt := vfscommon.Opt
+				opt.CacheMode = mode
+				r, vfs := newTestVFSOpt(t, &opt)
+				h, err := vfs.OpenFile("file1", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+				require.NoError(t, err)
+				fh := h.(*WriteFileHandle)
+				t.Cleanup(func() { _ = fh.Release() })
+				if state != "Pending" {
+					_, err = fh.WriteString("unlinked contents")
+					require.NoError(t, err)
+				}
+				require.NoError(t, vfs.Remove("file1"))
+				if state == "Replacement" {
+					require.NoError(t, vfs.WriteFile("file1", []byte("replacement contents"), 0600))
+				}
+				// FUSE flushes and releases the old descriptor after unlink, possibly
+				// after another file has already been created with the same name.
+				require.NoError(t, fh.Flush())
+				require.NoError(t, fh.Release())
+				if state == "Replacement" {
+					got, err := vfs.ReadFile("file1")
+					require.NoError(t, err)
+					assert.Equal(t, "replacement contents", string(got))
+					fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{fstest.NewItem("file1", "replacement contents", t1)}, []string{}, fs.ModTimeNotSupported)
+				} else {
+					_, err = vfs.Stat("file1")
+					assert.Equal(t, ENOENT, err)
+					r.CheckRemoteItems(t)
+				}
+				_, err = fh.WriteString("late write")
+				assert.Equal(t, ECLOSED, err)
+				assert.Equal(t, ECLOSED, fh.Close())
+			})
+		}
+	}
+}
+
+func TestWriteFileHandleRemoveStalled(t *testing.T) {
+	for _, closing := range []bool{false, true} {
+		t.Run(map[bool]string{false: "Write", true: "WriteAndClose"}[closing], func(t *testing.T) {
+			r := fstest.NewRun(t)
+			f := newStallingFs(r.Fremote)
+			opt := vfscommon.Opt
+			opt.WriteWait += fs.Duration(time.Millisecond)
+			vfs := New(context.Background(), f, &opt)
+			t.Cleanup(vfs.Shutdown)
+			h, err := vfs.OpenFile("stalled", os.O_WRONLY|os.O_CREATE, 0600)
+			require.NoError(t, err)
+			fh := h.(*WriteFileHandle)
+			t.Cleanup(fh.cancel)
+			writeDone := make(chan error, 1)
+			go func() { _, err := fh.Write(make([]byte, 20<<20)); writeDone <- err }()
+			select {
+			case <-f.stalled:
+			case <-time.After(10 * time.Second):
+				t.Fatal("upload never started")
+			}
+			closeDone := make(chan error, 1)
+			if closing {
+				go func() { closeDone <- fh.Close() }()
+			}
+			removeDone := make(chan error, 1)
+			go func() { removeDone <- vfs.Remove("stalled") }()
+			select {
+			case err := <-removeDone:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("unlink did not interrupt the stalled upload")
+			}
+			select {
+			case err := <-writeDone:
+				require.Error(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("write did not return after unlink")
+			}
+			if closing {
+				select {
+				case err := <-closeDone:
+					require.Error(t, err)
+				case <-time.After(10 * time.Second):
+					t.Fatal("close did not return after unlink")
+				}
+			}
+			require.NoError(t, fh.Release())
+		})
+	}
+}
+
+func TestWriteFileHandleFailedRemove(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeMinimal} {
+		t.Run(mode.String(), func(t *testing.T) {
+			r, vfs, file, _ := fileCreate(t, mode)
+			if r.Fremote.Name() != "local" {
+				t.Skip("Can only make the remote delete fail on the local backend")
+			}
+			h, err := file.Open(os.O_WRONLY | os.O_TRUNC)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = h.Release() })
+			_, err = h.WriteString("before unlink ")
+			require.NoError(t, err)
+			// A nonempty directory makes deletion fail on Windows and POSIX,
+			// including privileged test runs where chmod would not deny access.
+			name := filepath.Join(r.FremoteName, "dir", "file1")
+			require.NoError(t, os.Rename(name, name+".saved"))
+			require.NoError(t, os.Mkdir(name, 0700))
+			require.NoError(t, os.WriteFile(filepath.Join(name, "child"), []byte("occupied"), 0600))
+			err = file.Remove()
+			require.NoError(t, os.Remove(filepath.Join(name, "child")))
+			require.NoError(t, os.Remove(name))
+			require.NoError(t, os.Rename(name+".saved", name))
+			require.Error(t, err)
+			_, err = h.WriteString("after failed unlink")
+			require.NoError(t, err)
+			require.NoError(t, h.Close())
+			got, err := vfs.ReadFile("dir/file1")
+			require.NoError(t, err)
+			assert.Equal(t, "before unlink after failed unlink", string(got))
+		})
+	}
+}
+
+func TestFileCreateDuringRemove(t *testing.T) {
+	for _, mode := range []vfscommon.CacheMode{vfscommon.CacheModeOff, vfscommon.CacheModeMinimal, vfscommon.CacheModeWrites, vfscommon.CacheModeFull} {
+		t.Run(mode.String(), func(t *testing.T) {
+			_, vfs, file, _ := fileCreate(t, mode)
+			for range 20 {
+				start := make(chan struct{})
+				removed := make(chan error, 1)
+				go func() { <-start; removed <- file.Remove() }()
+				close(start)
+				h, err := file.Open(os.O_WRONLY | os.O_CREATE | os.O_TRUNC)
+				require.NoError(t, err)
+				require.NoError(t, <-removed)
+				_, err = h.WriteString("opened contents")
+				if err != ECLOSED {
+					require.NoError(t, err)
+				}
+				err = h.Close()
+				if err != ECLOSED {
+					require.NoError(t, err)
+				}
+				assert.Zero(t, file.activeWriters(), "an O_CREATE retry must close the discarded handle")
+				require.NoError(t, vfs.WriteFile("dir/file1", []byte("next contents"), 0600))
+				vfs.WaitForWriters(waitForWritersDelay)
+				node, err := vfs.Stat("dir/file1")
+				require.NoError(t, err)
+				file = node.(*File)
+			}
+		})
+	}
+}
+
+type countingRemoveObject struct {
+	fs.Object
+	removes int
+}
+
+func (o *countingRemoveObject) Remove(ctx context.Context) error {
+	o.removes++
+	return o.Object.Remove(ctx)
+}
+
+func TestWriteFileHandleRemoveCompletedUpload(t *testing.T) {
+	for _, completes := range []bool{false, true} {
+		t.Run(map[bool]string{false: "NoUpload", true: "CompletedUpload"}[completes], func(t *testing.T) {
+			r, _, file, _ := fileCreate(t, vfscommon.CacheModeOff)
+			o := &countingRemoveObject{Object: file.getObject()}
+			file.setObject(o)
+			if completes {
+				h, err := file.Open(os.O_WRONLY | os.O_TRUNC)
+				require.NoError(t, err)
+				fh := h.(*WriteFileHandle)
+				// Hold the handle until cancellation so the first remote delete
+				// finishes before the backend publishes the completed upload.
+				done := make(chan error, 1)
+				func() {
+					fh.mu.Lock()
+					defer fh.mu.Unlock()
+					go func() { done <- file.Remove() }()
+					select {
+					case <-fh.ctx.Done():
+					case <-time.After(10 * time.Second):
+						t.Fatal("unlink did not cancel the upload")
+					}
+					r.WriteObject(context.Background(), "dir/file1", "completed upload", t1)
+					// Some backends mutate and return the same fs.Object on update.
+					file.setObject(o)
+				}()
+				require.NoError(t, <-done)
+				assert.Equal(t, 2, o.removes)
+			} else {
+				require.NoError(t, file.Remove())
+				assert.Equal(t, 1, o.removes)
+			}
+			r.CheckRemoteItems(t)
+		})
+	}
+}
+
+func TestFileReadAfterRemoveWithoutCache(t *testing.T) {
+	r, _, file, _ := fileCreate(t, vfscommon.CacheModeOff)
+	if r.Fremote.Name() != "local" {
+		t.Skip("Requires immediate visibility of the deleted file on the local backend")
+	}
+	h, err := file.Open(os.O_RDONLY)
+	require.NoError(t, err)
+	require.NoError(t, file.Remove())
+	// A deferred reader still uses the Object to report the missing file.
+	// Removing the reference instead would panic in chunkedreader.New.
+	_, err = h.Read(make([]byte, 1))
+	require.Error(t, err)
+	require.NoError(t, h.Close())
 }
