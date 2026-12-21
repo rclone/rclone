@@ -39,6 +39,7 @@ type Job struct {
 	EndTime   time.Time `json:"endTime"`
 	Error     string    `json:"error"`
 	Finished  bool      `json:"finished"`
+	Pending   bool      `json:"pending"`
 	Success   bool      `json:"success"`
 	Duration  float64   `json:"duration"`
 	Output    rc.Params `json:"output"`
@@ -70,6 +71,7 @@ func (job *Job) finish(out rc.Params, err error) {
 		job.Success = true
 	}
 	job.Finished = true
+	job.Pending = false
 
 	// Notify listeners that the job is finished
 	for i := range job.listeners {
@@ -124,12 +126,20 @@ func (job *Job) run(ctx context.Context, fn rc.Func, in rc.Params) {
 	job.finish(fn(ctx, in))
 }
 
+// pendingJob is an async job waiting for a free slot to start
+type pendingJob struct {
+	job   *Job
+	start chan struct{} // closed when the job may start
+}
+
 // Jobs describes a collection of running tasks
 type Jobs struct {
 	mu            sync.RWMutex
 	jobs          map[int64]*Job
 	opt           *rc.Options
 	expireRunning bool
+	active        int          // number of async jobs holding a slot
+	pending       []pendingJob // async jobs waiting for a slot in arrival order
 }
 
 var (
@@ -200,20 +210,100 @@ func (jobs *Jobs) IDs() (IDs []int64) {
 	return IDs
 }
 
-// Stats returns the IDs of the running and finished jobs
-func (jobs *Jobs) Stats() (running []int64, finished []int64) {
+// Stats returns the IDs of the running, finished and pending jobs
+func (jobs *Jobs) Stats() (running []int64, finished []int64, pending []int64) {
 	jobs.mu.RLock()
 	defer jobs.mu.RUnlock()
 	running = []int64{}
 	finished = []int64{}
-	for jobID := range jobs.jobs {
-		if jobs.jobs[jobID].Finished {
+	pending = []int64{}
+	for jobID, job := range jobs.jobs {
+		job.mu.Lock()
+		switch {
+		case job.Finished:
 			finished = append(finished, jobID)
-		} else {
+		case job.Pending:
+			pending = append(pending, jobID)
+		default:
 			running = append(running, jobID)
 		}
+		job.mu.Unlock()
 	}
-	return running, finished
+	return running, finished, pending
+}
+
+// startAsync runs job in the background once a slot is free.
+//
+// If --rc-max-jobs is set, at most that many async jobs run at once
+// and the rest wait in arrival order. A waiting job whose context is
+// cancelled is removed from the queue and finished.
+func (jobs *Jobs) startAsync(ctx context.Context, job *Job, fn rc.Func, in rc.Params) {
+	jobs.mu.Lock()
+	maxJobs := jobs.opt.MaxJobs
+	if len(jobs.pending) == 0 && (maxJobs <= 0 || jobs.active < maxJobs) {
+		jobs.active++
+		jobs.mu.Unlock()
+		go jobs.runAsync(ctx, job, fn, in)
+		return
+	}
+	start := make(chan struct{})
+	job.mu.Lock()
+	job.Pending = true
+	job.mu.Unlock()
+	jobs.pending = append(jobs.pending, pendingJob{job: job, start: start})
+	jobs.mu.Unlock()
+	fs.Debugf(nil, "rc: job %d: waiting to start as %d jobs are running", job.ID, maxJobs)
+	go func() {
+		select {
+		case <-start:
+		case <-ctx.Done():
+			if jobs.removePending(job) {
+				job.finish(nil, ctx.Err())
+				return
+			}
+			// The job was given a slot as it was cancelled
+			<-start
+		}
+		jobs.runAsync(ctx, job, fn, in)
+	}()
+}
+
+// runAsync runs a job which holds a slot, releasing it afterwards
+func (jobs *Jobs) runAsync(ctx context.Context, job *Job, fn rc.Func, in rc.Params) {
+	defer jobs.release()
+	job.run(ctx, fn, in)
+}
+
+// release frees an async job slot, starting waiting jobs if possible
+func (jobs *Jobs) release() {
+	jobs.mu.Lock()
+	defer jobs.mu.Unlock()
+	jobs.active--
+	maxJobs := jobs.opt.MaxJobs
+	for len(jobs.pending) > 0 && (maxJobs <= 0 || jobs.active < maxJobs) {
+		next := jobs.pending[0]
+		jobs.pending = jobs.pending[1:]
+		jobs.active++
+		next.job.mu.Lock()
+		next.job.Pending = false
+		next.job.StartTime = time.Now()
+		next.job.mu.Unlock()
+		close(next.start)
+	}
+}
+
+// removePending removes job from the queue of waiting jobs, returning
+// true if it was found
+func (jobs *Jobs) removePending(job *Job) bool {
+	jobs.mu.Lock()
+	defer jobs.mu.Unlock()
+	for i, p := range jobs.pending {
+		if p.job == job {
+			jobs.pending = slices.Delete(jobs.pending, i, i+1)
+			return true
+		}
+	}
+	return false
 }
 
 // Get a job with a given ID or nil if it doesn't exist
@@ -314,7 +404,7 @@ func (jobs *Jobs) newJob(ctx context.Context, fn rc.Func, in rc.Params, parseOpt
 	ctx = fs.WithRCRequest(ctx)
 
 	if isAsync {
-		go job.run(ctx, fn, in)
+		jobs.startAsync(ctx, job, fn, in)
 		out = make(rc.Params)
 		out["jobid"] = job.ID
 		out["executeId"] = job.ExecuteID
@@ -383,9 +473,10 @@ Results:
 - endTime - time the job finished (e.g. "2018-10-26T18:50:20.528746884+01:00")
 - error - error from the job or empty string for no error
 - finished - boolean whether the job has finished or not
+- pending - boolean whether the job is waiting to start because --rc-max-jobs jobs are running
 - id - as passed in above
 - executeId - rclone instance ID (changes after restart); combined with id uniquely identifies a job
-- startTime - time the job started (e.g. "2018-10-26T18:50:20.528336039+01:00")
+- startTime - time the job started, or was queued if pending (e.g. "2018-10-26T18:50:20.528336039+01:00")
 - success - boolean - true for success false otherwise
 - output - output of the job as would have been returned if called synchronously
 - progress - output of the progress related to the underlying job
@@ -426,6 +517,7 @@ Results:
 - jobids - array of integer job ids (starting at 1 on each restart)
 - runningIds - array of integer job ids that are running
 - finishedIds - array of integer job ids that are finished
+- pendingIds - array of integer job ids waiting to start because --rc-max-jobs jobs are running
 `,
 	})
 }
@@ -434,9 +526,10 @@ Results:
 func rcJobList(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	out = make(rc.Params)
 	out["jobids"] = running.IDs()
-	runningIDs, finishedIDs := running.Stats()
+	runningIDs, finishedIDs, pendingIDs := running.Stats()
 	out["runningIds"] = runningIDs
 	out["finishedIds"] = finishedIDs
+	out["pendingIds"] = pendingIDs
 	out["executeId"] = executeID
 	return out, nil
 }
@@ -449,6 +542,8 @@ func init() {
 		Help: `Parameters:
 
 - jobid - id of the job (integer).
+
+If the job is pending it is removed from the queue without being run.
 `,
 	})
 }
