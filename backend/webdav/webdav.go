@@ -1805,11 +1805,27 @@ func (o *Object) updateSimple(ctx context.Context, body io.Reader, getBody func(
 		// haven't been able to think of a better method to find out if the server has
 		// finished - ncw
 		time.Sleep(1 * time.Second)
-		// Remove failed upload
-		_ = o.Remove(ctx)
+		// Remove failed upload, unless it was replacing a file which
+		// the server still has untouched, as deleting that would lose it.
+		if !o.unchangedOnServer(ctx) {
+			_ = o.Remove(ctx)
+		}
 		return err
 	}
 	return nil
+}
+
+// unchangedOnServer returns true if o was read from the server and the
+// server still has it with the same size and modification time.
+func (o *Object) unchangedOnServer(ctx context.Context) bool {
+	if !o.hasMetaData {
+		return false
+	}
+	info, err := o.fs.readMetaDataForPath(ctx, o.remote)
+	if err != nil {
+		return false
+	}
+	return info.Size == o.size && time.Time(info.Modified).Equal(o.modTime)
 }
 
 // Remove an object
