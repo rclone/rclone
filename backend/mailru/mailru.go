@@ -10,6 +10,7 @@ import (
 	"io"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,7 +81,7 @@ var oauthConfig = &oauthutil.Config{
 // Register with Fs
 func init() {
 	MrHashType = hash.RegisterHash("mailru", "MailruHash", 40, mrhash.New)
-	fs.Register(&fs.RegInfo{
+	info := &fs.RegInfo{
 		Name:        "mailru",
 		Description: "Mail.ru Cloud",
 		NewFs:       NewFs,
@@ -214,7 +215,17 @@ Supported quirks: atomicmkdir binlist unknowndirs`,
 				encoder.EncodeBackSlash |
 				encoder.EncodeInvalidUtf8),
 		}}...),
-	})
+	}
+	workspace := &fs.RegInfo{
+		Name:        "mailru-vkworkspace",
+		Description: "Mail.ru Cloud for VK Workspace",
+		Options:     slices.Clone(info.Options),
+		NewFs: func(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
+			return newFs(ctx, name, root, m, true)
+		},
+	}
+	fs.Register(info)
+	fs.Register(workspace)
 }
 
 // Options defines the configuration for this backend
@@ -281,8 +292,12 @@ func errorHandler(res *http.Response) (err error) {
 	return serverError
 }
 
+// workspaceFs gives VK Workspace its own type for fs.FindFromFs.
+type workspaceFs struct{ *Fs }
+
 // Fs represents a remote mail.ru
 type Fs struct {
+	self         fs.Fs // registered filesystem returned by Object.Fs
 	name         string
 	root         string             // root path
 	opt          Options            // parsed options
@@ -309,8 +324,10 @@ type Fs struct {
 
 // NewFs constructs an Fs from the path, container:path
 func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
-	// fs.Debugf(nil, ">>> NewFs %q %q", name, root)
+	return newFs(ctx, name, root, m, false)
+}
 
+func newFs(ctx context.Context, name, root string, m configmap.Mapper, workspace bool) (fs.Fs, error) {
 	// Parse config into Options struct
 	opt := new(Options)
 	err := configstruct.Set(m, opt)
@@ -338,6 +355,13 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		m:    m,
 	}
 
+	f.self = f
+	apiRoot := api.APIServerURL + "/api/m1"
+	if workspace {
+		f.self = &workspaceFs{f}
+		apiRoot = api.APIServerURL + "/api/v2"
+	}
+
 	if err := f.parseSpeedupPatterns(opt.SpeedupPatterns); err != nil {
 		return nil, err
 	}
@@ -351,7 +375,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		// Can copy/move across mailru configs (almost, thus true here), but
 		// only when they share common account (this is checked in Copy/Move).
 		ServerSideAcrossConfigs: true,
-	}).Fill(ctx, f)
+	}).Fill(ctx, f.self)
 
 	// Override few config settings and create a client
 	newCtx, clientConfig := fs.AddConfig(ctx)
@@ -362,7 +386,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	f.cli = fshttp.NewClient(newCtx)
 
 	f.srv = rest.NewClient(f.cli)
-	f.srv.SetRoot(api.APIServerURL)
+	f.srv.SetRoot(apiRoot)
 	f.srv.SetHeader("Accept", "*/*") // Send "Accept: */*" with every request like official client
 	f.srv.SetErrorHandler(errorHandler)
 
@@ -388,11 +412,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			}
 			f.root = root
 			// Return fs that points to the parent and signal rclone to do filtering
-			return f, fs.ErrorIsFile
+			return f.self, fs.ErrorIsFile
 		}
 	}
 
-	return f, nil
+	return f.self, nil
 }
 
 // Internal maintenance flags (to be removed when the backend matures).
@@ -409,7 +433,7 @@ func (q *quirks) parseQuirks(option string) {
 		case "binlist":
 			// The official client sometimes uses a so called "bin" protocol,
 			// implemented in the listBin file system method below. This method
-			// is generally faster than non-recursive listM1 but results in
+			// is generally faster than non-recursive listJSON but results in
 			// sporadic deserialization failures if total size of tree data
 			// approaches 8Kb (?). The recursive method is normally disabled.
 			// This quirk can be used to enable it for further investigation.
@@ -453,6 +477,13 @@ func (f *Fs) authorize(ctx context.Context, force bool) (err error) {
 
 	if err = oauthutil.PutToken(f.name, f.m, t, false); err != nil {
 		return err
+	}
+
+	// Remotes defined on the fly can't read the new token back from the config.
+	if saved, err := oauthutil.GetToken(f.name, f.m); err != nil || saved.AccessToken != t.AccessToken {
+		conf, _ := oauthutil.OverrideCredentials(f.name, f.m, oauthConfig)
+		f.source = conf.MakeOauth2Config().TokenSource(ctx, t)
+		return nil
 	}
 
 	// Mailru API server expects access token not in the request header but
@@ -606,7 +637,7 @@ func (f *Fs) readItemMetaData(ctx context.Context, path string) (entry fs.DirEnt
 
 	opts := rest.Opts{
 		Method: "GET",
-		Path:   "/api/m1/file",
+		Path:   "/file",
 		Parameters: url.Values{
 			"access_token": {token},
 			"home":         {f.opt.Enc.FromStandardPath(path)},
@@ -685,7 +716,7 @@ func (f *Fs) isDir(kind, path string) (bool, error) {
 		return false, nil
 	case "folder":
 		// fall thru
-	case "camera-upload", "mounted", "shared":
+	case "camera-upload", "domain-folder", "mounted", "shared":
 		fs.Debugf(f, "[%s]: folder has type %q", path, kind)
 	default:
 		if !f.quirks.unknowndirs {
@@ -730,32 +761,27 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 		return callback(entries)
 	}
 
-	return f.listM1(ctx, dirPath, 0, maxInt32, callback)
+	return f.listJSON(ctx, dirPath, 0, maxInt32, callback)
 }
 
-// list using protocol "m1"
-func (f *Fs) listM1(ctx context.Context, dirPath string, offset int, limit int, callback fs.ListRCallback) error {
-	token, err := f.accessToken()
-	if err != nil {
-		return err
-	}
-
+func (f *Fs) listJSON(ctx context.Context, dirPath string, offset int, limit int, callback fs.ListRCallback) error {
+	body := url.Values{"home": {f.opt.Enc.FromStandardPath(dirPath)}}.Encode()
 	listed := 0
 	currentOffset := offset
 	for listed < limit {
+		token, err := f.accessToken()
+		if err != nil {
+			return err
+		}
 		params := url.Values{}
 		params.Set("access_token", token)
 		params.Set("offset", strconv.Itoa(currentOffset))
 		params.Set("limit", strconv.Itoa(limit-listed))
 
-		data := url.Values{}
-		data.Set("home", f.opt.Enc.FromStandardPath(dirPath))
-
 		opts := rest.Opts{
 			Method:      "POST",
-			Path:        "/api/m1/folder",
+			Path:        "/folder",
 			Parameters:  params,
-			Body:        strings.NewReader(data.Encode()),
 			ContentType: api.BinContentType,
 		}
 
@@ -764,6 +790,7 @@ func (f *Fs) listM1(ctx context.Context, dirPath string, offset int, limit int, 
 			res  *http.Response
 		)
 		err = f.pacer.Call(func() (bool, error) {
+			opts.Body = strings.NewReader(body)
 			res, err = f.srv.CallJSON(ctx, &opts, nil, &info)
 			return shouldRetry(ctx, res, err, f, &opts)
 		})
@@ -1253,7 +1280,7 @@ func (f *Fs) delete(ctx context.Context, path string, hardDelete bool) error {
 	data := url.Values{"home": {f.opt.Enc.FromStandardPath(path)}}
 	opts := rest.Opts{
 		Method: "POST",
-		Path:   "/api/m1/file/remove",
+		Path:   "/file/remove",
 		Parameters: url.Values{
 			"access_token": {token},
 		},
@@ -1325,7 +1352,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 
 	opts := rest.Opts{
 		Method: "POST",
-		Path:   "/api/m1/file/copy",
+		Path:   "/file/copy",
 		Parameters: url.Values{
 			"access_token": {token},
 		},
@@ -1466,6 +1493,9 @@ func (f *Fs) moveItemBin(ctx context.Context, srcPath, dstPath, opName string) e
 func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string) error {
 	// fs.Debugf(f, ">>> DirMove %q %q", srcRemote, dstRemote)
 
+	if workspace, ok := src.(*workspaceFs); ok {
+		src = workspace.Fs
+	}
 	srcFs, ok := src.(*Fs)
 	if !ok {
 		fs.Debugf(srcFs, "Can't move directory - not same remote type")
@@ -1506,7 +1536,9 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 
 // PublicLink generates a public link to the remote path (usually readable by anyone)
 func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, unlink bool) (link string, err error) {
-	// fs.Debugf(f, ">>> PublicLink %q", remote)
+	if _, workspace := f.self.(*workspaceFs); workspace && unlink {
+		return "", errors.New("mailru-vkworkspace does not support removing public links")
+	}
 
 	token, err := f.accessToken()
 	if err != nil {
@@ -1520,7 +1552,7 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 
 	opts := rest.Opts{
 		Method: "POST",
-		Path:   "/api/m1/file/publish",
+		Path:   "/file/publish",
 		Parameters: url.Values{
 			"access_token": {token},
 		},
@@ -1561,7 +1593,7 @@ func (f *Fs) CleanUp(ctx context.Context) error {
 	}
 	opts := rest.Opts{
 		Method: "POST",
-		Path:   "/api/m1/trashbin/empty",
+		Path:   "/trashbin/empty",
 		Parameters: url.Values{
 			"access_token": {token},
 		},
@@ -1596,7 +1628,7 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 	}
 	opts := rest.Opts{
 		Method: "GET",
-		Path:   "/api/m1/user",
+		Path:   "/user",
 		Parameters: url.Values{
 			"access_token": {token},
 		},
@@ -1838,7 +1870,7 @@ func (o *Object) putByHash(ctx context.Context, mrHash []byte, info fs.ObjectInf
 	*oNew = *o
 	oNew.mrHash = mrHash
 	oNew.size = info.Size()
-	oNew.modTime = info.ModTime(ctx)
+	oNew.modTime = info.ModTime(ctx).Truncate(time.Second)
 	if err := oNew.addFileMetaData(ctx, true); err != nil {
 		fs.Debugf(o, "Cannot put by hash from %s, performing upload", method)
 		return false
@@ -2028,7 +2060,7 @@ func (o *Object) readMetaData(ctx context.Context, force bool) error {
 
 // Fs returns the parent Fs
 func (o *Object) Fs() fs.Info {
-	return o.fs
+	return o.fs.self
 }
 
 // Return a string version
