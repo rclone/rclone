@@ -80,6 +80,8 @@ This will cause an error.
   - Each transformation will be run one path segment at a time.
   - If a transformation adds a ¡/¡ or ends up with an empty path segment then
     that will be an error.
+  - If a transformation makes a path segment of ¡.¡ or ¡..¡ then it is replaced
+    with ¡‛．¡ or ¡‛．‛．¡ so that it can't change which directory is written to.
 - It is up to the user to put the transformations in a sensible order.
   - Conflicting transformations, such as ¡prefix¡ followed by ¡trimprefix¡ or
     ¡nfc¡ followed by ¡nfd¡, are possible.

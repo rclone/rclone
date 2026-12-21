@@ -245,7 +245,7 @@ used. You will be asked for your account's username and password.`,
 		return fs.ConfigGoto(conf.Result)
 	case "standard": // configure a jottacloud backend using the modern JottaCli token based authentication
 		m.Set(configVersionKey, fmt.Sprint(configVersion))
-		return fs.ConfigInput("standard_token", "config_login_token", `Personal login token.
+		return fs.ConfigInputSensitive("standard_token", "config_login_token", `Personal login token.
 Generate it from the account security settings in the web interface of your
 service, for the official service on https://www.jottacloud.com/web/secure.`)
 	case "standard_token":
@@ -340,7 +340,10 @@ machines.`)
 	case "legacy_do_auth":
 		username, _ := m.Get(configUsername)
 		password, _ := m.Get(configPassword)
-		password = obscure.MustReveal(password)
+		password, err := obscure.Reveal(password)
+		if err != nil {
+			return nil, fmt.Errorf("couldn't decrypt password: %w", err)
+		}
 		authCode, _ := m.Get(configAuthCode)
 
 		srv := rest.NewClient(fshttp.NewClient(ctx))
@@ -352,17 +355,21 @@ machines.`)
 		if clientSecret == "" {
 			clientSecret = legacyEncryptedClientSecret
 		}
+		clientSecret, err = obscure.Reveal(clientSecret)
+		if err != nil {
+			return nil, fmt.Errorf("couldn't decrypt client secret: %w", err)
+		}
 
 		oauthConfig := &oauth2.Config{
 			Endpoint: oauth2.Endpoint{
 				AuthURL: legacyTokenURL,
 			},
 			ClientID:     clientID,
-			ClientSecret: obscure.MustReveal(clientSecret),
+			ClientSecret: clientSecret,
 		}
 		token, err := doLegacyAuth(ctx, srv, oauthConfig, username, password, authCode)
 		if err == errAuthCodeRequired {
-			return fs.ConfigInput("legacy_auth_code", "config_auth_code", "Verification code.\nThis account uses 2 factor authentication you will receive a verification code via SMS.")
+			return fs.ConfigInputSensitive("legacy_auth_code", "config_auth_code", "Verification code.\nThis account uses 2 factor authentication you will receive a verification code via SMS.")
 		}
 		m.Set(configPassword, "")
 		m.Set(configAuthCode, "")
@@ -989,7 +996,10 @@ func getOAuthClient(ctx context.Context, name string, m configmap.Mapper) (oAuth
 			clientSecret = legacyEncryptedClientSecret
 		}
 		oauthConfig.ClientID = clientID
-		oauthConfig.ClientSecret = obscure.MustReveal(clientSecret)
+		oauthConfig.ClientSecret, err = obscure.Reveal(clientSecret)
+		if err != nil {
+			return nil, nil, fmt.Errorf("couldn't decrypt client secret: %w", err)
+		}
 
 		oauthConfig.TokenURL = legacyTokenURL
 		oauthConfig.AuthURL = legacyTokenURL

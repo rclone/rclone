@@ -18,6 +18,7 @@ import (
 	"github.com/rclone/rclone/backend/seafile/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/fs/config/configfile"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
 	"github.com/rclone/rclone/fs/config/obscure"
@@ -374,7 +375,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 		m.Set(configPassword, obscure.MustObscure(password))
 		return fs.ConfigGoto("2fa")
 	case "2fa":
-		return fs.ConfigInput("2fa_do", "config_2fa", "Two-factor authentication: please enter your 2FA code")
+		return fs.ConfigInputSensitive("2fa_do", "config_2fa", "Two-factor authentication: please enter your 2FA code")
 	case "2fa_do":
 		code := config.Result
 		if code == "" {
@@ -398,6 +399,11 @@ func Config(ctx context.Context, name string, m configmap.Mapper, config fs.Conf
 		}
 		if token == "" {
 			return fs.ConfigConfirm("2fa_error", true, "config_retry", "Authentication failed - no token returned.\n\nTry Again?")
+		}
+		// The server controls the token so check the config file can store it
+		token = strings.TrimRight(token, "\r\n")
+		if token == "" || configfile.CheckValue(token) != nil {
+			return fs.ConfigConfirm("2fa_error", true, "config_retry", "Authentication failed - invalid token returned.\n\nTry Again?")
 		}
 		// Let's save the token into the configuration
 		m.Set(configAuthToken, token)

@@ -22,6 +22,7 @@ var OptionsInfo = fs.Options{{
 	Default: "",
 	Help:    "Log everything to this file",
 	Groups:  "Logging",
+	IsPath:  true,
 }, {
 	Name:    "log_file_max_size",
 	Default: fs.SizeSuffix(-1),

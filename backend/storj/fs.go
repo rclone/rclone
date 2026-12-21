@@ -101,6 +101,7 @@ func init() {
 				Help:      "Access grant.",
 				Provider:  "existing",
 				Sensitive: true,
+				Written:   true,
 			},
 			{
 				Name:     "satellite_address",
@@ -269,7 +270,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (_ fs.Fs,
 // connect opens a connection to Storj.
 func (f *Fs) connect(ctx context.Context) (project *uplink.Project, err error) {
 	fs.Debugf(f, "connecting...")
-	defer fs.Debugf(f, "connected: %+v", err)
+	defer func() {
+		fs.Debugf(f, "connected: %+v", err)
+	}()
 
 	cfg := uplink.Config{
 		UserAgent: "rclone",

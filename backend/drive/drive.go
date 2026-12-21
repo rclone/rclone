@@ -260,7 +260,7 @@ func init() {
 				return fs.ConfigInput("client_id_set", config.ConfigClientID, "Google Application Client Id")
 			case "client_id_set":
 				m.Set(config.ConfigClientID, configIn.Result)
-				return fs.ConfigInput("client_secret_set", config.ConfigClientSecret, "Google Application Client Secret")
+				return fs.ConfigInputSensitive("client_secret_set", config.ConfigClientSecret, "Google Application Client Secret")
 			case "client_secret_set":
 				m.Set(config.ConfigClientSecret, configIn.Result)
 				return fs.ConfigGoto("oauth")
@@ -347,8 +347,10 @@ a non root folder as its starting point.
 			Advanced:  true,
 			Sensitive: true,
 		}, {
-			Name: "service_account_file",
-			Help: "Service Account Credentials JSON file path.\n\nLeave blank normally.\nNeeded only if you want use SA instead of interactive login." + env.ShellExpandHelp,
+			Name:    "service_account_file",
+			Help:    "Service Account Credentials JSON file path.\n\nLeave blank normally.\nNeeded only if you want use SA instead of interactive login." + env.ShellExpandHelp,
+			Written: true,
+			IsPath:  true,
 		}, {
 			Name:      "service_account_credentials",
 			Help:      "Service Account Credentials JSON blob.\n\nLeave blank normally.\nNeeded only if you want use SA instead of interactive login.",
@@ -532,6 +534,7 @@ is buffered in memory one per transfer.
 
 Reducing this will reduce memory usage but decrease performance.`,
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:    "acknowledge_abuse",
 			Default: false,

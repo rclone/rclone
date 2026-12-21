@@ -127,8 +127,14 @@ func errInvalidObjectName(key string) error {
 // S3 object keys are opaque, so rclone treats "dir/../file" and "file" as
 // distinct keys and refuses to normalise one into the other. Keys that are
 // not in canonical form (or that would escape the bucket) are rejected with
-// errInvalidObjectName rather than resolved.
+// errInvalidObjectName rather than resolved. A bucket name which isn't a
+// single path segment is reported as a missing bucket.
 func bucketObjectPath(bucketName, objectName string) (string, error) {
+	// The empty bucket name, which x-amz-copy-source "//key" gives, would
+	// otherwise address files in the serve root which aren't in any bucket.
+	if bucketName == "" || bucketName == "." || bucketName == ".." || strings.Contains(bucketName, "/") {
+		return "", gofakes3.BucketNotFound(bucketName)
+	}
 	if !canonicalKey(objectName) {
 		return "", errInvalidObjectName(objectName)
 	}

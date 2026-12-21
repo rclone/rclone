@@ -156,6 +156,7 @@ var SharedOptions = []fs.Option{{
 	Help:      "OAuth Access Token as a JSON blob.",
 	Advanced:  true,
 	Sensitive: true,
+	Written:   true,
 }, {
 	Name:     config.ConfigAuthURL,
 	Help:     "Auth server URL.\n\nLeave blank to use the provider defaults.",
@@ -753,7 +754,7 @@ func ConfigOAuth(ctx context.Context, name string, m configmap.Mapper, ri *fs.Re
 			oauthCancelMu.Lock()
 			oauthVerifier = pkceVerifier
 			oauthCancelMu.Unlock()
-			return fs.ConfigInput(newState("*oauth-do"), "config_verification_code", fmt.Sprintf("Verification code\n\nGo to this URL, authenticate then paste the code here.\n\n%s\n", authURL))
+			return fs.ConfigInputSensitive(newState("*oauth-do"), "config_verification_code", fmt.Sprintf("Verification code\n\nGo to this URL, authenticate then paste the code here.\n\n%s\n", authURL))
 		}
 		var out strings.Builder
 		fmt.Fprintf(&out, `For this to work, you will need rclone available on a machine that has
@@ -784,7 +785,7 @@ version recommended):
 			fmt.Fprintf(&out, "\trclone authorize %q\n", ri.Name)
 		}
 		fmt.Fprintln(&out, "\nThen paste the result.")
-		return fs.ConfigInput(newState("*oauth-authorize"), "config_token", out.String())
+		return fs.ConfigInputSensitive(newState("*oauth-authorize"), "config_token", out.String())
 	case "*oauth-authorize":
 		// Read the updates to the config
 		outM := configmap.Simple{}

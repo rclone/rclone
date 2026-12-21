@@ -103,11 +103,13 @@ func init() {
 			Default:   "",
 			Advanced:  true,
 			Sensitive: true,
+			Written:   true,
 		}, {
 			Name:     "token_expiry",
 			Help:     "JWT Token Expiration time. Don't set this value - rclone will set it automatically",
 			Default:  "",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,
