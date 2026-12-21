@@ -52,6 +52,7 @@ func Path(ctx context.Context, s string, isDir bool) string {
 	if err != nil {
 		err = fs.CountError(ctx, err)
 		fs.Errorf(s, "Failed to parse transform flags: %v", err)
+		return old
 	}
 	for _, t := range opt {
 		if isDir && t.tag == file {
@@ -237,7 +238,10 @@ func transformPathSegment(s string, t transform) (string, error) {
 		if len(split) != 2 {
 			return s, fmt.Errorf("regex syntax error: %v", t.value)
 		}
-		re := regexp.MustCompile(split[0])
+		re, err := regexp.Compile(split[0])
+		if err != nil {
+			return s, fmt.Errorf("regex syntax error: %w", err)
+		}
 		return re.ReplaceAllString(s, split[1]), nil
 	case ConvCommand:
 		return mapper(s, t.value)

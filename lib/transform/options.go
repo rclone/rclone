@@ -65,7 +65,7 @@ func getOptions(ctx context.Context) (opt []transform, err error) {
 	for _, transform := range ci.NameTransform {
 		t, err := parse(transform)
 		if err != nil {
-			return opt, err
+			return nil, err
 		}
 		opt = append(opt, t)
 	}
