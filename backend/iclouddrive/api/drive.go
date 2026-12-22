@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,10 +27,11 @@ const (
 
 // DriveService represents an iCloud Drive service.
 type DriveService struct {
-	icloud       *Client
-	RootID       string
-	endpoint     string
-	docsEndpoint string
+	icloud        *Client
+	RootID        string
+	endpoint      string
+	docsEndpoint  string
+	sharedFolders sync.Map // drivewsid of folders shared with us to *ShareID
 }
 
 // NewDriveService creates a new DriveService instance.
@@ -42,7 +45,21 @@ func (d *DriveService) GetItemByDriveID(ctx context.Context, id string, includeC
 	if err != nil {
 		return nil, resp, err
 	}
+	if len(items) == 0 || items[0] == nil {
+		return nil, resp, errors.New("missing item in response")
+	}
 	return items[0], resp, err
+}
+
+// FolderShare returns the share the folder with the given drivewsid belongs to if
+// the folder is shared with us by another Apple ID, or nil if it isn't.
+//
+// Shares are learned from listings, so the parent of the folder must have been
+// listed first. Resolving a path always does that.
+func (d *DriveService) FolderShare(drivewsid string) *ShareID {
+	v, _ := d.sharedFolders.Load(drivewsid)
+	share, _ := v.(*ShareID)
+	return share
 }
 
 // GetItemsByDriveID retrieves DriveItems by their Drive IDs.
@@ -50,11 +67,19 @@ func (d *DriveService) GetItemsByDriveID(ctx context.Context, ids []string, incl
 	var err error
 	_items := []map[string]any{}
 	for _, id := range ids {
-		_items = append(_items, map[string]any{
+		item := map[string]any{
 			"drivewsid":        id,
 			"partialData":      false,
 			"includeHierarchy": false,
-		})
+		}
+		// The share root is an alias in our own drive, but the folders below it live
+		// in the owner's zone and can't be found without the share.
+		if IsSharedFolderChildID(id) {
+			if share := d.FolderShare(id); share != nil {
+				item["shareID"] = share
+			}
+		}
+		_items = append(_items, item)
 	}
 
 	var body *bytes.Reader
@@ -88,6 +113,17 @@ func (d *DriveService) GetItemsByDriveID(ctx context.Context, ids []string, incl
 	resp, err := d.icloud.Request(ctx, opts, nil, &items)
 	if err != nil {
 		return nil, resp, err
+	}
+
+	for _, parent := range items {
+		if parent == nil {
+			continue
+		}
+		for _, item := range parent.Items {
+			if share := item.ReceivedShare(); share != nil && item.IsFolder() {
+				d.sharedFolders.Store(item.Drivewsid, share)
+			}
+		}
 	}
 
 	return items, resp, err
@@ -208,7 +244,9 @@ func (d *DriveService) GetItemsInFolder(ctx context.Context, id string, limit in
 }
 
 // GetDownloadURLByDriveID retrieves the download URL for a file in the DriveService.
-func (d *DriveService) GetDownloadURLByDriveID(ctx context.Context, id string) (string, *http.Response, error) {
+//
+// share must be set for files shared by another Apple ID and nil otherwise.
+func (d *DriveService) GetDownloadURLByDriveID(ctx context.Context, id string, share *ShareID) (string, *http.Response, error) {
 	_, zone, docid := DeconstructDriveID(id)
 	values := url.Values{}
 	values.Set("document_id", docid)
@@ -217,9 +255,13 @@ func (d *DriveService) GetDownloadURLByDriveID(ctx context.Context, id string) (
 		zone = defaultZone
 	}
 
+	path := "/ws/" + zone + "/download/by_id"
+	if share != nil {
+		path += "/" + url.PathEscape(share.ZoneID.OwnerRecordName)
+	}
 	opts := rest.Opts{
 		Method:       "GET",
-		Path:         "/ws/" + zone + "/download/by_id",
+		Path:         path,
 		Parameters:   values,
 		ExtraHeaders: d.icloud.Session.GetHeaders(map[string]string{}),
 		RootURL:      d.docsEndpoint,
@@ -232,14 +274,15 @@ func (d *DriveService) GetDownloadURLByDriveID(ctx context.Context, id string) (
 		return "", resp, err
 	}
 
-	var url string
-	if filer.DataToken != nil {
-		url = filer.DataToken.URL
-	} else {
-		url = filer.PackageToken.URL
+	if filer != nil {
+		if filer.DataToken != nil && filer.DataToken.URL != "" {
+			return filer.DataToken.URL, resp, nil
+		}
+		if filer.PackageToken != nil && filer.PackageToken.URL != "" {
+			return filer.PackageToken.URL, resp, nil
+		}
 	}
-
-	return url, resp, err
+	return "", resp, errors.New("missing download URL in response")
 }
 
 // DownloadFile downloads a file from the given URL using the provided options.
@@ -332,6 +375,10 @@ func (d *DriveService) CreateNewFolderByDriveID(ctx context.Context, drivewsid, 
 			"name":     name,
 		}},
 	}
+	share := d.FolderShare(drivewsid)
+	if share != nil {
+		values["shareID"] = share
+	}
 
 	body, err := IntoReader(values)
 	if err != nil {
@@ -345,17 +392,27 @@ func (d *DriveService) CreateNewFolderByDriveID(ctx context.Context, drivewsid, 
 		RootURL:      d.endpoint,
 		Body:         body,
 	}
+	if share != nil {
+		d.icloud.sharedWriteMu.Lock()
+		defer d.icloud.sharedWriteMu.Unlock()
+	}
 	var fResp *CreateFoldersResponse
 	resp, err := d.icloud.Request(ctx, opts, nil, &fResp)
 	if err != nil {
 		return nil, resp, err
 	}
-	status := fResp.Folders[0].Status
-	if status != statusOk {
-		err = newRequestError(status, "unknown request status")
+	if fResp == nil || len(fResp.Folders) == 0 || fResp.Folders[0] == nil {
+		return nil, resp, errors.New("missing folder in response")
+	}
+	folder := fResp.Folders[0]
+	if folder.Status != statusOk {
+		err = newRequestError(folder.Status, "unknown request status")
+	} else if share != nil {
+		// The new folder may be used before its parent is listed again
+		d.sharedFolders.Store(folder.Drivewsid, share)
 	}
 
-	return fResp.Folders[0], resp, err
+	return folder, resp, err
 }
 
 // RenameItemByItemID renames a DriveItem by its item ID.
@@ -497,8 +554,8 @@ func (d *DriveService) CopyDocByItemID(ctx context.Context, itemID string) (*Dri
 	return info, resp, err
 }
 
-// CreateUpload creates an url for an upload.
-func (d *DriveService) CreateUpload(ctx context.Context, size int64, name, zone string) (*UploadResponse, *http.Response, error) {
+// CreateUpload creates an url for an upload into the folder with the drivewsid parentID.
+func (d *DriveService) CreateUpload(ctx context.Context, size int64, name, parentID string) (*UploadResponse, *http.Response, error) {
 	// first we need to request an upload url
 	values := map[string]any{
 		"filename":     name,
@@ -511,9 +568,15 @@ func (d *DriveService) CreateUpload(ctx context.Context, size int64, name, zone 
 		return nil, nil, err
 	}
 
+	path := "/ws/" + ZoneFromDriveID(parentID) + "/upload/web"
+	if share := d.FolderShare(parentID); share != nil {
+		// The share root is named here even if the file goes into a folder below it
+		path = "/ws/" + url.PathEscape(share.ZoneID.ZoneName) + "/upload/web/" +
+			url.PathEscape(share.ZoneID.OwnerRecordName) + "/" + url.PathEscape(share.RecordName)
+	}
 	opts := rest.Opts{
 		Method:       "POST",
-		Path:         "/ws/" + zone + "/upload/web",
+		Path:         path,
 		ExtraHeaders: d.icloud.Session.GetHeaders(map[string]string{}),
 		RootURL:      d.docsEndpoint,
 		Body:         body,
@@ -522,6 +585,9 @@ func (d *DriveService) CreateUpload(ctx context.Context, size int64, name, zone 
 	resp, err := d.icloud.Request(ctx, opts, nil, &responseInfo)
 	if err != nil {
 		return nil, resp, err
+	}
+	if len(responseInfo) == 0 || responseInfo[0] == nil {
+		return nil, resp, errors.New("missing upload URL in response")
 	}
 	return responseInfo[0], resp, err
 }
@@ -551,18 +617,32 @@ func (d *DriveService) Upload(ctx context.Context, in io.Reader, size int64, nam
 //
 // ctx: the context.Context object for the request.
 // r: a pointer to the UpdateFileInfo struct containing the information for the file update.
+// parentID: the drivewsid of the folder the file is in. If the folder is shared by another
+// Apple ID then this sets r.Path.StartingDocumentID, as the owner needs a different ID there.
 // Returns a pointer to the DriveItem struct representing the updated file, the http.Response object, and an error if any.
-func (d *DriveService) UpdateFile(ctx context.Context, r *UpdateFileInfo, zone string) (*DriveItem, *http.Response, error) {
+func (d *DriveService) UpdateFile(ctx context.Context, r *UpdateFileInfo, parentID string) (*DriveItem, *http.Response, error) {
+	zone := ZoneFromDriveID(parentID)
+	path := "/ws/" + zone + "/update/documents"
+	share := d.FolderShare(parentID)
+	if share != nil {
+		zone = share.ZoneID.ZoneName
+		path = "/ws/" + url.PathEscape(zone) + "/update/shared/" + url.PathEscape(share.ZoneID.OwnerRecordName)
+		r.Path.StartingDocumentID = share.FolderRecordName(parentID)
+	}
 	body, err := IntoReader(r)
 	if err != nil {
 		return nil, nil, err
 	}
 	opts := rest.Opts{
 		Method:       "POST",
-		Path:         "/ws/" + zone + "/update/documents",
+		Path:         path,
 		ExtraHeaders: d.icloud.Session.GetHeaders(map[string]string{}),
 		RootURL:      d.docsEndpoint,
 		Body:         body,
+	}
+	if share != nil {
+		d.icloud.sharedWriteMu.Lock()
+		defer d.icloud.sharedWriteMu.Unlock()
 	}
 	var responseInfo *DocumentUpdateResponse
 	resp, err := d.icloud.Request(ctx, opts, nil, &responseInfo)
@@ -570,6 +650,9 @@ func (d *DriveService) UpdateFile(ctx context.Context, r *UpdateFileInfo, zone s
 		return nil, resp, err
 	}
 
+	if responseInfo == nil || len(responseInfo.Results) == 0 || responseInfo.Results[0].Document == nil {
+		return nil, resp, errors.New("missing document in response")
+	}
 	doc := responseInfo.Results[0].Document
 	item := DriveItem{
 		Drivewsid:    ConstructDriveID(doc.DocumentID, zone, "FILE"),
@@ -582,6 +665,11 @@ func (d *DriveService) UpdateFile(ctx context.Context, r *UpdateFileInfo, zone s
 		Type:         doc.Type,
 		Name:         doc.Name,
 		Size:         doc.Size,
+	}
+	if share != nil {
+		item.Drivewsid = ConstructDriveID(doc.DocumentID, zone, "FILE_IN_SHARED_FOLDER")
+		item.Share = shareToMe
+		item.ShareID = share
 	}
 
 	return &item, resp, err
@@ -828,6 +916,27 @@ type CreateFoldersResponse struct {
 	Folders []*DriveItem `json:"folders"`
 }
 
+// shareToMe is the value of DriveItem.Share for items shared by another Apple ID
+const shareToMe = "TO_ME"
+
+// ShareID identifies a share. drivews returns it for the shared folder and for
+// everything below it.
+type ShareID struct {
+	ShareName  string   `json:"shareName"`
+	RecordName string   `json:"recordName"` // document ID of the shared folder in the owner's zone
+	ZoneID     CKZoneID `json:"zoneID"`
+}
+
+// FolderRecordName returns the document ID in the owner's zone of a folder in the
+// share, given its drivewsid.
+func (s *ShareID) FolderRecordName(drivewsid string) string {
+	if strings.HasPrefix(drivewsid, "SHARED_FOLDER::") {
+		// The share root has an ID in our own drive which means nothing to the owner
+		return s.RecordName
+	}
+	return GetDocIDFromDriveID(drivewsid)
+}
+
 // DriveItem represents an item on iCloud.
 type DriveItem struct {
 	DateCreated         time.Time    `json:"dateCreated"`
@@ -844,6 +953,8 @@ type DriveItem struct {
 	FileCount           int64        `json:"fileCount"`
 	ShareCount          int64        `json:"shareCount"`
 	ShareAliasCount     int64        `json:"shareAliasCount"`
+	Share               string       `json:"share"`
+	ShareID             *ShareID     `json:"shareID"`
 	DirectChildrenCount int64        `json:"directChildrenCount"`
 	Items               []*DriveItem `json:"items"`
 	NumberOfItems       int64        `json:"numberOfItems"`
@@ -861,6 +972,18 @@ type DriveItem struct {
 // IsFolder returns true if the item is a folder.
 func (d *DriveItem) IsFolder() bool {
 	return d.Type == "FOLDER" || d.Type == "APP_CONTAINER" || d.Type == "APP_LIBRARY"
+}
+
+// ReceivedShare returns the share if the item is a folder shared with us by another
+// Apple ID or is in one, or nil otherwise.
+func (d *DriveItem) ReceivedShare() *ShareID {
+	if d == nil || d.Share != shareToMe {
+		return nil
+	}
+	if !strings.HasPrefix(d.Drivewsid, "SHARED_FOLDER::") && !IsSharedFolderChildID(d.Drivewsid) {
+		return nil
+	}
+	return d.ShareID
 }
 
 // DownloadURL returns the download URL of the item.
@@ -902,6 +1025,13 @@ func ZoneFromDriveID(id string) string {
 		return defaultZone
 	}
 	return zone
+}
+
+// IsSharedFolderChildID reports whether the given drivewsid refers to an item inside
+// a folder shared by another Apple ID. The shared folder itself isn't one.
+func IsSharedFolderChildID(drivewsid string) bool {
+	docType, _, _ := DeconstructDriveID(drivewsid)
+	return docType == "FOLDER_IN_SHARED_FOLDER" || docType == "FILE_IN_SHARED_FOLDER"
 }
 
 // ConstructDriveID constructs a drive ID from the given components.
