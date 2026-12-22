@@ -245,8 +245,11 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 			return fs.ErrorCantPurge
 		}
 	}
-	upstreams, err := f.action(ctx, "")
+	upstreams, err := f.action(ctx, dir)
 	if err != nil {
+		if errors.Is(err, fs.ErrorObjectNotFound) {
+			return fs.ErrorDirNotFound
+		}
 		return err
 	}
 	errs := Errors(make([]error, len(upstreams)))
