@@ -114,6 +114,23 @@ d) Delete this remote
 y/e/d> y
 ```
 
+## Folders shared with you
+
+Folders which another Apple ID has shared with you, and which you have accepted,
+appear under their name in your iCloud Drive and can be used like any other folder.
+You need edit access to change anything in them.
+
+There are a few differences to your own folders:
+
+- Deleted files and folders don't go to your trash, so rclone can't recover them.
+  This includes the old version of a file when rclone overwrites it.
+- When overwriting a file, rclone uploads the new version to the same folder under
+  a temporary name starting with `.rclone-upload-` first, then deletes the old
+  version and renames the new one.
+- Moving or renaming files, and moving anything in or out of the shared folder,
+  downloads and uploads the data. Folders are moved and renamed on the server
+  within the shared folder.
+
 ## iCloud Photos
 
 The iCloud Drive backend also supports accessing iCloud Photos by setting the
