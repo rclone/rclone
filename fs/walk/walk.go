@@ -561,13 +561,22 @@ func walkRDirTree(ctx context.Context, f fs.Fs, startPath string, includeAll boo
 // Create a DirTree using List
 func walkNDirTree(ctx context.Context, f fs.Fs, path string, includeAll bool, maxLevel int, listDir listDirFunc) (dirtree.DirTree, error) {
 	dirs := make(dirtree.DirTree)
+	var rootErr error
 	fn := func(dirPath string, entries fs.DirEntries, err error) error {
 		if err == nil {
 			dirs[dirPath] = entries
+		} else if dirPath == path && errors.Is(err, fs.ErrorDirNotFound) {
+			// Stop walk counting this as an error as it is up to
+			// the caller whether path has to exist.
+			rootErr = err
+			return ErrorSkipDir
 		}
 		return err
 	}
 	err := walk(ctx, f, path, includeAll, maxLevel, fn, listDir)
+	if err == nil {
+		err = rootErr
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -296,6 +296,43 @@ a/b/c/d/
 `, entries.String())
 }
 
+func TestWalkNDirTreeNotFound(t *testing.T) {
+	wrapped := fmt.Errorf("wrapped: %w", fs.ErrorDirNotFound)
+	for _, test := range []struct {
+		name       string
+		path       string
+		failOn     string
+		err        error
+		wantErrors int
+	}{
+		{name: "root", path: "", failOn: "", err: fs.ErrorDirNotFound, wantErrors: 0},
+		{name: "start path", path: "start", failOn: "start", err: fs.ErrorDirNotFound, wantErrors: 0},
+		{name: "wrapped", path: "", failOn: "", err: wrapped, wantErrors: 0},
+		{name: "subdirectory", path: "", failOn: "a", err: fs.ErrorDirNotFound, wantErrors: 1},
+		{name: "other error", path: "", failOn: "", err: errorBoom, wantErrors: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			oldCountError := fs.CountError
+			defer func() { fs.CountError = oldCountError }()
+			errorCount := 0
+			fs.CountError = func(ctx context.Context, err error) error {
+				errorCount++
+				return err
+			}
+			listDir := func(ctx context.Context, f fs.Fs, includeAll bool, dir string) (fs.DirEntries, error) {
+				if dir == test.failOn {
+					return nil, test.err
+				}
+				return fs.DirEntries{mockdir.New("a")}, nil
+			}
+			dirs, err := walkNDirTree(context.Background(), nil, test.path, true, 2, listDir)
+			assert.Equal(t, test.err, err)
+			assert.Nil(t, dirs)
+			assert.Equal(t, test.wantErrors, errorCount)
+		})
+	}
+}
+
 func testWalkLevelsNoRecursive(t *testing.T) *listDirs {
 	da := mockdir.New("a")
 	oA := mockobject.Object("A")
