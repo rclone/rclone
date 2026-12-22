@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -572,9 +573,9 @@ func (f *Fs) InternalTestVersions(t *testing.T) {
 			Bucket: &f.rootBucket,
 			ACL:    types.BucketCannedACL(f.opt.BucketACL),
 		}
-		if f.opt.LocationConstraint != "" {
+		if locationConstraint := f.locationConstraint(); locationConstraint != "" {
 			req.CreateBucketConfiguration = &types.CreateBucketConfiguration{
-				LocationConstraint: types.BucketLocationConstraint(f.opt.LocationConstraint),
+				LocationConstraint: types.BucketLocationConstraint(locationConstraint),
 			}
 		}
 		err := f.pacer.Call(func() (bool, error) {
@@ -634,9 +635,9 @@ func (f *Fs) InternalTestObjectLock(t *testing.T) {
 		ACL:                        types.BucketCannedACL(f.opt.BucketACL),
 		ObjectLockEnabledForBucket: &objectLockEnabled,
 	}
-	if f.opt.LocationConstraint != "" {
+	if locationConstraint := f.locationConstraint(); locationConstraint != "" {
 		req.CreateBucketConfiguration = &types.CreateBucketConfiguration{
-			LocationConstraint: types.BucketLocationConstraint(f.opt.LocationConstraint),
+			LocationConstraint: types.BucketLocationConstraint(locationConstraint),
 		}
 	}
 	err := f.pacer.Call(func() (bool, error) {
@@ -982,6 +983,67 @@ func TestSetQuirksNoCheckBucket(t *testing.T) {
 	opt = &Options{}
 	setQuirks(opt, loadProvider("AWS"))
 	assert.False(t, opt.NoCheckBucket)
+}
+
+type roundTripFunc func(*http.Request) *http.Response
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req), nil
+}
+
+func TestMakeBucketLocationConstraint(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct {
+		name               string
+		provider           string
+		region             string
+		locationConstraint string
+		redirect           string   // region to redirect the first request to
+		want               []string // LocationConstraint for each request
+	}{
+		{name: "AWS", provider: "AWS", region: "eu-west-3", want: []string{"eu-west-3"}},
+		{name: "AWSUsEast1", provider: "AWS", region: "us-east-1", want: []string{""}},
+		{name: "AWSNoRegion", provider: "AWS", want: []string{""}},
+		{name: "AWSExplicit", provider: "AWS", region: "eu-west-1", locationConstraint: "EU", want: []string{"EU"}},
+		{name: "AWSRedirect", provider: "AWS", region: "eu-west-3", redirect: "us-east-1", want: []string{"eu-west-3", ""}},
+		{name: "Other", provider: "Other", region: "eu-west-3", want: []string{""}},
+		{name: "OtherExplicit", provider: "Other", region: "eu-west-3", locationConstraint: "here", want: []string{"here"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			remote := fmt.Sprintf(":s3,provider=%s,region='%s',location_constraint='%s',access_key_id=key,secret_access_key=secret:bucket",
+				test.provider, test.region, test.locationConstraint)
+			fsrc, err := fs.NewFs(ctx, remote)
+			require.NoError(t, err)
+			f := fsrc.(*Fs)
+
+			var got []string
+			f.srv.Transport = roundTripFunc(func(req *http.Request) *http.Response {
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"X-Amz-Bucket-Region": {test.redirect}},
+					Body:       http.NoBody,
+					Request:    req,
+				}
+				if req.Method != http.MethodPut {
+					return resp
+				}
+				var body struct{ LocationConstraint string }
+				if req.Body != nil {
+					if err := xml.NewDecoder(req.Body).Decode(&body); err != io.EOF {
+						assert.NoError(t, err)
+					}
+				}
+				got = append(got, body.LocationConstraint)
+				if test.redirect != "" && len(got) == 1 {
+					resp.StatusCode = http.StatusMovedPermanently
+				}
+				return resp
+			})
+
+			require.NoError(t, f.Mkdir(ctx, ""))
+			assert.Equal(t, test.want, got)
+		})
+	}
 }
 
 func TestLoadProviderByListedName(t *testing.T) {
