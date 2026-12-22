@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -430,6 +431,30 @@ func TestFileRename(t *testing.T) {
 			testFileRename(t, test.mode, test.inCache, test.forceCache)
 		})
 	}
+}
+
+// Check a file's path can be read while its parent directory is being renamed.
+//
+// This relies on the race detector to notice unsynchronized access.
+func TestFileRenameDirConcurrent(t *testing.T) {
+	_, _, file, _ := fileCreate(t, vfscommon.CacheModeOff)
+
+	const iterations = 1000
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			file.renameDir("dir2")
+			file.renameDir("dir")
+		}
+	}()
+	for range iterations {
+		assert.Contains(t, []string{"dir/file1", "dir2/file1"}, file.Path())
+	}
+	wg.Wait()
+
+	assert.Equal(t, "dir/file1", file.Path())
 }
 
 func TestFileStructSize(t *testing.T) {
