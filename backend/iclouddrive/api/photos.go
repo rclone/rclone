@@ -2339,14 +2339,12 @@ func (ps *PhotosService) checkIndexingState(ctx context.Context, zoneName string
 func (ps *PhotosService) requestWithReauth(ctx context.Context, makeOpts func() rest.Opts, data, response any) error {
 	reauthDone := false
 	return ps.pacer.Call(func() (bool, error) {
+		gen := ps.client.SessionGen()
 		resp, err := ps.client.Session.Request(ctx, makeOpts(), data, response)
-		if !reauthDone && err != nil && resp != nil && (resp.StatusCode == 401 || resp.StatusCode == 421 || resp.StatusCode == 423) {
+		if !reauthDone && err != nil && resp != nil && needsReauth(resp.StatusCode) {
 			reauthDone = true
-			if authErr := ps.client.Authenticate(ctx); authErr != nil {
+			if authErr := ps.client.Reauthenticate(ctx, resp.StatusCode, gen); authErr != nil {
 				return false, authErr
-			}
-			if ps.client.Session.Requires2FA() {
-				return false, errors.New("trust token expired, please reauth")
 			}
 			resp, err = ps.client.Session.Request(ctx, makeOpts(), data, response)
 		}
