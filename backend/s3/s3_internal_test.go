@@ -23,7 +23,9 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
 	"github.com/rclone/rclone/lib/bucket"
@@ -364,6 +366,92 @@ func TestVersionsListStorageClass(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp.Contents, 1)
 	assert.Equal(t, types.ObjectStorageClassDeepArchive, resp.Contents[0].StorageClass)
+}
+
+func TestCleanUpVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		dryRun, oldestFirst bool
+	}{
+		{name: "newestFirst"},
+		{name: "dryRun", dryRun: true},
+		{name: "oldestFirst", oldestFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.DryRun = tc.dryRun
+			var deleted []string
+			var pages int
+			entry := func(kind, key, id string, latest bool, day int) string {
+				return fmt.Sprintf("<%[1]s><Key>%s</Key><VersionId>%s</VersionId><IsLatest>%t</IsLatest>"+
+					"<LastModified>2026-01-%02dT00:00:00Z</LastModified></%[1]s>", kind, key, id, latest, day)
+			}
+			a := []string{
+				entry("Version", "prefix/a", "a3", true, 3),
+				entry("Version", "prefix/a", "a2", false, 2),
+				entry("Version", "prefix/a", "a1", false, 1),
+			}
+			b := []string{
+				entry("Version", "prefix/b", "b4", false, 4),
+				entry("Version", "prefix/b", "b3", false, 3),
+				entry("Version", "prefix/b", "b2", false, 2),
+				entry("Version", "prefix/b", "null", false, 1),
+			}
+			if tc.oldestFirst {
+				slices.Reverse(a)
+				slices.Reverse(b)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query := r.URL.Query()
+				if r.Method == http.MethodDelete {
+					deleted = append(deleted, r.URL.Path+"?"+query.Get("versionId"))
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.True(t, query.Has("versions"))
+				assert.Equal(t, "prefix/", query.Get("prefix"))
+				pages++
+				var items string
+				switch pages {
+				case 1:
+					items = "<IsTruncated>true</IsTruncated><NextKeyMarker>prefix/a</NextKeyMarker><NextVersionIdMarker>a2</NextVersionIdMarker>" +
+						strings.Join(a[:2], "")
+				case 2:
+					assert.Empty(t, deleted)
+					assert.Equal(t, "prefix/a", query.Get("key-marker"))
+					assert.Equal(t, "a2", query.Get("version-id-marker"))
+					items = "<IsTruncated>false</IsTruncated>" +
+						a[2] + entry("DeleteMarker", "prefix/b", "marker", true, 5) + strings.Join(b, "")
+				default:
+					t.Error("unexpected request after final page")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, _ = io.WriteString(w, "<ListVersionsResult>"+items+"</ListVersionsResult>")
+			}))
+			defer server.Close()
+			f := &Fs{pacer: fs.NewPacer(ctx, nil), c: s3.New(s3.Options{
+				Region: "us-east-1", BaseEndpoint: aws.String(server.URL),
+				UsePathStyle: true, Credentials: aws.AnonymousCredentials{},
+			})}
+			f.opt.ListVersionsOldestFirst.Value = tc.oldestFirst
+			f.features = new(fs.Features).Fill(ctx, f)
+			require.Error(t, operations.CleanUpVersions(ctx, f, 2))
+			f.setRoot("bucket/prefix")
+			require.Error(t, operations.CleanUpVersions(ctx, f, 0))
+			filteredCtx, fi := filter.AddConfig(ctx)
+			require.NoError(t, fi.AddFile("a"))
+			require.Error(t, operations.CleanUpVersions(filteredCtx, f, 2))
+			require.NoError(t, operations.CleanUpVersions(ctx, f, 2))
+			assert.Equal(t, 2, pages)
+			if tc.dryRun {
+				assert.Empty(t, deleted)
+			} else {
+				assert.Equal(t, []string{"/bucket/prefix/a?a1", "/bucket/prefix/b?b2"}, deleted)
+			}
+		})
+	}
 }
 
 func TestRemoveAWSChunked(t *testing.T) {

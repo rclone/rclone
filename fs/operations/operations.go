@@ -1327,6 +1327,21 @@ func CleanUp(ctx context.Context, f fs.Fs) error {
 	return doCleanUp(ctx)
 }
 
+// CleanUpVersions keeps the newest keep data versions of each object.
+func CleanUpVersions(ctx context.Context, f fs.Fs, keep int) error {
+	if keep < 1 {
+		return errors.New("--keep-newest-versions must be positive")
+	}
+	if !filter.GetConfig(ctx).InActive() {
+		return errors.New("version retention requires an unfiltered bucket or directory")
+	}
+	clean := f.Features().CleanUpVersions
+	if clean == nil {
+		return fmt.Errorf("%v doesn't support version retention", f)
+	}
+	return clean(ctx, keep)
+}
+
 // wrap a Reader and a Closer together into a ReadCloser
 type readCloser struct {
 	io.Reader
