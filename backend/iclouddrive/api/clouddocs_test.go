@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -272,6 +274,7 @@ func TestCloudDocsServiceErrors(t *testing.T) {
 func TestCloudDocsRetry(t *testing.T) {
 	const (
 		busy    = `"serverErrorCode":"TRY_AGAIN_LATER","reason":"Op-Lock failed"`
+		partial = `"serverErrorCode":"ATOMIC_ERROR","reason":"Atomic failure"`
 		denied  = `"serverErrorCode":"ACCESS_DENIED","reason":"denied"`
 		content = `"recordName":"documentContent/ID"`
 		structr = `"recordName":"documentStructure/ID"`
@@ -285,6 +288,8 @@ func TestCloudDocsRetry(t *testing.T) {
 	}{
 		{"both", []string{`{` + content + `,` + busy + `},{` + structr + `,` + busy + `}`, ``}, []string{both, both}, ""},
 		{"one", []string{`{` + content + `},{` + structr + `,` + busy + `}`, `{` + structr + `,` + busy + `}`, ``}, []string{both, "documentStructure/ID ", "documentStructure/ID "}, ""},
+		{"atomic", []string{`{` + content + `,` + partial + `},{` + structr + `,` + busy + `}`, ``}, []string{both, both}, ""},
+		{"atomic denied", []string{`{` + content + `,` + partial + `},{` + structr + `,` + denied + `}`}, []string{both}, "ACCESS_DENIED"},
 		{"denied", []string{`{` + content + `,` + busy + `},{` + structr + `,` + denied + `}`}, []string{both}, "ACCESS_DENIED"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -325,4 +330,61 @@ func TestCloudDocsRetry(t *testing.T) {
 			assert.Equal(t, test.want, got)
 		})
 	}
+}
+
+// TestSharedWritesOneAtATime checks that changes in a shared folder aren't sent in
+// parallel, as the server rejects them.
+func TestSharedWritesOneAtATime(t *testing.T) {
+	var active, writes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/database/1/com.apple.clouddocs/production/shared/records/lookup" {
+			_, _ = io.WriteString(w, `{"records":[]}`)
+			return
+		}
+		assert.Equal(t, int32(1), active.Add(1), r.URL.Path)
+		time.Sleep(5 * time.Millisecond)
+		active.Add(-1)
+		writes.Add(1)
+		switch r.URL.Path {
+		case "/createFolders":
+			_, _ = io.WriteString(w, `{"folders":[{"status":"OK"}]}`)
+		case "/ws/zone/update/shared/owner":
+			_, _ = io.WriteString(w, `{"results":[{"document":{}}]}`)
+		default:
+			_, _ = io.WriteString(w, `{"records":[]}`)
+		}
+	}))
+	defer server.Close()
+
+	const folder = "SHARED_FOLDER::zone::alias"
+	share := &ShareID{RecordName: "root", ZoneID: CKZoneID{ZoneName: "zone", OwnerRecordName: "owner"}}
+	c := &Client{Session: NewSession()}
+	c.Session.AccountInfo.Webservices = map[string]*webService{"ckdatabasews": {URL: server.URL}}
+	d := &DriveService{icloud: c, endpoint: server.URL, docsEndpoint: server.URL}
+	d.sharedFolders.Store(folder, share)
+	p := fs.NewPacer(t.Context(), pacer.NewDefault(pacer.MinSleep(time.Microsecond)))
+	shouldRetry := func(ctx context.Context, resp *http.Response, err error) (bool, error) {
+		return false, err
+	}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			cd, err := c.CloudDocsService(p, shouldRetry, share)
+			if assert.NoError(t, err) {
+				assert.NoError(t, cd.DeleteFile(t.Context(), "id"))
+			}
+		})
+		wg.Go(func() {
+			_, _, err := d.CreateNewFolderByDriveID(t.Context(), folder, "new")
+			assert.NoError(t, err)
+		})
+		wg.Go(func() {
+			info := NewUpdateFileInfo()
+			_, _, err := d.UpdateFile(t.Context(), &info, folder)
+			assert.NoError(t, err)
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, int32(12), writes.Load())
 }

@@ -392,6 +392,10 @@ func (d *DriveService) CreateNewFolderByDriveID(ctx context.Context, drivewsid, 
 		RootURL:      d.endpoint,
 		Body:         body,
 	}
+	if share != nil {
+		d.icloud.sharedWriteMu.Lock()
+		defer d.icloud.sharedWriteMu.Unlock()
+	}
 	var fResp *CreateFoldersResponse
 	resp, err := d.icloud.Request(ctx, opts, nil, &fResp)
 	if err != nil {
@@ -635,6 +639,10 @@ func (d *DriveService) UpdateFile(ctx context.Context, r *UpdateFileInfo, parent
 		ExtraHeaders: d.icloud.Session.GetHeaders(map[string]string{}),
 		RootURL:      d.docsEndpoint,
 		Body:         body,
+	}
+	if share != nil {
+		d.icloud.sharedWriteMu.Lock()
+		defer d.icloud.sharedWriteMu.Unlock()
 	}
 	var responseInfo *DocumentUpdateResponse
 	resp, err := d.icloud.Request(ctx, opts, nil, &responseInfo)
