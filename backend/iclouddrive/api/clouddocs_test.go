@@ -1,9 +1,16 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/lib/pacer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -258,4 +265,64 @@ func TestCloudDocsServiceErrors(t *testing.T) {
 	cd, err := c.CloudDocsService(nil, nil, share)
 	require.NoError(t, err)
 	assert.Equal(t, &share.ZoneID, cd.zone)
+}
+
+// TestCloudDocsRetry checks that only the operations rejected because of a
+// concurrent change are retried.
+func TestCloudDocsRetry(t *testing.T) {
+	const (
+		busy    = `"serverErrorCode":"TRY_AGAIN_LATER","reason":"Op-Lock failed"`
+		denied  = `"serverErrorCode":"ACCESS_DENIED","reason":"denied"`
+		content = `"recordName":"documentContent/ID"`
+		structr = `"recordName":"documentStructure/ID"`
+		both    = "documentContent/ID documentStructure/ID "
+	)
+	for _, test := range []struct {
+		name    string
+		replies []string
+		want    []string
+		wantErr string
+	}{
+		{"both", []string{`{` + content + `,` + busy + `},{` + structr + `,` + busy + `}`, ``}, []string{both, both}, ""},
+		{"one", []string{`{` + content + `},{` + structr + `,` + busy + `}`, `{` + structr + `,` + busy + `}`, ``}, []string{both, "documentStructure/ID ", "documentStructure/ID "}, ""},
+		{"denied", []string{`{` + content + `,` + busy + `},{` + structr + `,` + denied + `}`}, []string{both}, "ACCESS_DENIED"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var got []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/database/1/com.apple.clouddocs/production/shared/records/lookup" {
+					_, _ = io.WriteString(w, `{"records":[]}`)
+					return
+				}
+				var req ckModifyRequest
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+				names := ""
+				for _, op := range req.Operations {
+					names += op.Record.RecordName + " "
+				}
+				if !assert.Less(t, len(got), len(test.replies)) {
+					return
+				}
+				_, _ = io.WriteString(w, `{"records":[`+test.replies[len(got)]+`]}`)
+				got = append(got, names)
+			}))
+			defer server.Close()
+			cd := &CloudDocs{
+				icloud: &Client{Session: NewSession()},
+				url:    server.URL,
+				zone:   &CKZoneID{},
+				pacer:  fs.NewPacer(context.Background(), pacer.NewDefault(pacer.MinSleep(time.Microsecond))),
+				shouldRetry: func(ctx context.Context, resp *http.Response, err error) (bool, error) {
+					return false, err
+				},
+			}
+			err := cd.DeleteFile(t.Context(), "id")
+			if test.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, test.wantErr)
+			}
+			assert.Equal(t, test.want, got)
+		})
+	}
 }

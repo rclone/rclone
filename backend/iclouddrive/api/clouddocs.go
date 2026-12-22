@@ -52,9 +52,18 @@ func (c *Client) CloudDocsService(pacer *fs.Pacer, shouldRetry ShouldRetryFunc, 
 // and decodes the JSON reply into response. The call is rate-limited and retried by
 // the pacer, and re-authenticates once on a 401/421/423.
 func (cd *CloudDocs) request(ctx context.Context, sub string, body, response any) error {
+	post := cd.poster(ctx, sub)
+	return cd.pacer.Call(func() (bool, error) {
+		return post(body, response)
+	})
+}
+
+// poster returns a function which makes a single attempt at a request, for use in a
+// pacer call. It returns whether the request should be retried.
+func (cd *CloudDocs) poster(ctx context.Context, sub string) func(body, response any) (bool, error) {
 	rootURL := fmt.Sprintf("%s/database/1/com.apple.clouddocs/production/shared/%s?remapEnums=true&getCurrentSyncToken=true", cd.url, sub)
 	reauthDone := false
-	return cd.pacer.Call(func() (bool, error) {
+	return func(body, response any) (bool, error) {
 		// The body reader is consumed on each attempt, so rebuild it every time.
 		reader, err := IntoReader(body)
 		if err != nil {
@@ -82,7 +91,7 @@ func (cd *CloudDocs) request(ctx context.Context, sub string, body, response any
 			resp, err = cd.icloud.Session.Request(ctx, opts, nil, response)
 		}
 		return cd.shouldRetry(ctx, resp, err)
-	})
+	}
 }
 
 // ckRecordRef names a single record, for records/lookup.
@@ -159,6 +168,44 @@ type ckModifyRequest struct {
 	Operations []ckOperation `json:"operations"`
 }
 
+// modify runs ops with records/modify.
+//
+// The server may reject a change made at the same time as another one in the zone.
+// It reports that for each record with HTTP status 200, so retry the operations it
+// rejected.
+func (cd *CloudDocs) modify(ctx context.Context, operation string, atomic bool, ops []ckOperation) error {
+	post := cd.poster(ctx, "records/modify")
+	return cd.pacer.Call(func() (bool, error) {
+		var out ckRecordsResponse
+		retry, err := post(ckModifyRequest{Atomic: atomic, ZoneID: cd.zone, Operations: ops}, &out)
+		if err != nil {
+			return retry, err
+		}
+		rejected := map[string]bool{}
+		var failed []ckRecord
+		for _, r := range out.Records {
+			switch r.ServerErrorCode {
+			case "":
+			case "TRY_AGAIN_LATER", "THROTTLED":
+				rejected[r.RecordName] = true
+			default:
+				failed = append(failed, r)
+			}
+		}
+		if err := checkRecordErrors(operation, failed); err != nil {
+			return false, err
+		}
+		var again []ckOperation
+		for _, op := range ops {
+			if rejected[op.Record.RecordName] {
+				again = append(again, op)
+			}
+		}
+		ops = again
+		return len(again) > 0, checkRecordErrors(operation, out.Records)
+	})
+}
+
 // ReparentStructure moves the documentStructure/<uuid> record under a new parent
 // directory/<targetDirUUID>, within the shared zone, and sets its visible leaf
 // name. The matching documentContent/<uuid> follows automatically (its parent is
@@ -204,25 +251,16 @@ func (cd *CloudDocs) reparent(ctx context.Context, recordName, targetDirUUID str
 			ZoneID:     cd.zone,
 		},
 	}
-	body := ckModifyRequest{
-		Atomic: true,
-		ZoneID: cd.zone,
-		Operations: []ckOperation{{
-			OperationType: "update",
-			Record: ckRecordModify{
-				RecordName:      recordName,
-				RecordType:      "structure",
-				RecordChangeTag: recs[0].RecordChangeTag,
-				Fields:          fields,
-				Parent:          &ckReference{RecordName: dirRecordName},
-			},
-		}},
-	}
-	var out ckRecordsResponse
-	if err := cd.request(ctx, "records/modify", body, &out); err != nil {
-		return err
-	}
-	return checkRecordErrors("clouddocs re-parent", out.Records)
+	return cd.modify(ctx, "clouddocs re-parent", true, []ckOperation{{
+		OperationType: "update",
+		Record: ckRecordModify{
+			RecordName:      recordName,
+			RecordType:      "structure",
+			RecordChangeTag: recs[0].RecordChangeTag,
+			Fields:          fields,
+			Parent:          &ckReference{RecordName: dirRecordName},
+		},
+	}})
 }
 
 // documentRecordNames returns the documentContent and documentStructure record
@@ -286,11 +324,7 @@ func (cd *CloudDocs) DeleteFile(ctx context.Context, uuid string) error {
 		return err
 	}
 	ops := deleteRecordOperations(contentRec, structRec, lookupRecordTags(recs))
-	var out ckRecordsResponse
-	if err := cd.request(ctx, "records/modify", ckModifyRequest{Atomic: false, ZoneID: cd.zone, Operations: ops}, &out); err != nil {
-		return err
-	}
-	return checkRecordErrors("clouddocs delete file", out.Records)
+	return cd.modify(ctx, "clouddocs delete file", false, ops)
 }
 
 // DeleteDirectory deletes an empty directory/<uuid> record from the shared zone.
@@ -303,11 +337,7 @@ func (cd *CloudDocs) DeleteDirectory(ctx context.Context, uuid string) error {
 		return err
 	}
 	ops := deleteDirectoryRecordOperation(dirRec, lookupRecordTags(recs))
-	var out ckRecordsResponse
-	if err := cd.request(ctx, "records/modify", ckModifyRequest{Atomic: false, ZoneID: cd.zone, Operations: ops}, &out); err != nil {
-		return err
-	}
-	return checkRecordErrors("clouddocs delete directory", out.Records)
+	return cd.modify(ctx, "clouddocs delete directory", false, ops)
 }
 
 // documentBaseHash returns the CloudKit "basehash" field value for a file: the
