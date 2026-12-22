@@ -55,6 +55,10 @@ type Client struct {
 
 	drive *DriveService
 	mu    sync.Mutex // protects drive and Authenticate
+
+	// sharedWriteMu is held while changing something in a folder shared by another
+	// Apple ID. The server rejects changes made at the same time in the same zone.
+	sharedWriteMu sync.Mutex
 }
 
 // New creates a new iCloud API client and initializes its HTTP session

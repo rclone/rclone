@@ -170,13 +170,16 @@ type ckModifyRequest struct {
 
 // modify runs ops with records/modify.
 //
-// The server may reject a change made at the same time as another one in the zone.
-// It reports that for each record with HTTP status 200, so retry the operations it
-// rejected.
+// The server may reject a change made at the same time as another one in the zone,
+// for instance by the owner of the folder. It reports that for each record with HTTP
+// status 200, so retry the operations it rejected. ATOMIC_ERROR means that a record
+// was left alone because another one in the request failed.
 func (cd *CloudDocs) modify(ctx context.Context, operation string, atomic bool, ops []ckOperation) error {
 	post := cd.poster(ctx, "records/modify")
 	return cd.pacer.Call(func() (bool, error) {
 		var out ckRecordsResponse
+		cd.icloud.sharedWriteMu.Lock()
+		defer cd.icloud.sharedWriteMu.Unlock()
 		retry, err := post(ckModifyRequest{Atomic: atomic, ZoneID: cd.zone, Operations: ops}, &out)
 		if err != nil {
 			return retry, err
@@ -186,7 +189,7 @@ func (cd *CloudDocs) modify(ctx context.Context, operation string, atomic bool, 
 		for _, r := range out.Records {
 			switch r.ServerErrorCode {
 			case "":
-			case "TRY_AGAIN_LATER", "THROTTLED":
+			case "TRY_AGAIN_LATER", "THROTTLED", "ATOMIC_ERROR":
 				rejected[r.RecordName] = true
 			default:
 				failed = append(failed, r)
