@@ -207,7 +207,8 @@ func (f *Fs) putConnection(pc **conn, err error) {
 	*pc = nil
 	if err != nil {
 		// If not a regular SMB error then check the connection
-		if !(errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrPermission)) {
+		if !(errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrPermission) ||
+			errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirExists)) {
 			echoErr := c.smbSession.Echo()
 			if echoErr != nil {
 				fs.Debugf(f, "Connection failed, closing: %v", echoErr)

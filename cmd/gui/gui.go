@@ -98,6 +98,10 @@ Use --no-auth to disable authentication entirely:
 
     rclone gui --no-auth
 
+Note that with --no-auth every user and every program on the machine
+can control rclone through the RC API, which is equivalent to shell
+access as the user running rclone.
+
 Use --no-check-usage to turn off the GUI's automatic remote usage
 checks, which connect to every remote that supports them. This needs
 GUI version 1.2.1 or later and has no effect with --no-auth:

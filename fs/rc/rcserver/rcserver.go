@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -58,6 +59,7 @@ type Server struct {
 	pluginsHandler http.Handler
 	opt            *rc.Options
 	noAuth         bool // snapshot of opt.NoAuth at startup to prevent runtime mutation
+	crossOrigin    *http.CrossOriginProtection
 }
 
 func newServer(ctx context.Context, opt *rc.Options, mux *http.ServeMux) (*Server, error) {
@@ -83,6 +85,19 @@ func newServer(ctx context.Context, opt *rc.Options, mux *http.ServeMux) (*Serve
 		noAuth:         opt.NoAuth,
 	}
 
+	// Refuse cross-origin POSTs from browsers so a web page can't
+	// drive the rc with form or multipart requests, which browsers
+	// send without a CORS preflight. Origins allowed with
+	// --rc-allow-origin are trusted and "*" trusts them all.
+	if opt.HTTP.AllowOrigin != "*" {
+		s.crossOrigin = http.NewCrossOriginProtection()
+		if opt.HTTP.AllowOrigin != "" {
+			if err := s.crossOrigin.AddTrustedOrigin(opt.HTTP.AllowOrigin); err != nil {
+				fs.Logf(nil, "rc: --rc-allow-origin %q is not a valid origin so cross-origin requests will be refused: %v", opt.HTTP.AllowOrigin, err)
+			}
+		}
+	}
+
 	var err error
 	s.server, err = libhttp.NewServer(ctx,
 		libhttp.WithConfig(opt.HTTP),
@@ -98,6 +113,11 @@ func newServer(ctx context.Context, opt *rc.Options, mux *http.ServeMux) (*Serve
 		middleware.SetHeader("Accept-Ranges", "bytes"),
 		middleware.SetHeader("Server", "rclone/"+fs.Version),
 	)
+
+	// Without auth a DNS rebinding web page could read from the rc
+	if !s.server.UsingAuth() && !slices.Contains(opt.AllowHost, "*") {
+		router.Use(libhttp.MiddlewareLoopbackHost(opt.AllowHost, "--rc-allow-host"))
+	}
 
 	// Add the debug handler which is installed in the default mux.
 	// Only do this if auth is enabled.
@@ -137,7 +157,7 @@ func (s *Server) Serve() error {
 				loginToken := user + ":" + pass
 				parameters := url.Values{}
 				encodedToken := base64.URLEncoding.EncodeToString([]byte(loginToken))
-				fs.Debugf(nil, "login_token %q", encodedToken)
+				fs.Debugf(nil, "login_token %s", fs.RedactValue(fs.GetConfig(s.ctx), encodedToken))
 				parameters.Add("login_token", encodedToken)
 				openURL.RawQuery = parameters.Encode()
 				openURL.RawPath = "/#/login"
@@ -193,9 +213,44 @@ func bodyErrorStatus(err error) int {
 	return http.StatusBadRequest
 }
 
+// checkCrossOrigin returns an error if a browser has marked r as
+// coming from an origin which isn't trusted, whatever its method.
+func (s *Server) checkCrossOrigin(r *http.Request) error {
+	if s.crossOrigin == nil {
+		return nil
+	}
+	// Web pages only have http and https origins, so any other scheme
+	// is from an app with an embedded web view, e.g. tauri://localhost.
+	// Browsers set Sec-Fetch-Site on requests from extensions.
+	if r.Header.Get("Sec-Fetch-Site") == "" {
+		if u, err := url.Parse(r.Header.Get("Origin")); err == nil && u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" {
+			return nil
+		}
+	}
+	// Check passes GET, HEAD and OPTIONS without looking at the headers
+	post := *r
+	post.Method = http.MethodPost
+	return s.crossOrigin.Check(&post)
+}
+
+// isJSONContentType returns true if contentType is application/json
+func isJSONContentType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mediaType == "application/json"
+}
+
 func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, path string) {
 	ctx := r.Context()
 	contentType := r.Header.Get("Content-Type")
+
+	// A browser won't send application/json cross-origin without a
+	// CORS preflight, which only succeeds for --rc-allow-origin, so
+	// JSON requests with an Origin come from clients which aren't
+	// enforcing the same-origin policy and are let through.
+	if err := s.checkCrossOrigin(r); err != nil && !isJSONContentType(contentType) {
+		writeError(path, rc.Params{}, w, fmt.Errorf("refusing request: %w", err), http.StatusForbidden)
+		return
+	}
 
 	// Find the call and check authorisation before reading the
 	// body so rejected requests can't make the server use memory
@@ -288,7 +343,11 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request, path string)
 	}
 
 	fs.Debugf(nil, "rc: %q: with parameters %+v", path, in)
-	job, out, err := jobs.NewJob(ctx, call.Fn, in)
+	newJob := jobs.NewJob
+	if !s.noAuth && !s.server.UsingAuth() {
+		newJob = jobs.NewJobWithoutOptions
+	}
+	job, out, err := newJob(ctx, call.Fn, in)
 	if job != nil {
 		w.Header().Add("x-rclone-jobid", fmt.Sprintf("%d", job.ID))
 	}
@@ -384,9 +443,16 @@ func checkServeRemote(fsName string, authenticated bool) error {
 }
 
 func (s *Server) serveRemote(w http.ResponseWriter, r *http.Request, path string, fsName string) {
-	// Check we are allowed to instantiate this remote
-	authenticated := s.noAuth || s.server.UsingAuth()
+	// Check we are allowed to instantiate this remote. A web page
+	// doesn't need to read the response for instantiating a remote to
+	// do harm, so cross-origin requests from browsers are restricted
+	// like unauthenticated ones.
+	crossOriginErr := s.checkCrossOrigin(r)
+	authenticated := (s.noAuth || s.server.UsingAuth()) && crossOriginErr == nil
 	if err := checkServeRemote(fsName, authenticated); err != nil {
+		if crossOriginErr != nil {
+			err = fmt.Errorf("%w: %w", err, crossOriginErr)
+		}
 		writeError(path, nil, w, err, http.StatusForbidden)
 		return
 	}

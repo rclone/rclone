@@ -152,7 +152,7 @@ The main rclone commands with most used first
 
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable line-length -->
-- [rclone config](/commands/rclone_config/) - Enter an interactive configurationsession.
+- [rclone config](/commands/rclone_config/) - Enter an interactive configuration session.
 - [rclone copy](/commands/rclone_copy/) - Copy files from source to dest, skipping already copied.
 - [rclone sync](/commands/rclone_sync/) - Make source and dest identical, modifying destination only.
 - [rclone bisync](/commands/rclone_bisync/) - [Bidirectional synchronization](/bisync/) between two paths.
@@ -242,7 +242,7 @@ the config file (configured with `rclone config`).
 
 ### remote:/path/to/dir
 
-On most backends this is refers to the same directory as
+On most backends this refers to the same directory as
 `remote:path/to/dir` and that format should be preferred.  On a very
 small number of remotes (FTP, SFTP, Dropbox for business) this will
 refer to a different directory.  On these, paths without a leading `/`
@@ -1156,7 +1156,7 @@ to use half of it - 5 Mbit/s. This is 5/8 = 0.625 MiB/s so you would
 use a `--bwlimit 0.625M` parameter for rclone.
 
 On Unix systems (Linux, macOS, …) the bandwidth limiter can be toggled by
-sending a `SIGUSR2` signal to rclone. This allows to remove the limitations
+sending a `SIGUSR2` signal to rclone. This allows you to remove the limitations
 of a long running rclone transfer and to restore it back to the value specified
 with `--bwlimit` quickly when needed. Assuming there is only one rclone instance
 running, you can toggle the limiter like this:
@@ -1165,12 +1165,25 @@ running, you can toggle the limiter like this:
 kill -SIGUSR2 $(pidof rclone)
 ```
 
-If you configure rclone with a [remote control](/rc) then you can use
-change the bwlimit dynamically:
+If you configure rclone with a [remote control](/rc) then you can
+change `--bwlimit` while rclone is running with
+[options/set](/rc/#options-set), which accepts a timetable too:
+
+```console
+rclone rc options/set --json '{"main": {"BwLimit": "08:00,512k 19:00,off"}}'
+```
+
+You can also override the limit in force without changing `--bwlimit`
+with [core/bwlimit](/rc/#core-bwlimit), which also returns the limit
+in force:
 
 ```console
 rclone rc core/bwlimit rate=1M
 ```
+
+The override lasts until the `--bwlimit` timetable next changes or
+`--bwlimit` is changed with `options/set`. Changing other options with
+`options/set` leaves it alone.
 
 ### --bwlimit-file BwTimetable
 
@@ -1562,6 +1575,65 @@ triggering follow-on actions if data was copied, or skipping if not.
 NB: Enabling this option turns a usually non-fatal error into a potentially
 fatal one - please check and adjust your scripts accordingly!
 
+### --exec-allow stringArray {#exec-allow}
+
+Only run programs whose path matches one of these entries. With this
+set, rclone refuses to run any other program, for example one given
+with `--metadata-mapper`, `--password-command`, `--auth-proxy`,
+`--name-transform command=`, sftp's `ssh` or webdav's
+`bearer_token_command`. It can be given more than once.
+
+Each entry is an absolute path, which may use the glob syntax of the
+[filters](/filtering/#patterns):
+
+- `/opt/app/mapper` allows that one program
+- `/opt/app/` or `/opt/app/*` allows the programs directly in `/opt/app`
+- `/opt/app/**` allows every program under `/opt/app`
+- `/opt/app/{mapper,auth}` allows those two programs
+
+To match a glob character such as `{` or `[` in a path literally,
+escape it with `\`, except on Windows.
+
+An entry which is just a program name, such as `ssh`, is looked up on
+the `PATH` when rclone starts and allows only the program found there.
+
+Programs are matched by their absolute path with any symlinks
+resolved, as are the directories in an entry up to the first glob
+character. So a symlink in an allowed directory which points outside
+it isn't allowed. On Windows matching ignores case, `\` can't be used to
+escape glob characters, and the program's extension, such as `.exe`,
+is part of its path.
+
+Only the program is checked, not its arguments, so allowing a shell or
+an interpreter such as `/usr/bin/*`, `sh` or `python3` allows anything.
+Allow a directory only if no one else can write to it: anything which
+can put a program there can choose what rclone runs. rclone logs a
+warning for each entry it can write to itself.
+
+`--exec-allow` and `--exec-disable` can only be set on the command
+line or in the environment, not [over the rc](/rc/).
+
+When `--exec-allow` is set, an rc call can set an option which runs a
+program, such as `metadata_mapper`, to a program it allows. Without
+it, the rc can't set those options at all. See
+[options which run a program and the rc](/rc/#options-which-run-a-program-and-the-rc).
+
+They control the programs which options, and the
+[core/command](/rc/#core-command) rc call, make rclone run. They don't
+control programs which a command runs as part of its own work:
+`mount`, `umount` and `sudo` for `rclone nfsmount` (also when started
+with the [mount/mount](/rc/#mount-mount) rc call), the package manager
+for `rclone selfupdate`, `lsof` for `--dump openfiles`, and rclone
+itself for `--daemon`. Nor do they control programs which the
+libraries rclone uses run themselves, such as the Azure CLI `az`,
+which azureblob runs for `use_az` and may run for `env_auth`.
+
+### --exec-disable {#exec-disable}
+
+Refuse to run any program given by an option or the rc. This overrides
+`--exec-allow`. See [--exec-allow](#exec-allow) for which programs
+this covers.
+
 ### --fix-case
 
 Normally, a sync to a case insensitive dest (such as macOS / Windows) will
@@ -1597,6 +1669,17 @@ Note that if you use some flags, eg `--backup-dir` and if this is set
 to `0` rclone may build two remotes (one for the source or destination
 and one for the `--backup-dir` where it may have only built one
 before.
+
+This flag and `--fs-cache-expire-interval` can be changed while
+rclone is running with the [rc](/rc/) `options/set`, for example
+
+```console
+rclone rc options/set --json '{"main": {"FsCacheExpireDuration": "1h"}}'
+```
+
+Setting it to `0` this way stops new remotes being cached, but remotes
+already in the cache stay until they expire or are removed with
+`fscache/clear`.
 
 ### --fs-cache-expire-interval Duration
 
@@ -1656,8 +1739,19 @@ Use this option to set an HTTP proxy for all HTTP based services to
 use.
 
 Rclone also supports the standard HTTP proxy environment variables
-which it will pick up automatically. The is the way the HTTP proxy
+which it will pick up automatically. This is the way the HTTP proxy
 will normally be set but this flag can be used to override it.
+
+With the [rc](/rc/) this can be set for a single call with `_config`,
+or changed with `options/set`, for example
+
+```console
+rclone rc options/set --json '{"main": {"HTTPProxy": "http://proxy.example.com:3128"}}'
+```
+
+Remotes read this when they are created, so a change only affects
+remotes created afterwards. Call `fscache/clear` after changing it so
+remotes already created are made again with the new proxy.
 
 ### --human-readable
 
@@ -2134,6 +2228,10 @@ Setting `--max-buffer-memory` allows the buffer memory to be
 controlled so that it doesn't overwhelm the machine and allows
 `--transfers` to be set large.
 
+rclone reads this flag when it first allocates a buffer, so changing
+it later with the rc `options/set` has no effect. Restart rclone to
+change it.
+
 ### --max-connections int
 
 This sets the maximum number of concurrent calls to the backend API.
@@ -2203,6 +2301,19 @@ Use `--cutoff-mode` to modify this behaviour.
 
 Rclone will exit with exit code 10 if the duration limit is reached.
 
+### --max-errors int
+
+Rclone will stop transferring when this many errors have occurred.
+Errors from previous `--retries` attempts are counted too.
+Defaults to 0 (off).
+
+When the limit is reached no new transfers will be started. Transfers
+already in progress are not interrupted. With the default `--cutoff-mode`
+of `HARD` rclone stops with a fatal error, with `SOFT` it lets the
+transfers in progress finish.
+
+Rclone will exit with exit code 11 if the error limit is reached.
+
 ### --max-transfer SizeSuffix
 
 Rclone will stop transferring when it has reached the size specified.
@@ -2215,7 +2326,8 @@ Rclone will exit with exit code 8 if the transfer limit is reached.
 
 ### --cutoff-mode HARD|SOFT|CAUTIOUS
 
-Configure the behavior of `--max-transfer` and `--max-duration`.
+Configure the behavior of `--max-transfer`, `--max-duration` and
+`--max-errors`.
 
 `HARD` will stop transferring immediately when rclone reaches the limit.
 This is the default.
@@ -2224,6 +2336,7 @@ This is the default.
 
 `CAUTIOUS` will try to prevent rclone from reaching the limit. Only applicable
 for `--max-transfer`.
+For `--max-errors` it acts like `SOFT`.
 
 ### -M, --metadata
 
@@ -2915,6 +3028,16 @@ applications using it.
 This limit applies to all HTTP based backends and to the FTP and SFTP
 backends. It does not apply to the local backend or the Storj backend.
 
+The limit and `--tpslimit-burst` can be changed while rclone is
+running with the [rc](/rc/) `options/set`, for example
+
+```console
+rclone rc options/set --json '{"main": {"TPSLimit": 5}}'
+```
+
+The limit applies to the whole rclone process, so setting it with
+`_config` for a single rc call has no effect.
+
 See also `--tpslimit-burst`.
 
 ### --tpslimit-burst int
@@ -3124,6 +3247,10 @@ pages are returned less aggressively to the OS.
 
 It is possible this does not work well on all platforms so it is
 disabled by default; in the future it may be enabled by default.
+
+rclone reads this flag when it first allocates a buffer, so changing
+it later with the rc `options/set` has no effect. Restart rclone to
+change it.
 
 ### --use-server-modtime
 
@@ -3605,6 +3732,7 @@ it will log a high priority message if the retry was successful.
 - `9` - Operation successful, but no files transferred (Requires
   [`--error-on-no-transfer`](#error-on-no-transfer))
 - `10` - Duration exceeded - limit set by --max-duration reached
+- `11` - Errors exceeded - limit set by --max-errors reached
 
 ## Environment variables
 

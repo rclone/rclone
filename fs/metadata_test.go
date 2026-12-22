@@ -125,6 +125,16 @@ func TestMetadataMapper(t *testing.T) {
 		}, metadata)
 	})
 
+	t.Run("ExecDisable", func(t *testing.T) {
+		gci := fs.GetConfig(context.Background())
+		old := gci.ExecDisable
+		gci.ExecDisable = true
+		defer func() { gci.ExecDisable = old }()
+		o := object.NewMemoryObject("file.txt", now, []byte("hello"))
+		_, err := fs.GetMetadataOptions(ctx, f, o, nil)
+		assert.ErrorContains(t, err, "--exec-disable")
+	})
+
 	t.Run("Error", func(t *testing.T) {
 		o := object.NewMemoryObject("file.txt", now, []byte("hello")).WithMetadata(fs.Metadata{
 			"error": "Red Alert",
