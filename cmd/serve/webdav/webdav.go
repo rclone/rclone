@@ -722,27 +722,63 @@ func (h Handle) DeadProps() (map[xml.Name]webdav.Property, error) {
 	return properties, nil
 }
 
-// Patch changes modtime of the underlying resources, it returns ok for all properties, the error is from setModtime if any
-// FIXME does not check for invalid property and SetModTime error
+// Patch changes modtime of the underlying resource and reports unsupported properties as forbidden.
 func (h Handle) Patch(proppatches []webdav.Proppatch) ([]webdav.Propstat, error) {
 	var (
-		stat webdav.Propstat
-		err  error
+		stat          = webdav.Propstat{Status: http.StatusOK}
+		forbidden     = webdav.Propstat{Status: http.StatusForbidden}
+		conflict      = webdav.Propstat{Status: http.StatusConflict}
+		deadProps     map[xml.Name]webdav.Property
+		deadPropsRead bool
+		deadPropsErr  error
+		err           error
 	)
-	stat.Status = http.StatusOK
 	for _, patch := range proppatches {
 		for _, prop := range patch.Props {
-			stat.Props = append(stat.Props, webdav.Property{XMLName: prop.XMLName})
+			if patch.Remove {
+				if !deadPropsRead {
+					deadProps, deadPropsErr = h.DeadProps()
+					if deadPropsErr != nil {
+						return nil, deadPropsErr
+					}
+					deadPropsRead = true
+				}
+				if _, ok := deadProps[prop.XMLName]; !ok {
+					// RFC 4918 treats removing a property that is not present as a no-op.
+					stat.Props = append(stat.Props, webdav.Property{XMLName: prop.XMLName})
+					continue
+				}
+				forbidden.Props = append(forbidden.Props, webdav.Property{XMLName: prop.XMLName})
+				continue
+			}
+
 			if prop.XMLName.Space == "DAV:" && prop.XMLName.Local == "lastmodified" {
 				var modtimeUnix int64
-				modtimeUnix, err = strconv.ParseInt(string(prop.InnerXML), 10, 64)
-				if err == nil {
-					err = h.Handle.Node().SetModTime(time.Unix(modtimeUnix, 0))
+				modtimeUnix, parseErr := strconv.ParseInt(string(prop.InnerXML), 10, 64)
+				if parseErr != nil {
+					conflict.Props = append(conflict.Props, webdav.Property{XMLName: prop.XMLName})
+					continue
 				}
+				stat.Props = append(stat.Props, webdav.Property{XMLName: prop.XMLName})
+				err = h.Handle.Node().SetModTime(time.Unix(modtimeUnix, 0))
+				continue
 			}
+
+			forbidden.Props = append(forbidden.Props, webdav.Property{XMLName: prop.XMLName})
 		}
 	}
-	return []webdav.Propstat{stat}, err
+
+	propstats := make([]webdav.Propstat, 0, 2)
+	if len(stat.Props) != 0 || len(forbidden.Props) == 0 {
+		propstats = append(propstats, stat)
+	}
+	if len(forbidden.Props) != 0 {
+		propstats = append(propstats, forbidden)
+	}
+	if len(conflict.Props) != 0 {
+		propstats = append(propstats, conflict)
+	}
+	return propstats, err
 }
 
 // FileInfo represents info about a file satisfying os.FileInfo and
