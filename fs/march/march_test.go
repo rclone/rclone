@@ -14,6 +14,7 @@ import (
 
 	_ "github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/list"
@@ -376,6 +377,62 @@ func TestMarchNoProcessDstOnly(t *testing.T) {
 			fstest.CompareItems(t, mt.srcOnly, srcOnly, test.dirSrcOnly, precision, "srcOnly")
 			assert.Empty(t, mt.dstOnly, "dstOnly should be empty with NoProcessDstOnly")
 			fstest.CompareItems(t, mt.match, match, test.dirMatch, precision, "match")
+		})
+	}
+}
+
+func TestMarchFastListMissingDst(t *testing.T) {
+	for _, test := range []struct {
+		what      string
+		maxDepth  int
+		filesFrom []string
+		want      []string
+	}{
+		{what: "unlimited", maxDepth: -1, want: []string{"file", "sub", "sub/file"}},
+		{what: "max depth 1", maxDepth: 1, want: []string{"file", "sub"}},
+		{what: "files from", maxDepth: -1, filesFrom: []string{"sub/file"}, want: []string{"sub", "sub/file"}},
+	} {
+		t.Run(test.what, func(t *testing.T) {
+			r := fstest.NewRun(t)
+			r.WriteFile("file", "hello world", t1)
+			r.WriteFile("sub/file", "hello world", t1)
+
+			ctx := accounting.WithStatsGroup(context.Background(), t.Name())
+			ctx, ci := fs.AddConfig(ctx)
+			ci.UseListR = true
+			ci.MaxDepth = test.maxDepth
+			ctx, fi := filter.AddConfig(ctx)
+			for _, file := range test.filesFrom {
+				require.NoError(t, fi.AddFile(file))
+			}
+
+			fdst, err := fs.NewFs(ctx, r.LocalName+"/missing")
+			require.NoError(t, err)
+			// Local backend doesn't implement ListR, so monkey patch it for this test
+			fdst.Features().ListR = func(ctx context.Context, dir string, callback fs.ListRCallback) error {
+				_, err := fdst.List(ctx, dir)
+				return err
+			}
+
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			mt := &marchTester{ctx: ctx, cancel: cancel}
+			m := &March{
+				Ctx:      ctx,
+				Fdst:     fdst,
+				Fsrc:     r.Flocal,
+				Callback: mt,
+			}
+			require.NoError(t, m.Run(ctx))
+
+			var got []string
+			for _, entry := range mt.srcOnly {
+				got = append(got, entry.Remote())
+			}
+			assert.ElementsMatch(t, test.want, got)
+			assert.Empty(t, mt.dstOnly)
+			assert.Empty(t, mt.match)
+			assert.Equal(t, int64(0), accounting.Stats(ctx).GetErrors())
 		})
 	}
 }
