@@ -429,6 +429,10 @@ func TestRc(t *testing.T) {
 // directory and returns the server URL. It is used by the Overwrite tests
 // which need to exercise mutating verbs such as MKCOL and MOVE.
 func startWritableServer(t *testing.T) string {
+	return startWritableServerWithEtag(t, "")
+}
+
+func startWritableServerWithEtag(t *testing.T, etagHash string) string {
 	t.Helper()
 
 	f, err := fs.NewFs(context.Background(), t.TempDir())
@@ -436,6 +440,7 @@ func startWritableServer(t *testing.T) string {
 
 	opt := Opt
 	opt.HTTP.ListenAddr = []string{testBindAddress}
+	opt.EtagHash = etagHash
 
 	w, err := newWebDAV(context.Background(), f, &opt, &vfscommon.Opt, &proxy.Opt)
 	require.NoError(t, err)
@@ -457,6 +462,79 @@ func mkcol(t *testing.T, baseURL, path string) {
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 	require.Equal(t, http.StatusCreated, resp.StatusCode, "MKCOL %s", path)
+}
+
+func TestProppatch(t *testing.T) {
+	baseURL := startWritableServerWithEtag(t, "MD5")
+	request := func(method, path, body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(method, baseURL+path, strings.NewReader(body))
+		require.NoError(t, err)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/xml")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, resp.Body.Close()) }()
+		responseBody, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, string(responseBody)
+	}
+
+	status, _ := request("PUT", "/file", "content")
+	require.Equal(t, http.StatusCreated, status)
+
+	unsupportedPatch := `<D:propertyupdate xmlns:D="DAV:" xmlns:foo="http://example.com/"><D:set><D:prop><foo:foo>bar</foo:foo></D:prop></D:set></D:propertyupdate>`
+	status, body := request("PROPPATCH", "/file", unsupportedPatch)
+	assert.Equal(t, http.StatusMultiStatus, status)
+	assert.Contains(t, body, "HTTP/1.1 403 Forbidden")
+
+	propfindUnsupported := `<D:propfind xmlns:D="DAV:" xmlns:foo="http://example.com/"><D:prop><foo:foo/></D:prop></D:propfind>`
+	status, body = request("PROPFIND", "/file", propfindUnsupported)
+	assert.Equal(t, http.StatusMultiStatus, status)
+	assert.Contains(t, body, "HTTP/1.1 404 Not Found")
+
+	removeUnsupported := `<D:propertyupdate xmlns:D="DAV:" xmlns:foo="http://example.com/"><D:remove><D:prop><foo:foo/></D:prop></D:remove></D:propertyupdate>`
+	status, body = request("PROPPATCH", "/file", removeUnsupported)
+	assert.Equal(t, http.StatusMultiStatus, status)
+	assert.Contains(t, body, "HTTP/1.1 200 OK")
+
+	removeReadOnly := `<D:propertyupdate xmlns:D="DAV:" xmlns:oc="http://owncloud.org/ns"><D:remove><D:prop><oc:checksums/></D:prop></D:remove></D:propertyupdate>`
+	status, body = request("PROPPATCH", "/file", removeReadOnly)
+	assert.Equal(t, http.StatusMultiStatus, status)
+	assert.Contains(t, body, "HTTP/1.1 403 Forbidden")
+
+	removeLastModified := `<D:propertyupdate xmlns:D="DAV:"><D:remove><D:prop><D:lastmodified/></D:prop></D:remove></D:propertyupdate>`
+	status, body = request("PROPPATCH", "/file", removeLastModified)
+	assert.Equal(t, http.StatusMultiStatus, status)
+	assert.Contains(t, body, "HTTP/1.1 403 Forbidden")
+
+	invalidLastModified := `<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><D:lastmodified>nonsense</D:lastmodified></D:prop></D:set></D:propertyupdate>`
+	status, body = request("PROPPATCH", "/file", invalidLastModified)
+	assert.Equal(t, http.StatusMultiStatus, status)
+	assert.Contains(t, body, "HTTP/1.1 409 Conflict")
+
+	const firstModTime = "1700000000"
+	lastModifiedPatch := `<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><D:lastmodified>` + firstModTime + `</D:lastmodified></D:prop></D:set></D:propertyupdate>`
+	status, body = request("PROPPATCH", "/file", lastModifiedPatch)
+	assert.Equal(t, http.StatusMultiStatus, status)
+	assert.Contains(t, body, "HTTP/1.1 200 OK")
+
+	propfindLastModified := `<D:propfind xmlns:D="DAV:"><D:prop><D:lastmodified/></D:prop></D:propfind>`
+	status, body = request("PROPFIND", "/file", propfindLastModified)
+	assert.Equal(t, http.StatusMultiStatus, status)
+	assert.Contains(t, body, firstModTime)
+
+	const mixedModTime = "1800000000"
+	mixedPatch := `<D:propertyupdate xmlns:D="DAV:" xmlns:foo="http://example.com/"><D:set><D:prop><D:lastmodified>` + mixedModTime + `</D:lastmodified><foo:foo>bar</foo:foo></D:prop></D:set></D:propertyupdate>`
+	status, body = request("PROPPATCH", "/file", mixedPatch)
+	assert.Equal(t, http.StatusMultiStatus, status)
+	assert.Contains(t, body, "HTTP/1.1 200 OK")
+	assert.Contains(t, body, "HTTP/1.1 403 Forbidden")
+
+	status, body = request("PROPFIND", "/file", propfindLastModified)
+	assert.Equal(t, http.StatusMultiStatus, status)
+	assert.Contains(t, body, mixedModTime)
 }
 
 // TestMoveDefaultsToOverwrite is a regression test for
