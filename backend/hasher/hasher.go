@@ -440,7 +440,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		return nil, err
 	}
 	_ = f.db.Do(true, &kvMove{
-		src: path.Join(f.Fs.Root(), src.Remote()),
+		src: path.Join(o.f.Fs.Root(), src.Remote()),
 		dst: path.Join(f.Fs.Root(), remote),
 		dir: false,
 		fs:  f,

@@ -8,6 +8,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/obscure"
+	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
@@ -165,6 +166,46 @@ func (f *Fs) testSetModTimeKeepsHash(t *testing.T) {
 	_ = operations.Purge(ctx, f, dirName)
 }
 
+func (f *Fs) testMoveKeepsHash(t *testing.T) {
+	ctx := context.Background()
+
+	const srcDir = "move_hash_src"
+	const dstDir = "move_hash_dst"
+	const fileName = "file_move_1"
+	const longTime = fs.ModTimeNotSupported
+	hashType := f.keepHashes.GetOne()
+
+	if f.opt.MaxAge <= 0 {
+		t.Skip("hash cache is disabled")
+	}
+	if f.Features().Move == nil {
+		t.Skip("server-side move is not supported")
+	}
+
+	// two hasher remotes with different roots, as moveto makes them
+	srcFs, err := fs.NewFs(ctx, fspath.JoinRootPath(fs.ConfigString(f), srcDir))
+	require.NoError(t, err)
+	dstFs, err := fs.NewFs(ctx, fspath.JoinRootPath(fs.ConfigString(f), dstDir))
+	require.NoError(t, err)
+
+	src := putFile(ctx, t, srcFs, fileName, "move content")
+	hash1, err := f.getRawHash(ctx, hashType, srcDir+"/"+fileName, anyFingerprint, longTime)
+	require.NoError(t, err)
+	require.NotEmpty(t, hash1)
+
+	_, err = dstFs.Features().Move(ctx, src, fileName)
+	require.NoError(t, err)
+
+	hash2, err := f.getRawHash(ctx, hashType, dstDir+"/"+fileName, anyFingerprint, longTime)
+	assert.NoError(t, err)
+	assert.Equal(t, hash1, hash2, "hash should move with the file")
+	_, err = f.getRawHash(ctx, hashType, srcDir+"/"+fileName, anyFingerprint, longTime)
+	assert.Error(t, err, "hash should be gone from the old path")
+
+	_ = operations.Purge(ctx, f, srcDir)
+	_ = operations.Purge(ctx, f, dstDir)
+}
+
 // InternalTest dispatches all internal tests
 func (f *Fs) InternalTest(t *testing.T) {
 	if !kv.Supported() {
@@ -173,6 +214,7 @@ func (f *Fs) InternalTest(t *testing.T) {
 	t.Run("UploadFromCrypt", f.testUploadFromCrypt)
 	t.Run("UpdateStoresHash", f.testUpdateStoresHash)
 	t.Run("SetModTimeKeepsHash", f.testSetModTimeKeepsHash)
+	t.Run("MoveKeepsHash", f.testMoveKeepsHash)
 }
 
 var _ fstests.InternalTester = (*Fs)(nil)
