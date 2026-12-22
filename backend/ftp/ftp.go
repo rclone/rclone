@@ -1497,15 +1497,14 @@ func (o *Object) Remove(ctx context.Context) (err error) {
 		return err
 	}
 	if info.IsDir {
-		err = o.fs.Rmdir(ctx, o.remote)
-	} else {
-		c, err := o.fs.getFtpConnection(ctx)
-		if err != nil {
-			return fmt.Errorf("Remove: %w", err)
-		}
-		err = c.Delete(o.fs.opt.Enc.FromStandardPath(path))
-		o.fs.putFtpConnection(&c, err)
+		return o.fs.Rmdir(ctx, o.remote)
 	}
+	c, err := o.fs.getFtpConnection(ctx)
+	if err != nil {
+		return fmt.Errorf("Remove: %w", err)
+	}
+	err = c.Delete(o.fs.opt.Enc.FromStandardPath(path))
+	o.fs.putFtpConnection(&c, err)
 	return err
 }
 
