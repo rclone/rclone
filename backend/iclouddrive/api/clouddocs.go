@@ -13,20 +13,9 @@ import (
 )
 
 // CloudDocs is a thin CloudKit (ckdatabasews) client for the com.apple.clouddocs
-// container, shared database. It is used for operations that the drivews/docws
-// endpoints cannot perform — most importantly placing a document inside a folder
-// shared by another Apple ID (a FOLDER_IN_SHARED_FOLDER), which is only reachable
-// through the owner's CloudKit zone.
-//
-// The drivews/docws layer returns HTTP 400 for any write whose parent is a
-// FOLDER_IN_SHARED_FOLDER. The workaround implemented here is:
-//
-//  1. upload the document into the share ROOT the normal way (drivews performs the
-//     Protected Cloud Storage chaining server-side, because the share root is an
-//     addressable SHARED_FOLDER);
-//  2. re-parent the resulting record into the target sub-folder via a CloudKit
-//     records/modify "update". The server re-chains PCS itself, because the record
-//     already carries its own PCS key — so no client-side PCS crypto is required.
+// container, shared database. It is used to move and delete items inside a folder
+// shared by another Apple ID, and to rename the new version of a file when
+// overwriting one. The drivews trash and move endpoints only work in our own zone.
 //
 // Every request goes through the backend pacer (rate-limit / retry), and re-auths
 // on a 401/421/423 once, exactly like the rest of the api package.
@@ -42,19 +31,21 @@ type CloudDocs struct {
 type CKZoneID struct {
 	ZoneName        string `json:"zoneName"`
 	OwnerRecordName string `json:"ownerRecordName"`
-	ZoneType        string `json:"zoneType"`
+	ZoneType        string `json:"zoneType,omitempty"`
 }
 
-// CloudDocsService returns a CloudDocs client, or nil if the account has no
-// ckdatabasews web service (in which case shared-subfolder writes are unsupported).
+// CloudDocsService returns a CloudDocs client for the zone the share is in.
 // The pacer and shouldRetry are threaded through so every ckdatabasews request is
 // rate-limited and retried like the rest of the package.
-func (c *Client) CloudDocsService(pacer *fs.Pacer, shouldRetry ShouldRetryFunc) *CloudDocs {
+func (c *Client) CloudDocsService(pacer *fs.Pacer, shouldRetry ShouldRetryFunc, share *ShareID) (*CloudDocs, error) {
 	ws := c.Session.AccountInfo.Webservices["ckdatabasews"]
 	if ws == nil || ws.URL == "" {
-		return nil
+		return nil, errors.New("can't change items in a shared folder: account has no ckdatabasews service")
 	}
-	return &CloudDocs{icloud: c, url: ws.URL, pacer: pacer, shouldRetry: shouldRetry}
+	if share == nil || share.ZoneID.ZoneName == "" || share.ZoneID.OwnerRecordName == "" {
+		return nil, errors.New("can't change items in a shared folder: unknown share")
+	}
+	return &CloudDocs{icloud: c, url: ws.URL, zone: &share.ZoneID, pacer: pacer, shouldRetry: shouldRetry}, nil
 }
 
 // request POSTs body to the shared ckdatabasews endpoint sub (e.g. "records/modify")
@@ -94,46 +85,6 @@ func (cd *CloudDocs) request(ctx context.Context, sub string, body, response any
 	})
 }
 
-// ckZonesListResponse is the reply to zones/list.
-type ckZonesListResponse struct {
-	Zones []struct {
-		ZoneID CKZoneID `json:"zoneID"`
-	} `json:"zones"`
-}
-
-// Zone returns the shared CloudDocs zone, discovering and caching it on first use
-// via zones/list. It prefers the zone named defaultZone; if the account
-// participates in several shared zones and none carries that name, it falls back to
-// the first and logs the ambiguity.
-func (cd *CloudDocs) Zone(ctx context.Context) (*CKZoneID, error) {
-	if cd.zone != nil {
-		return cd.zone, nil
-	}
-	var out ckZonesListResponse
-	if err := cd.request(ctx, "zones/list", struct{}{}, &out); err != nil {
-		return nil, err
-	}
-	for i := range out.Zones {
-		if out.Zones[i].ZoneID.ZoneName == defaultZone {
-			cd.zone = &out.Zones[i].ZoneID
-			return cd.zone, nil
-		}
-	}
-	if len(out.Zones) == 0 {
-		return nil, errors.New("no shared clouddocs zone found")
-	}
-	if len(out.Zones) > 1 {
-		names := make([]string, len(out.Zones))
-		for i := range out.Zones {
-			names[i] = out.Zones[i].ZoneID.ZoneName
-		}
-		fs.Logf(nil, "iclouddrive: %d shared CloudDocs zones %v and none named %q; using first (%q)",
-			len(out.Zones), names, defaultZone, out.Zones[0].ZoneID.ZoneName)
-	}
-	cd.zone = &out.Zones[0].ZoneID
-	return cd.zone, nil
-}
-
 // ckRecordRef names a single record, for records/lookup.
 type ckRecordRef struct {
 	RecordName string `json:"recordName"`
@@ -160,16 +111,12 @@ type ckRecordsResponse struct {
 }
 
 func (cd *CloudDocs) lookup(ctx context.Context, recordNames ...string) ([]ckRecord, error) {
-	zone, err := cd.Zone(ctx)
-	if err != nil {
-		return nil, err
-	}
 	refs := make([]ckRecordRef, 0, len(recordNames))
 	for _, rn := range recordNames {
 		refs = append(refs, ckRecordRef{RecordName: rn})
 	}
 	var out ckRecordsResponse
-	if err := cd.request(ctx, "records/lookup", ckLookupRequest{ZoneID: zone, Records: refs}, &out); err != nil {
+	if err := cd.request(ctx, "records/lookup", ckLookupRequest{ZoneID: cd.zone, Records: refs}, &out); err != nil {
 		return nil, err
 	}
 	return out.Records, nil
@@ -217,8 +164,8 @@ type ckModifyRequest struct {
 // name. The matching documentContent/<uuid> follows automatically (its parent is
 // the structure).
 //
-// uuid is the bare record UUID (e.g. the docwsid of the just-uploaded file, which
-// CloudDocs reuses as the structure/content record name). The current
+// uuid is the bare record UUID (the document ID of the file, which CloudDocs
+// reuses as the structure/content record name). The current
 // recordChangeTag is fetched automatically.
 func (cd *CloudDocs) ReparentStructure(ctx context.Context, uuid, targetDirUUID, leaf string) error {
 	return cd.reparent(ctx, "documentStructure/"+strings.ToUpper(uuid), targetDirUUID, documentNameFields(leaf))
@@ -226,11 +173,7 @@ func (cd *CloudDocs) ReparentStructure(ctx context.Context, uuid, targetDirUUID,
 
 // ReparentDirectory moves the directory/<uuid> record under a new parent
 // directory/<targetDirUUID>, within the shared zone, and sets its visible leaf
-// name. It is the folder counterpart of ReparentStructure: a fresh directory
-// record cannot be created inside a shared sub-folder (the server rejects it for
-// lacking a PCS key), so a folder is first placed in the share root the normal way
-// which gives it a PCS key, and then re-parented here. The server re-chains PCS
-// itself because the record already carries its own key.
+// name. It is the folder counterpart of ReparentStructure.
 func (cd *CloudDocs) ReparentDirectory(ctx context.Context, uuid, targetDirUUID, leaf string) error {
 	return cd.reparent(ctx, directoryRecordName(uuid), targetDirUUID, directoryNameFields(leaf))
 }
@@ -241,10 +184,6 @@ func (cd *CloudDocs) ReparentDirectory(ctx context.Context, uuid, targetDirUUID,
 // PCS to the new parent. Both document-structure and directory records are
 // CloudKit recordType "structure".
 func (cd *CloudDocs) reparent(ctx context.Context, recordName, targetDirUUID string, fields map[string]ckField) error {
-	zone, err := cd.Zone(ctx)
-	if err != nil {
-		return err
-	}
 	recs, err := cd.lookup(ctx, recordName)
 	if err != nil {
 		return err
@@ -262,12 +201,12 @@ func (cd *CloudDocs) reparent(ctx context.Context, recordName, targetDirUUID str
 		Value: ckReference{
 			RecordName: dirRecordName,
 			Action:     "VALIDATE",
-			ZoneID:     zone,
+			ZoneID:     cd.zone,
 		},
 	}
 	body := ckModifyRequest{
 		Atomic: true,
-		ZoneID: zone,
+		ZoneID: cd.zone,
 		Operations: []ckOperation{{
 			OperationType: "update",
 			Record: ckRecordModify{
@@ -341,10 +280,6 @@ func checkRecordErrors(operation string, records []ckRecord) error {
 // record UUID from the shared zone. Used to remove or overwrite files that live
 // inside a shared sub-folder, which the drivews trash endpoint cannot touch.
 func (cd *CloudDocs) DeleteFile(ctx context.Context, uuid string) error {
-	zone, err := cd.Zone(ctx)
-	if err != nil {
-		return err
-	}
 	contentRec, structRec := documentRecordNames(uuid)
 	recs, err := cd.lookup(ctx, contentRec, structRec)
 	if err != nil {
@@ -352,7 +287,7 @@ func (cd *CloudDocs) DeleteFile(ctx context.Context, uuid string) error {
 	}
 	ops := deleteRecordOperations(contentRec, structRec, lookupRecordTags(recs))
 	var out ckRecordsResponse
-	if err := cd.request(ctx, "records/modify", ckModifyRequest{Atomic: false, ZoneID: zone, Operations: ops}, &out); err != nil {
+	if err := cd.request(ctx, "records/modify", ckModifyRequest{Atomic: false, ZoneID: cd.zone, Operations: ops}, &out); err != nil {
 		return err
 	}
 	return checkRecordErrors("clouddocs delete file", out.Records)
@@ -362,10 +297,6 @@ func (cd *CloudDocs) DeleteFile(ctx context.Context, uuid string) error {
 // It is used for rmdir of shared sub-directories; callers must verify emptiness
 // first because this is not a recursive purge operation.
 func (cd *CloudDocs) DeleteDirectory(ctx context.Context, uuid string) error {
-	zone, err := cd.Zone(ctx)
-	if err != nil {
-		return err
-	}
 	dirRec := directoryRecordName(uuid)
 	recs, err := cd.lookup(ctx, dirRec)
 	if err != nil {
@@ -373,42 +304,14 @@ func (cd *CloudDocs) DeleteDirectory(ctx context.Context, uuid string) error {
 	}
 	ops := deleteDirectoryRecordOperation(dirRec, lookupRecordTags(recs))
 	var out ckRecordsResponse
-	if err := cd.request(ctx, "records/modify", ckModifyRequest{Atomic: false, ZoneID: zone, Operations: ops}, &out); err != nil {
+	if err := cd.request(ctx, "records/modify", ckModifyRequest{Atomic: false, ZoneID: cd.zone, Operations: ops}, &out); err != nil {
 		return err
 	}
 	return checkRecordErrors("clouddocs delete directory", out.Records)
 }
 
-// ckZoneChangesRequestZone names a zone (and an optional resume token) in a
-// changes/zone request.
-type ckZoneChangesRequestZone struct {
-	ZoneID    *CKZoneID `json:"zoneID"`
-	SyncToken string    `json:"syncToken,omitempty"`
-}
-
-// ckZoneChangesRequest is the body of a changes/zone request.
-type ckZoneChangesRequest struct {
-	Zones []ckZoneChangesRequestZone `json:"zones"`
-}
-
-// ckZoneChangesResponse is the reply to changes/zone.
-type ckZoneChangesResponse struct {
-	Zones []struct {
-		Records []struct {
-			RecordName string `json:"recordName"`
-			RecordType string `json:"recordType"`
-			Fields     map[string]struct {
-				Value any `json:"value"`
-			} `json:"fields"`
-		} `json:"records"`
-		SyncToken  string `json:"syncToken"`
-		MoreComing bool   `json:"moreComing"`
-	} `json:"zones"`
-}
-
 // documentBaseHash returns the CloudKit "basehash" field value for a file: the
-// base64 of SHA256 over the basename with its extension stripped. This is how a
-// documentStructure records the file's name, and how FindFileUUID matches it.
+// base64 of SHA256 over the basename with its extension stripped.
 func documentBaseHash(leaf string) string {
 	basename, _ := documentNameParts(leaf)
 	return nameBaseHash(basename)
@@ -461,74 +364,5 @@ func directoryNameFields(leaf string) map[string]ckField {
 			Value: base64.StdEncoding.EncodeToString([]byte(leaf)),
 			Type:  "ENCRYPTED_BYTES",
 		},
-	}
-}
-
-// FindFileUUID looks up the record UUID of the file named leaf inside the shared
-// directory directory/<dirUUID>. CloudDocs record types are not query-indexable, so
-// it enumerates the zone (changes/zone) and matches a documentStructure whose parent
-// is that directory and whose basehash equals SHA256(basename-without-ext). Returns
-// "" if not found.
-func (cd *CloudDocs) FindFileUUID(ctx context.Context, dirUUID, leaf string) (string, error) {
-	return cd.findChildStructureUUID(ctx, dirUUID, leaf, "documentStructure/", "structure")
-}
-
-// FindDirectoryUUID looks up the record UUID of the directory named leaf inside
-// the shared directory directory/<dirUUID>. It is needed for nested shared
-// directories returned by docws enumerate without a drivewsid.
-func (cd *CloudDocs) FindDirectoryUUID(ctx context.Context, dirUUID, leaf string) (string, error) {
-	return cd.findChildStructureUUID(ctx, dirUUID, leaf, "directory/", "")
-}
-
-func (cd *CloudDocs) findChildStructureUUID(ctx context.Context, dirUUID, leaf, recordPrefix, recordType string) (string, error) {
-	zone, err := cd.Zone(ctx)
-	if err != nil {
-		return "", err
-	}
-	wantHash := documentBaseHash(leaf)
-	if recordPrefix == "directory/" {
-		wantHash = directoryBaseHash(leaf)
-	}
-	wantParent := "directory/" + strings.ToUpper(dirUUID)
-
-	syncToken := ""
-	for {
-		zoneReq := ckZoneChangesRequestZone{ZoneID: zone, SyncToken: syncToken}
-		var out ckZoneChangesResponse
-		if err := cd.request(ctx, "changes/zone", ckZoneChangesRequest{Zones: []ckZoneChangesRequestZone{zoneReq}}, &out); err != nil {
-			return "", err
-		}
-		if len(out.Zones) == 0 {
-			return "", nil
-		}
-		z := out.Zones[0]
-		for _, r := range z.Records {
-			if recordType != "" && r.RecordType != recordType {
-				continue
-			}
-			if !strings.HasPrefix(r.RecordName, recordPrefix) {
-				continue
-			}
-			bh, _ := r.Fields["basehash"].Value.(string)
-			if bh != wantHash {
-				continue
-			}
-			if pv, ok := r.Fields["parent"].Value.(map[string]any); ok {
-				if rn, _ := pv["recordName"].(string); rn == wantParent {
-					return strings.TrimPrefix(r.RecordName, recordPrefix), nil
-				}
-			}
-		}
-		// Stop when the server says there is nothing more, or when it claims more is
-		// coming but the resume token did not advance (empty or unchanged) — otherwise
-		// we would re-request the same page forever.
-		if !z.MoreComing {
-			return "", nil
-		}
-		if z.SyncToken == "" || z.SyncToken == syncToken {
-			fs.Debugf(nil, "iclouddrive: clouddocs changes/zone set moreComing but syncToken did not advance; stopping enumeration")
-			return "", nil
-		}
-		syncToken = z.SyncToken
 	}
 }

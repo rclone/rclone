@@ -163,8 +163,8 @@ func TestCheckRecordErrors(t *testing.T) {
 	assert.Contains(t, err.Error(), "op failed for directory/A: not allowed (ACCESS_DENIED)")
 }
 
-// TestDocumentBaseHash checks the basehash used to locate a document by name inside
-// a shared folder: base64(SHA256(basename)) with the extension stripped.
+// TestDocumentBaseHash checks the basehash stored with the name of a document:
+// base64(SHA256(basename)) with the extension stripped.
 func TestDocumentBaseHash(t *testing.T) {
 	// base64(sha256("report")), computed independently.
 	const reportHash = "hF6RgxMZ6JxNZWvbgMJ4rAmnIw1h5d/S4bH7tDasiRc="
@@ -196,7 +196,7 @@ func TestDocumentBaseHashEdgeCases(t *testing.T) {
 }
 
 // TestDocumentNameParts checks the name splitting used when rewriting a
-// temporary shared-root upload to its final CloudDocs name.
+// temporary upload to its final CloudDocs name.
 func TestDocumentNameParts(t *testing.T) {
 	for _, tc := range []struct {
 		leaf, base, ext string
@@ -216,7 +216,7 @@ func TestDocumentNameParts(t *testing.T) {
 }
 
 // TestDocumentNameFields checks the CloudDocs structure fields used to rename a
-// temporary shared-root upload during re-parenting.
+// temporary upload during re-parenting.
 func TestDocumentNameFields(t *testing.T) {
 	fields := documentNameFields("report.txt")
 
@@ -240,4 +240,22 @@ func TestDirectoryNameFields(t *testing.T) {
 	assert.Equal(t, "ENCRYPTED_BYTES", fields["encryptedBasename"].Type)
 	_, ok := fields["extension"]
 	assert.False(t, ok)
+}
+
+// TestCloudDocsServiceErrors checks that a missing service or share is an error
+// rather than a request to the wrong zone.
+func TestCloudDocsServiceErrors(t *testing.T) {
+	share := &ShareID{ZoneID: CKZoneID{ZoneName: "zone", OwnerRecordName: "owner"}}
+	c := &Client{Session: NewSession()}
+	_, err := c.CloudDocsService(nil, nil, share)
+	require.ErrorContains(t, err, "ckdatabasews")
+
+	c.Session.AccountInfo.Webservices = map[string]*webService{"ckdatabasews": {URL: "https://example.invalid"}}
+	for _, bad := range []*ShareID{nil, {}, {ZoneID: CKZoneID{ZoneName: "zone"}}} {
+		_, err = c.CloudDocsService(nil, nil, bad)
+		require.ErrorContains(t, err, "unknown share")
+	}
+	cd, err := c.CloudDocsService(nil, nil, share)
+	require.NoError(t, err)
+	assert.Equal(t, &share.ZoneID, cd.zone)
 }

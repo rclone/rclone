@@ -6,27 +6,24 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestIsSharedFolderChildID covers the classification used to decide whether an
-// item lives inside a folder shared by another Apple ID and therefore must be
-// addressed through the docws endpoints by item_id rather than by drivewsid.
+// item lives inside a folder shared by another Apple ID.
 func TestIsSharedFolderChildID(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		drivewsid string
 		want      bool
 	}{
-		{"empty is a shared child (docws-only item)", "", true},
+		{"empty", "", false},
 		{"folder in shared folder", "FOLDER_IN_SHARED_FOLDER::com.apple.CloudDocs::ABC-123", true},
 		{"file in shared folder", "FILE_IN_SHARED_FOLDER::com.apple.CloudDocs::ABC-123", true},
 		{"own-zone folder", "FOLDER::com.apple.CloudDocs::ABC-123", false},
 		{"own-zone file", "FILE::com.apple.CloudDocs::ABC-123", false},
-		{"share root folder is addressable", "SHARED_FOLDER::com.apple.CloudDocs::ABC-123", false},
+		{"shared folder itself", "SHARED_FOLDER::com.apple.CloudDocs::ABC-123", false},
 		{"garbage without separators", "garbage", false},
-		// HasPrefix matches the docType only after DeconstructDriveID has confirmed
-		// there are three "::"-separated components; a bare prefix without the zone
-		// and doc id deconstructs to an empty docType and is therefore not a child.
 		{"prefix without full triple", "FOLDER_IN_SHARED_FOLDER::zone", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -140,24 +137,42 @@ func TestDocumentDriveID(t *testing.T) {
 	assert.Equal(t, "FILE::com.apple.CloudDocs::D2", noZone.DriveID())
 }
 
-// TestDriveItemShareID checks that drivews shared-root metadata preserves the
-// CloudDocs share record name needed to address files directly in a shared root.
-func TestDriveItemShareID(t *testing.T) {
-	var item DriveItem
-	err := json.Unmarshal([]byte(`{
-		"drivewsid": "SHARED_FOLDER::com.apple.CloudDocs::D1",
-		"shareID": {
-			"shareName": "SHARE-1",
-			"recordName": "SHARE-1",
-			"zoneID": {
-				"zoneName": "com.apple.CloudDocs",
-				"ownerRecordName": "_owner",
-				"zoneType": "REGULAR_CUSTOM_ZONE"
+// TestReceivedShare checks which items count as shared with us, and that the share
+// survives being decoded and sent back.
+func TestReceivedShare(t *testing.T) {
+	const share = `{"shareName":"s","recordName":"root-record","zoneID":{"zoneName":"zone","ownerRecordName":"owner","zoneType":"REGULAR_CUSTOM_ZONE"}}`
+	for _, tc := range []struct {
+		id, share string
+		want      bool
+	}{
+		{"SHARED_FOLDER::zone::alias", "TO_ME", true},
+		{"FOLDER_IN_SHARED_FOLDER::zone::nested", "TO_ME", true},
+		{"FILE_IN_SHARED_FOLDER::zone::file", "TO_ME", true},
+		{"FOLDER::zone::mine", "BY_ME", false},
+		{"FOLDER::zone::mine", "", false},
+		{"SHARED_FOLDER::zone::alias", "BY_ME", false},
+	} {
+		t.Run(tc.id+" "+tc.share, func(t *testing.T) {
+			var item DriveItem
+			require.NoError(t, json.Unmarshal([]byte(`{"drivewsid":"`+tc.id+`","share":"`+tc.share+`","shareID":`+share+`}`), &item))
+			got := item.ReceivedShare()
+			if !tc.want {
+				assert.Nil(t, got)
+				return
 			}
-		}
-	}`), &item)
-	assert.NoError(t, err)
-	assert.NotNil(t, item.ShareID)
-	assert.Equal(t, "SHARE-1", item.ShareID.RecordName)
-	assert.Equal(t, "_owner", item.ShareID.ZoneID.OwnerRecordName)
+			require.NotNil(t, got)
+			raw, err := json.Marshal(got)
+			require.NoError(t, err)
+			assert.JSONEq(t, share, string(raw))
+		})
+	}
+	assert.Nil(t, (*DriveItem)(nil).ReceivedShare())
+}
+
+// TestFolderRecordName checks that the shared folder is addressed by its ID in the
+// owner's zone and not by the ID of the alias in our own drive.
+func TestFolderRecordName(t *testing.T) {
+	share := &ShareID{RecordName: "root-record"}
+	assert.Equal(t, "root-record", share.FolderRecordName("SHARED_FOLDER::zone::alias"))
+	assert.Equal(t, "nested", share.FolderRecordName("FOLDER_IN_SHARED_FOLDER::zone::nested"))
 }
