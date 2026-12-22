@@ -4,6 +4,7 @@ package march
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"slices"
@@ -401,9 +402,11 @@ func (m *March) matchListings(srcChan, dstChan <-chan fs.DirEntry, dstCancel fun
 func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 	var (
 		jobs                   []listDirJob
+		srcOnlyEntries         fs.DirEntries
 		srcChan                = make(chan fs.DirEntry, 100)
 		dstChan                = make(chan fs.DirEntry, 100)
 		srcListErr, dstListErr error
+		dstLookupErr           error
 		dstListCancelled       bool
 		wg                     sync.WaitGroup
 		ci                     = fs.GetConfig(m.Ctx)
@@ -458,19 +461,23 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		originalSrcChan := srcChan
 		srcChan = make(chan fs.DirEntry, 100)
 
+		type matchResult struct {
+			dst fs.DirEntry
+			err error
+		}
 		type matchTask struct {
 			src      fs.DirEntry        // src object to find in destination
-			dstMatch chan<- fs.DirEntry // channel to receive matching dst object or nil
+			dstMatch chan<- matchResult // channel to receive matching dst object or nil
 		}
 		matchTasks := make(chan matchTask, workers)
-		dstMatches := make(chan (<-chan fs.DirEntry), workers)
+		dstMatches := make(chan (<-chan matchResult), workers)
 
 		// Create the tasks from the originalSrcChan. These are put into matchTasks for
 		// processing and dstMatches so they can be retrieved in order.
 		go func() {
 			for src := range originalSrcChan {
 				srcChan <- src
-				dstMatch := make(chan fs.DirEntry, 1)
+				dstMatch := make(chan matchResult, 1)
 				matchTasks <- matchTask{
 					src:      src,
 					dstMatch: dstMatch,
@@ -487,20 +494,24 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 				for t := range matchTasks {
 					// Can't match directories with NewObject
 					if _, ok := t.src.(fs.Object); !ok {
-						t.dstMatch <- nil
+						t.dstMatch <- matchResult{}
 						continue
 					}
 					leaf := path.Base(t.src.Remote())
 					if err := m.newObjectSem.Acquire(m.Ctx, 1); err != nil {
-						t.dstMatch <- nil
+						t.dstMatch <- matchResult{}
 						continue
 					}
-					dst, err := m.Fdst.NewObject(m.Ctx, path.Join(job.dstRemote, leaf))
+					remote := path.Join(job.dstRemote, leaf)
+					dst, err := m.Fdst.NewObject(m.Ctx, remote)
 					m.newObjectSem.Release(1)
-					if err != nil {
+					if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
+						dst, err = nil, nil
+					} else if err != nil {
 						dst = nil
+						err = fmt.Errorf("failed to look up destination object %q: %w", remote, err)
 					}
-					t.dstMatch <- dst
+					t.dstMatch <- matchResult{dst: dst, err: err}
 				}
 			})
 		}
@@ -514,10 +525,13 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		// Read the matches in order and send them to dstChan if found.
 		wg.Go(func() {
 			for dstMatch := range dstMatches {
-				dst := <-dstMatch
+				result := <-dstMatch
+				if result.err != nil && dstLookupErr == nil {
+					dstLookupErr = result.err
+				}
 				// Note that dst may be nil here
 				// We send these on so we don't deadlock the reader
-				dstChan <- dst
+				dstChan <- result.dst
 			}
 			close(srcChan)
 			close(dstChan)
@@ -529,15 +543,7 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 
 	// Work out what to do and do it
 	err := m.matchListings(srcChan, dstChan, dstCancel, func(src fs.DirEntry) {
-		recurse := m.Callback.SrcOnly(src)
-		if recurse && job.srcDepth > 0 {
-			jobs = append(jobs, listDirJob{
-				srcRemote: src.Remote(),
-				dstRemote: src.Remote(),
-				srcDepth:  job.srcDepth - 1,
-				noDst:     true,
-			})
-		}
+		srcOnlyEntries = append(srcOnlyEntries, src)
 	}, func(dst fs.DirEntry) {
 		select {
 		case <-srcFailed:
@@ -572,7 +578,23 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 
 	// Wait for listings to complete and report errors
 	wg.Wait()
+	processSrcOnly := func() {
+		for _, src := range srcOnlyEntries {
+			recurse := m.Callback.SrcOnly(src)
+			if recurse && job.srcDepth > 0 {
+				jobs = append(jobs, listDirJob{
+					srcRemote: src.Remote(),
+					dstRemote: src.Remote(),
+					srcDepth:  job.srcDepth - 1,
+					noDst:     job.noDst,
+				})
+			}
+		}
+	}
 	if srcListErr != nil {
+		if (dstListCancelled || dstListErr == nil || dstListErr == fs.ErrorDirNotFound) && dstLookupErr == nil {
+			processSrcOnly()
+		}
 		if job.srcRemote != "" {
 			fs.ErrorfCtx(m.Ctx, job.srcRemote, "error reading source directory: %v", srcListErr)
 		} else {
@@ -594,6 +616,12 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		dstListErr = fs.CountError(m.Ctx, dstListErr)
 		return nil, dstListErr
 	}
+	if dstLookupErr != nil {
+		fs.ErrorfCtx(m.Ctx, job.dstRemote, "error checking destination objects: %v", dstLookupErr)
+		dstLookupErr = fs.CountError(m.Ctx, dstLookupErr)
+		return nil, dstLookupErr
+	}
+	processSrcOnly()
 
 	return jobs, nil
 }
