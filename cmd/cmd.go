@@ -180,12 +180,16 @@ func NewFsSrcFileDst(args []string) (fsrc fs.Fs, srcFileName string, fdst fs.Fs)
 // If src is a file then srcFileName and dstFileName will be non-empty
 func NewFsSrcDstFiles(args []string) (fsrc fs.Fs, srcFileName string, fdst fs.Fs, dstFileName string) {
 	ctx := context.Background()
-	fsrc, srcFileName = newFsFileAddFilter(args[0])
+	fsrc, srcFileName = NewFsFile(args[0])
 	// If copying a file...
 	dstRemote := args[1]
 	// If file exists then srcFileName != "", however if the file
 	// doesn't exist then we assume it is a directory...
 	if srcFileName != "" {
+		// A filesystem opened on a single file may not expose its siblings.
+		if len(filter.GetConfig(ctx).Opt.ExcludeFile) != 0 {
+			fs.Fatal(nil, "Can't use --exclude-if-present with a single file source")
+		}
 		var err error
 		dstRemote, dstFileName, err = fspath.Split(dstRemote)
 		if err != nil {

@@ -215,3 +215,47 @@ func TestCmdTest(t *testing.T) {
 	}
 
 }
+
+func TestSingleFileFilters(t *testing.T) {
+	for _, command := range []string{"copyto", "moveto"} {
+		t.Run(command, func(t *testing.T) {
+			createTestEnvironment(t)
+			src := testFolder + "/empty.txt"
+			require.NoError(t, os.WriteFile(src, nil, 0600))
+			dst := createTestFile("renamed.bin", t)
+			rules := testFolder + "/rules"
+			require.NoError(t, os.WriteFile(rules, []byte("- /empty.txt\n"), 0600))
+
+			for _, flags := range [][2]string{{"--filter-from", rules}, {"--min-size", "1b"}} {
+				out, err := rclone(command, src, dst, flags[0], flags[1])
+				require.NoError(t, err, out)
+				require.FileExists(t, src)
+				data, err := os.ReadFile(dst)
+				require.NoError(t, err)
+				require.Equal(t, "content_of_renamed.bin", string(data))
+			}
+
+			out, err := rclone(command, src, dst, "--exclude-if-present", "rules")
+			require.Error(t, err)
+			assert.Contains(t, out, "--exclude-if-present")
+
+			report := testFolder + "/matches"
+			out, err = rclone(command, src, src, "--exclude", "*.txt", "--match", report)
+			require.NoError(t, err, out)
+			matches, err := os.ReadFile(report)
+			require.NoError(t, err)
+			assert.Empty(t, matches)
+
+			out, err = rclone(command, src, dst, "--include", "/empty.txt", "--min-size", "0b")
+			require.NoError(t, err, out)
+			data, err := os.ReadFile(dst)
+			require.NoError(t, err)
+			assert.Empty(t, data)
+			if command == "moveto" {
+				assert.NoFileExists(t, src)
+			} else {
+				assert.FileExists(t, src)
+			}
+		})
+	}
+}

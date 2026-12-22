@@ -33,6 +33,10 @@ This can be used to rename files or upload single files to other than
 their existing name.  If the source is a directory then it acts exactly
 like the [move](/commands/rclone_move/) command.
 
+For a single file, path filters match the source file name. If the
+file is excluded, both source and destination are left untouched.
+` + "`--exclude-if-present`" + ` requires a directory source.
+
 So
 
 ` + "```console" + `
@@ -85,7 +89,7 @@ successful transfer.
 			if srcFileName == "" {
 				return sync.MoveDir(ctx, fdst, fsrc, false, false)
 			}
-			return operations.MoveFile(ctx, fdst, fsrc, dstFileName, srcFileName)
+			return operations.MoveOrCopyFile(ctx, fdst, fsrc, dstFileName, srcFileName, operations.MoveOrCopyFileOpt{Move: true, Filter: true})
 		})
 	},
 }

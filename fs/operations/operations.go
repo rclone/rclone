@@ -2107,8 +2107,24 @@ func MoveCaseInsensitive(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileNam
 	return newDst, err
 }
 
-// moveOrCopyFile moves or copies a single file possibly to a new name
-func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName string, srcFileName string, cp bool, allowOverlap bool) (err error) {
+// MoveOrCopyFileOpt controls a single file transfer.
+type MoveOrCopyFileOpt struct {
+	Move         bool // Move instead of copying
+	Filter       bool // Apply filters to the source file
+	allowOverlap bool
+}
+
+func (opt MoveOrCopyFileOpt) include(ctx context.Context, src fs.Object) bool {
+	if !opt.Filter {
+		return true
+	}
+	fi := filter.GetConfig(ctx)
+	return fi.InActive() || fi.IncludeObject(ctx, src)
+}
+
+// MoveOrCopyFile moves or copies a single file, possibly to a new name.
+// With Filter set, an excluded source is skipped without error.
+func MoveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName string, srcFileName string, opt MoveOrCopyFileOpt) (err error) {
 	ci := fs.GetConfig(ctx)
 	if ci.NoCheckDest && ci.Immutable {
 		return errors.New("can't use --no-check-dest with --immutable")
@@ -2116,10 +2132,13 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 	logger, usingLogger := GetLogger(ctx)
 	dstFilePath := path.Join(fdst.Root(), dstFileName)
 	srcFilePath := path.Join(fsrc.Root(), srcFileName)
-	if fdst.Name() == fsrc.Name() && dstFilePath == srcFilePath && !allowOverlap {
+	if fdst.Name() == fsrc.Name() && dstFilePath == srcFilePath && !opt.allowOverlap {
 		fs.DebugfCtx(ctx, fdst, "don't need to copy/move %s, it is already at target location", dstFileName)
 		if usingLogger {
 			srcObj, _ := fsrc.NewObject(ctx, srcFileName)
+			if srcObj != nil && !opt.include(ctx, srcObj) {
+				return nil
+			}
 			dstObj, _ := fsrc.NewObject(ctx, dstFileName)
 			logger(ctx, Match, srcObj, dstObj, nil)
 		}
@@ -2127,6 +2146,7 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 	}
 
 	// Choose operations
+	cp := !opt.Move
 	Op := MoveTransfer
 	if cp {
 		Op = Copy
@@ -2137,6 +2157,9 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 	if err != nil {
 		logger(ctx, TransferError, srcObj, nil, err)
 		return err
+	}
+	if !opt.include(ctx, srcObj) {
+		return nil
 	}
 
 	// Find dst object if it exists
@@ -2230,14 +2253,14 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 //
 // This is treated as a transfer.
 func MoveFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName string, srcFileName string) (err error) {
-	return moveOrCopyFile(ctx, fdst, fsrc, dstFileName, srcFileName, false, false)
+	return MoveOrCopyFile(ctx, fdst, fsrc, dstFileName, srcFileName, MoveOrCopyFileOpt{Move: true})
 }
 
 // TransformFile transforms a file in place using --name-transform
 //
 // This is treated as a transfer.
 func TransformFile(ctx context.Context, fdst fs.Fs, srcFileName string) (err error) {
-	return moveOrCopyFile(ctx, fdst, fdst, srcFileName, srcFileName, false, true)
+	return MoveOrCopyFile(ctx, fdst, fdst, srcFileName, srcFileName, MoveOrCopyFileOpt{Move: true, allowOverlap: true})
 }
 
 // SetTier changes tier of object in remote
