@@ -313,6 +313,13 @@ func TestFtpReadCloserClose(t *testing.T) {
 // startPasvFTPServer starts an FTP server on 127.0.0.1 whose PASV reply
 // sends data connections to 127.0.0.2, returning its port.
 func startPasvFTPServer(t *testing.T) string {
+	port, _ := startPasvFTPServerWithKill(t)
+	return port
+}
+
+// startPasvFTPServerWithKill also returns a function which closes its first
+// control connection.
+func startPasvFTPServerWithKill(t *testing.T) (string, func()) {
 	t.Helper()
 	data, err := net.Listen("tcp", "127.0.0.2:0")
 	if err != nil {
@@ -320,12 +327,22 @@ func startPasvFTPServer(t *testing.T) string {
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	var connsMu sync.Mutex
+	var conns []net.Conn
 	t.Cleanup(func() {
 		_ = ln.Close()
 		_ = data.Close()
+		connsMu.Lock()
+		defer connsMu.Unlock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
 	})
 	dataPort := data.Addr().(*net.TCPAddr).Port
 	session := func(conn net.Conn) {
+		connsMu.Lock()
+		conns = append(conns, conn)
+		connsMu.Unlock()
 		defer func() { _ = conn.Close() }()
 		_, _ = fmt.Fprint(conn, "220 fake FTP server\r\n")
 		scanner := bufio.NewScanner(conn)
@@ -368,7 +385,41 @@ func startPasvFTPServer(t *testing.T) string {
 			go session(conn)
 		}
 	}()
-	return fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
+	killFirst := func() {
+		connsMu.Lock()
+		defer connsMu.Unlock()
+		if len(conns) != 0 {
+			_ = conns[0].Close()
+		}
+	}
+	return fmt.Sprint(ln.Addr().(*net.TCPAddr).Port), killFirst
+}
+
+func TestListRetriesOnStaleConnection(t *testing.T) {
+	ctx := context.Background()
+	port, killFirst := startPasvFTPServerWithKill(t)
+	f, err := NewFs(ctx, "TestListRetriesOnStaleConnection", "", configmap.Simple{
+		"host":          "127.0.0.1",
+		"port":          port,
+		"user":          "user",
+		"pass":          obscure.MustObscure("pass"),
+		"trust_pasv_ip": "true",
+	})
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, f.Features().Shutdown(ctx)) }()
+
+	ftpFs := f.(*Fs)
+	ftpFs.poolMu.Lock()
+	pooled := len(ftpFs.pool)
+	ftpFs.poolMu.Unlock()
+	require.Equal(t, 1, pooled)
+	killFirst()
+	time.Sleep(100 * time.Millisecond)
+
+	entries, err := ftpFs.List(ctx, "")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "file.txt", entries[0].Remote())
 }
 
 // TestTrustPasvIP checks that the PASV reply IP is only used with
