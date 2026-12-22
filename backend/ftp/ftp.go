@@ -603,23 +603,24 @@ func (f *Fs) getFtpConnection(ctx context.Context) (c *ftp.ServerConn, err error
 	return c, err
 }
 
-// Return an FTP connection to the pool
+// Return an FTP connection to the pool. It returns true if the connection was
+// discarded.
 //
 // It nils the pointed to connection out so it can't be reused
 //
 // if err is not nil then it discards the connection unless the error
 // carries an FTP reply code, in which case it checks the connection
 // is alive using a NOOP request
-func (f *Fs) putFtpConnection(pc **ftp.ServerConn, err error) {
+func (f *Fs) putFtpConnection(pc **ftp.ServerConn, err error) (discarded bool) {
 	if f.opt.Concurrency > 0 {
 		defer f.tokens.Put()
 	}
 	if pc == nil {
-		return
+		return false
 	}
 	c := *pc
 	if c == nil {
-		return
+		return false
 	}
 	*pc = nil
 	if err != nil {
@@ -628,12 +629,12 @@ func (f *Fs) putFtpConnection(pc **ftp.ServerConn, err error) {
 		if textprotoError(err) == nil {
 			fs.Debugf(f, "Discarding connection after non-FTP error: %v", err)
 			_ = c.Quit()
-			return
+			return true
 		}
 		if nopErr := c.NoOp(); nopErr != nil {
 			fs.Debugf(f, "Connection failed, closing: %v", nopErr)
 			_ = c.Quit()
-			return
+			return true
 		}
 	}
 	f.poolMu.Lock()
@@ -642,6 +643,7 @@ func (f *Fs) putFtpConnection(pc **ftp.ServerConn, err error) {
 		f.drain.Reset(time.Duration(f.opt.IdleTimeout)) // nudge on the pool emptying timer
 	}
 	f.poolMu.Unlock()
+	return false
 }
 
 // Drain the pool of any connections
@@ -947,38 +949,43 @@ func (f *Fs) dirExists(ctx context.Context, remote string) (exists bool, err err
 // found.
 func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err error) {
 	// defer log.Trace(dir, "dir=%q", dir)("entries=%v, err=%v", &entries, &err)
-	c, err := f.getFtpConnection(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list: %w", err)
-	}
-
-	var listErr error
 	var files []*ftp.Entry
-
-	resultchan := make(chan []*ftp.Entry, 1)
-	errchan := make(chan error, 1)
-	go func(c *ftp.ServerConn) {
-		result, err := c.List(f.dirFromStandardPath(path.Join(f.root, dir)))
-		f.putFtpConnection(&c, err)
+	for retry := 0; ; retry++ {
+		c, err := f.getFtpConnection(ctx)
 		if err != nil {
-			errchan <- err
-			return
+			return nil, fmt.Errorf("list: %w", err)
 		}
-		resultchan <- result
-	}(c)
 
-	// Wait for List for up to Timeout seconds
-	timer := time.NewTimer(f.ci.TimeoutOrInfinite())
-	select {
-	case listErr = <-errchan:
-		timer.Stop()
-		return nil, translateErrorDir(f.pasvError(listErr))
-	case files = <-resultchan:
-		timer.Stop()
-	case <-timer.C:
-		// if timer fired assume no error but connection dead
-		fs.Errorf(f, "Timeout when waiting for List")
-		return nil, errors.New("timeout when waiting for List")
+		type listResult struct {
+			files     []*ftp.Entry
+			err       error
+			discarded bool
+		}
+		resultchan := make(chan listResult, 1)
+		go func(c *ftp.ServerConn) {
+			result, err := c.List(f.dirFromStandardPath(path.Join(f.root, dir)))
+			discarded := f.putFtpConnection(&c, err)
+			resultchan <- listResult{files: result, err: err, discarded: discarded}
+		}(c)
+
+		// Wait for List for up to Timeout seconds
+		timer := time.NewTimer(f.ci.TimeoutOrInfinite())
+		select {
+		case result := <-resultchan:
+			timer.Stop()
+			if result.err != nil {
+				if result.discarded && retry == 0 {
+					continue
+				}
+				return nil, translateErrorDir(f.pasvError(result.err))
+			}
+			files = result.files
+		case <-timer.C:
+			// if timer fired assume no error but connection dead
+			fs.Errorf(f, "Timeout when waiting for List")
+			return nil, errors.New("timeout when waiting for List")
+		}
+		break
 	}
 
 	// Annoyingly FTP returns success for a directory which
