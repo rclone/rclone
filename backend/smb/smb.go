@@ -471,40 +471,52 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err error) {
 	share, _path := f.split(dir)
 
-	cn, err := f.getConnection(ctx, share)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		f.putConnection(&cn, err)
-	}()
+	for retry := 0; ; retry++ {
+		cn, err := f.getConnection(ctx, share)
+		if err != nil {
+			return nil, err
+		}
 
-	if share == "" {
-		shares, err := cn.smbSession.ListSharenames()
-		for _, shh := range shares {
-			shh = f.toNativePath(shh)
-			if strings.HasSuffix(shh, "$") && f.opt.HideSpecial {
+		if share == "" {
+			shares, err := cn.smbSession.ListSharenames()
+			discarded := f.putConnection(&cn, err)
+			if err != nil {
+				if discarded && retry == 0 {
+					continue
+				}
+				return nil, err
+			}
+			for _, shh := range shares {
+				shh = f.toNativePath(shh)
+				if strings.HasSuffix(shh, "$") && f.opt.HideSpecial {
+					continue
+				}
+				entries = append(entries, fs.NewDir(shh, time.Time{}))
+			}
+			return entries, nil
+		}
+
+		dirents, err := cn.smbShare.ReadDir(f.toSambaPath(_path))
+		if err != nil {
+			err = translateError(err, true)
+		}
+		discarded := f.putConnection(&cn, err)
+		if err != nil {
+			if discarded && retry == 0 {
 				continue
 			}
-			entries = append(entries, fs.NewDir(shh, time.Time{}))
+			return nil, err
 		}
-		return entries, err
-	}
-
-	dirents, err := cn.smbShare.ReadDir(f.toSambaPath(_path))
-	if err != nil {
-		return entries, translateError(err, true)
-	}
-	for _, file := range dirents {
-		nfn := f.toNativePath(file.Name())
-		if file.IsDir() {
-			entries = append(entries, fs.NewDir(path.Join(dir, nfn), file.ModTime()))
-		} else {
-			entries = append(entries, f.makeEntryRelative(share, _path, nfn, file))
+		for _, file := range dirents {
+			nfn := f.toNativePath(file.Name())
+			if file.IsDir() {
+				entries = append(entries, fs.NewDir(path.Join(dir, nfn), file.ModTime()))
+			} else {
+				entries = append(entries, f.makeEntryRelative(share, _path, nfn, file))
+			}
 		}
+		return entries, nil
 	}
-
-	return entries, nil
 }
 
 // About returns things about remaining and used spaces
