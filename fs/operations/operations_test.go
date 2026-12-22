@@ -38,14 +38,15 @@ import (
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/fserrors"
-	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
+	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/rclone/rclone/lib/pacer"
+	"github.com/rclone/rclone/lib/readers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/text/cases"
@@ -569,6 +570,20 @@ func TestRetry(t *testing.T) {
 
 }
 
+// TestRetryNoTries checks fn is called once when maxTries is 0 or less.
+func TestRetryNoTries(t *testing.T) {
+	ctx := context.Background()
+	for _, maxTries := range []int{0, -1} {
+		calls := 0
+		err := operations.Retry(ctx, nil, maxTries, func() error {
+			calls++
+			return errors.New("boom")
+		})
+		assert.EqualError(t, err, "boom")
+		assert.Equal(t, 1, calls)
+	}
+}
+
 // Check the wait for a Retry-After error can be interrupted
 func TestRetryAfterContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -636,6 +651,8 @@ func TestCat(t *testing.T) {
 		{0, 5, "", "ABCDE", "01234"},
 		{-3, -1, "", "HIJ", "678"},
 		{1, 3, "", "BCD", "123"},
+		{-10, 3, "", "ABC", "012"},
+		{-12, 5, "", "ABCDE", "01234"},
 		{0, -1, "\n", "ABCDEFGHIJ", "012345678"},
 	} {
 		var buf bytes.Buffer
@@ -964,8 +981,6 @@ func TestCopyURL(t *testing.T) {
 
 	// check when reading from unverified HTTPS server
 	ci.InsecureSkipVerify = true
-	fshttp.ResetTransport()
-	defer fshttp.ResetTransport()
 	tss := httptest.NewTLSServer(handler)
 	defer tss.Close()
 
@@ -2446,3 +2461,44 @@ func TestRcatInputFailurePreservesDestination(t *testing.T) {
 type rcatFailedInput struct{ err error }
 
 func (r rcatFailedInput) Read([]byte) (int, error) { return 0, r.err }
+
+// unreadableObject is an object which opens OK but fails when read
+type unreadableObject struct {
+	fs.Object
+	err error
+}
+
+func (o unreadableObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	return io.NopCloser(readers.ErrorReader{Err: o.err}), nil
+}
+
+// Check a failure hashing a download is recorded on the transfer and counted exactly once
+func TestHashSumDownloadError(t *testing.T) {
+	o := mockobject.New("file").WithContent([]byte("hello"), mockobject.SeekModeNone)
+	for _, test := range []struct {
+		name    string
+		o       fs.Object
+		ht      hash.Type
+		wantErr string
+	}{
+		{"unsupported", o, hash.Type(1 << 30), "hash unsupported"},
+		{"unreadable", unreadableObject{o, errors.New("read failed")}, hash.MD5, "read failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := accounting.WithStatsGroup(context.Background(), t.Name())
+
+			_, err := operations.HashSum(ctx, test.ht, false, true, test.o)
+			require.ErrorContains(t, err, test.wantErr)
+			assert.Equal(t, int64(1), accounting.Stats(ctx).GetErrors())
+
+			// The error is recorded on the transfer
+			transferred := accounting.Stats(ctx).Transferred()
+			require.Len(t, transferred, 1)
+			assert.ErrorContains(t, transferred[0].Error, test.wantErr)
+
+			// Callers count the error too
+			_ = fs.CountError(ctx, err)
+			assert.Equal(t, int64(1), accounting.Stats(ctx).GetErrors())
+		})
+	}
+}

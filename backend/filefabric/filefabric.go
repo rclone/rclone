@@ -110,6 +110,7 @@ Don't set this value - rclone will set it automatically.
 `,
 			Advanced:  true,
 			Sensitive: true,
+			Written:   true,
 		}, {
 			Name: "token_expiry",
 			Help: `Token expiry time.
@@ -117,6 +118,7 @@ Don't set this value - rclone will set it automatically.
 Don't set this value - rclone will set it automatically.
 `,
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name: "version",
 			Help: `Version read from the file fabric.
@@ -124,6 +126,7 @@ Don't set this value - rclone will set it automatically.
 Don't set this value - rclone will set it automatically.
 `,
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,

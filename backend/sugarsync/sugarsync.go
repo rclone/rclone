@@ -102,11 +102,14 @@ func init() {
 			case "auth":
 				username, _ := m.Get("username")
 				m.Set("username", "")
-				password := config.Result
+				password, err := obscure.Reveal(config.Result)
+				if err != nil {
+					return nil, fmt.Errorf("couldn't decrypt password: %w", err)
+				}
 
 				authRequest := api.AppAuthorization{
 					Username:         username,
-					Password:         obscure.MustReveal(password),
+					Password:         password,
 					Application:      withDefault(opt.AppID, appID),
 					AccessKeyID:      withDefault(opt.AccessKeyID, accessKeyID),
 					PrivateAccessKey: withDefault(opt.PrivateAccessKey, obscure.MustReveal(encryptedPrivateAccessKey)),
@@ -158,25 +161,35 @@ func init() {
 			Help:      "Sugarsync authorization.\n\nLeave blank normally, will be auto configured by rclone.",
 			Advanced:  true,
 			Sensitive: true,
+			Written:   true,
 		}, {
 			Name:     "authorization_expiry",
 			Help:     "Sugarsync authorization expiry.\n\nLeave blank normally, will be auto configured by rclone.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:      "user",
 			Help:      "Sugarsync user.\n\nLeave blank normally, will be auto configured by rclone.",
 			Advanced:  true,
 			Sensitive: true,
+			Written:   true,
 		}, {
 			Name:      "root_id",
 			Help:      "Sugarsync root id.\n\nLeave blank normally, will be auto configured by rclone.",
 			Advanced:  true,
 			Sensitive: true,
+			Written:   true,
 		}, {
 			Name:      "deleted_id",
 			Help:      "Sugarsync deleted folder id.\n\nLeave blank normally, will be auto configured by rclone.",
 			Advanced:  true,
 			Sensitive: true,
+			Written:   true,
+		}, {
+			Name:      "username",
+			Help:      "Username (email address) used during setup - set automatically.",
+			Sensitive: true,
+			Hide:      fs.OptionHideBoth,
 		}, {
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,

@@ -3,7 +3,14 @@ package s3
 import (
 	"context"
 	"crypto/md5"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,6 +133,59 @@ func TestPathTraversal(t *testing.T) {
 	})
 }
 
+// TestCopySourceEmptyBucket checks that an x-amz-copy-source with an
+// empty bucket, such as "//root-secret.txt", can't be used by CopyObject
+// or UploadPartCopy to read files in the serve root.
+func TestCopySourceEmptyBucket(t *testing.T) {
+	ctx := context.Background()
+	b, root := newTestBackend(t)
+	do := func(method, target, copySource string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		if copySource != "" {
+			req.Header.Set("x-amz-copy-source", copySource)
+		}
+		rec := httptest.NewRecorder()
+		b.s.handler.ServeHTTP(rec, req)
+		return rec
+	}
+	assertNoCopy := func(t *testing.T, name string) {
+		_, err := os.Stat(filepath.Join(root, "bucket", name))
+		assert.True(t, os.IsNotExist(err), "%s must not be created", name)
+	}
+
+	for i, source := range []string{"//root-secret.txt", "/./root-secret.txt", "/../root-secret.txt"} {
+		t.Run("CopyObject"+source, func(t *testing.T) {
+			dst := fmt.Sprintf("copy%d.txt", i)
+			rec := do("PUT", "/bucket/"+dst, source)
+			assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+			assertNoCopy(t, dst)
+		})
+	}
+
+	t.Run("UploadPartCopy", func(t *testing.T) {
+		rec := do("POST", "/bucket/part.txt?uploads", "")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var init struct {
+			UploadID string `xml:"UploadId"`
+		}
+		require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &init))
+		rec = do("PUT", "/bucket/part.txt?partNumber=1&uploadId="+url.QueryEscape(init.UploadID), "//root-secret.txt")
+		assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+		assert.NotContains(t, rec.Body.String(), "ETag")
+		assertNoCopy(t, "part.txt")
+	})
+
+	// A copy from a real bucket must still work
+	rec := do("PUT", "/bucket/copy.txt", "/bucket/object.txt")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	obj, err := b.GetObject(ctx, "bucket", "copy.txt", nil)
+	require.NoError(t, err)
+	defer func() { _ = obj.Contents.Close() }()
+	contents, err := io.ReadAll(obj.Contents)
+	require.NoError(t, err)
+	assert.Equal(t, "normal object", string(contents))
+}
+
 // TestBucketObjectPath unit-tests the bucket/key join used by serve s3. Object
 // keys are opaque, so non-canonical keys (containing "..", ".", "//", or
 // leading/trailing slashes) are rejected rather than normalised.
@@ -157,6 +217,10 @@ func TestBucketObjectPath(t *testing.T) {
 			require.NoError(t, err, "bucket=%q key=%q", test.bucket, test.key)
 			assert.Equal(t, test.want, got, "bucket=%q key=%q", test.bucket, test.key)
 		}
+	}
+	for _, bucket := range []string{"", ".", "..", "a/b"} {
+		_, err := bucketObjectPath(bucket, "root-secret.txt")
+		assert.True(t, gofakes3.HasErrorCode(err, gofakes3.ErrNoSuchBucket), "want NoSuchBucket for bucket=%q, got %v", bucket, err)
 	}
 }
 
@@ -306,4 +370,259 @@ func TestMetadataStale(t *testing.T) {
 	later := time.Now().Add(time.Hour)
 	require.NoError(t, os.Chtimes(objPath, later, later))
 	assert.Equal(t, "", colour(ctxA), "metadata kept after the object was changed on the backend")
+}
+
+// TestCopyObjectMetadata checks a copy gets exactly the metadata given,
+// as worked out by gofakes3 from the metadata directive, and keeps the
+// source's modification time without adding it to the metadata.
+func TestCopyObjectMetadata(t *testing.T) {
+	b, root := newTestBackend(t)
+	ctx := context.Background()
+	srcTime := time.Date(2011, 12, 25, 12, 59, 59, 0, time.UTC)
+	require.NoError(t, os.Chtimes(filepath.Join(root, "bucket", "object.txt"), srcTime, srcTime))
+
+	_, err := b.CopyObject(ctx, "bucket", "object.txt", "bucket", "copy.txt", map[string]string{"X-Amz-Meta-Colour": "red"})
+	require.NoError(t, err)
+	obj, err := b.HeadObject(ctx, "bucket", "copy.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "red", obj.Metadata["X-Amz-Meta-Colour"])
+	assert.NotContains(t, obj.Metadata, "X-Amz-Meta-Mtime")
+	assert.NotContains(t, obj.Metadata, "mtime")
+	info, err := os.Stat(filepath.Join(root, "bucket", "copy.txt"))
+	require.NoError(t, err)
+	assert.True(t, srcTime.Equal(info.ModTime()), "modification time %v", info.ModTime())
+
+	// Copying again with other metadata replaces it all
+	_, err = b.CopyObject(ctx, "bucket", "copy.txt", "bucket", "copy2.txt", map[string]string{"X-Amz-Meta-Size": "big"})
+	require.NoError(t, err)
+	obj, err = b.HeadObject(ctx, "bucket", "copy2.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "big", obj.Metadata["X-Amz-Meta-Size"])
+	assert.NotContains(t, obj.Metadata, "X-Amz-Meta-Colour")
+}
+
+// TestSetObjectTagging checks the tags of an object can be changed
+// without changing its other metadata.
+func TestSetObjectTagging(t *testing.T) {
+	b, _ := newTestBackend(t)
+	ctx := context.Background()
+	_, err := b.PutObject(ctx, "bucket", "tagged.txt", map[string]string{"X-Amz-Meta-Colour": "red"}, strings.NewReader("data"), 4)
+	require.NoError(t, err)
+	meta := func() map[string]string {
+		obj, err := b.HeadObject(ctx, "bucket", "tagged.txt")
+		require.NoError(t, err)
+		return obj.Metadata
+	}
+
+	require.NoError(t, b.SetObjectTagging(ctx, "bucket", "tagged.txt", "a=1&b=2"))
+	assert.Equal(t, "a=1&b=2", meta()[gofakes3.TaggingMetadataKey])
+	assert.Equal(t, "red", meta()["X-Amz-Meta-Colour"])
+
+	require.NoError(t, b.SetObjectTagging(ctx, "bucket", "tagged.txt", ""))
+	assert.NotContains(t, meta(), gofakes3.TaggingMetadataKey)
+	assert.Equal(t, "red", meta()["X-Amz-Meta-Colour"])
+
+	// An object without stored metadata can be tagged
+	require.NoError(t, b.SetObjectTagging(ctx, "bucket", "object.txt", "c=3"))
+	obj, err := b.HeadObject(ctx, "bucket", "object.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "c=3", obj.Metadata[gofakes3.TaggingMetadataKey])
+
+	err = b.SetObjectTagging(ctx, "bucket", "missing.txt", "a=1")
+	assert.True(t, gofakes3.HasErrorCode(err, gofakes3.ErrNoSuchKey), "%v", err)
+}
+
+// TestDirMarkers checks directory marker keys, which end in "/", stand
+// for directories.
+func TestDirMarkers(t *testing.T) {
+	b, root := newTestBackend(t)
+	ctx := context.Background()
+	put := func(key, data string) error {
+		_, err := b.PutObject(ctx, "bucket", key, nil, strings.NewReader(data), int64(len(data)))
+		return err
+	}
+	isDir := func(dir string) bool {
+		info, err := os.Stat(filepath.Join(root, "bucket", dir))
+		return err == nil && info.IsDir()
+	}
+
+	// Putting an empty marker makes the directory
+	require.NoError(t, put("dir/sub/", ""))
+	assert.True(t, isDir("dir/sub"))
+	obj, err := b.HeadObject(ctx, "bucket", "dir/sub/")
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), obj.Size)
+	assert.Equal(t, "d41d8cd98f00b204e9800998ecf8427e", hex.EncodeToString(obj.Hash)) // md5("")
+	obj, err = b.GetObject(ctx, "bucket", "dir/", nil)
+	require.NoError(t, err)
+	data, err := io.ReadAll(obj.Contents)
+	require.NoError(t, err)
+	assert.Empty(t, data)
+
+	// A marker with data is refused
+	err = put("data/", "x")
+	assert.True(t, gofakes3.HasErrorCode(err, gofakes3.ErrInvalidArgument), "%v", err)
+	assert.False(t, isDir("data"))
+
+	// A marker for a directory which doesn't exist isn't found, nor is
+	// a directory without the "/"
+	for _, key := range []string{"missing/", "dir"} {
+		_, err = b.HeadObject(ctx, "bucket", key)
+		assert.True(t, gofakes3.HasErrorCode(err, gofakes3.ErrNoSuchKey), "%s: %v", key, err)
+	}
+
+	// Copying a marker makes the directory of another marker, or an
+	// empty object
+	_, err = b.CopyObject(ctx, "bucket", "dir/sub/", "bucket", "copy/", map[string]string{})
+	require.NoError(t, err)
+	assert.True(t, isDir("copy"))
+	_, err = b.CopyObject(ctx, "bucket", "dir/sub/", "bucket", "empty.txt", map[string]string{})
+	require.NoError(t, err)
+	obj, err = b.HeadObject(ctx, "bucket", "empty.txt")
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), obj.Size)
+	_, err = b.CopyObject(ctx, "bucket", "dir/", "bucket", "dir/", map[string]string{})
+	require.NoError(t, err)
+
+	// A copy needs the "/" for a directory and none for an object
+	for _, key := range []string{"dir", "empty.txt/", "missing/"} {
+		_, err = b.CopyObject(ctx, "bucket", key, "bucket", "other.txt", map[string]string{})
+		assert.True(t, gofakes3.HasErrorCode(err, gofakes3.ErrNoSuchKey), "%s: %v", key, err)
+	}
+
+	// Deleting a marker removes its directory only if empty
+	require.NoError(t, put("dir/sub/file.txt", "data"))
+	require.NoError(t, b.deleteObject(ctx, "bucket", "dir/sub/"))
+	assert.True(t, isDir("dir/sub"))
+	require.NoError(t, b.deleteObject(ctx, "bucket", "dir/sub/file.txt"))
+	require.NoError(t, put("dir/sub/", ""))
+	require.NoError(t, b.deleteObject(ctx, "bucket", "dir/sub/"))
+	assert.False(t, isDir("dir/sub"))
+
+	// Markers must be in canonical form apart from the "/"
+	for _, key := range []string{"/", "a//", "a/./"} {
+		err = put(key, "")
+		assert.True(t, gofakes3.HasErrorCode(err, gofakes3.ErrInvalidArgument), "%s: %v", key, err)
+	}
+}
+
+// TestFileDirConflicts checks keys which conflict with directories or
+// files are refused with a client error rather than an internal one,
+// which clients would retry.
+func TestFileDirConflicts(t *testing.T) {
+	b, _ := newTestBackend(t)
+	ctx := context.Background()
+	put := func(key string) error {
+		_, err := b.PutObject(ctx, "bucket", key, nil, strings.NewReader("data"), 4)
+		return err
+	}
+	require.NoError(t, put("dir/file.txt"))
+
+	for _, test := range []struct {
+		key  string
+		call func(key string) error
+	}{
+		{"object.txt/below", put},
+		{"object.txt/", func(key string) error {
+			_, err := b.PutObject(ctx, "bucket", key, nil, strings.NewReader(""), 0)
+			return err
+		}},
+		{"dir", put},
+		{"dir", func(key string) error {
+			_, err := b.CreateMultipartUpload(ctx, "bucket", key, nil)
+			return err
+		}},
+		{"object.txt/below", func(key string) error {
+			_, err := b.CreateMultipartUpload(ctx, "bucket", key, nil)
+			return err
+		}},
+	} {
+		err := test.call(test.key)
+		assert.True(t, gofakes3.HasErrorCode(err, gofakes3.ErrInvalidRequest), "%s: %v", test.key, err)
+	}
+}
+
+// listErrorFs fails listings of failDir once err is set.
+type listErrorFs struct {
+	fs.Fs
+	failDir string
+	err     error
+}
+
+// List the objects and directories in dir
+func (f *listErrorFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	if f.err != nil && dir == f.failDir {
+		return nil, f.err
+	}
+	return f.Fs.List(ctx, dir)
+}
+
+// newListErrorBackend is newTestBackend with listings of failDir failing.
+func newListErrorBackend(t *testing.T, failDir string) *s3Backend {
+	ctx := context.Background()
+	// don't use newTestBackend, as the VFS for the same root would be reused
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "bucket"), 0777))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "bucket", "object.txt"), []byte("normal object"), 0666))
+	f, err := fs.NewFs(ctx, root)
+	require.NoError(t, err)
+	opt := Opt
+	opt.HTTP.ListenAddr = []string{endpoint}
+	w, err := newServer(ctx, &listErrorFs{Fs: f, failDir: failDir, err: errors.New("listing failed")}, &opt, &vfscommon.Opt, &proxy.Opt)
+	require.NoError(t, err)
+	return newBackend(w)
+}
+
+func isNotFound(err error) bool {
+	return gofakes3.HasErrorCode(err, gofakes3.ErrNoSuchKey) || gofakes3.HasErrorCode(err, gofakes3.ErrNoSuchBucket)
+}
+
+// TestStatErrors checks that a failure to read the remote is returned
+// as an error and not reported as a missing bucket or key, which
+// clients treat as final and don't retry.
+func TestStatErrors(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("NotFound", func(t *testing.T) {
+		b, _ := newTestBackend(t)
+		_, err := b.HeadObject(ctx, "bucket", "missing.txt")
+		assert.True(t, isNotFound(err), "missing key: %v", err)
+		_, err = b.HeadObject(ctx, "missing", "object.txt")
+		assert.True(t, isNotFound(err), "missing bucket: %v", err)
+		exists, err := b.BucketExists(ctx, "missing")
+		require.NoError(t, err)
+		assert.False(t, exists)
+	})
+
+	t.Run("Object", func(t *testing.T) {
+		b := newListErrorBackend(t, "bucket")
+		_, err := b.HeadObject(ctx, "bucket", "object.txt")
+		assert.ErrorContains(t, err, "listing failed", "HeadObject")
+		_, err = b.GetObject(ctx, "bucket", "object.txt", nil)
+		assert.ErrorContains(t, err, "listing failed", "GetObject")
+		_, err = b.CopyObject(ctx, "bucket", "object.txt", "bucket", "copy.txt", map[string]string{})
+		assert.ErrorContains(t, err, "listing failed", "CopyObject")
+		err = b.SetObjectTagging(ctx, "bucket", "object.txt", "a=1")
+		assert.ErrorContains(t, err, "listing failed", "SetObjectTagging")
+		_, err = b.HeadObject(ctx, "bucket", "dir/")
+		assert.ErrorContains(t, err, "listing failed", "HeadObject dir marker")
+		_, err = b.GetObject(ctx, "bucket", "dir/", nil)
+		assert.ErrorContains(t, err, "listing failed", "GetObject dir marker")
+	})
+
+	t.Run("Bucket", func(t *testing.T) {
+		b := newListErrorBackend(t, "")
+		_, err := b.BucketExists(ctx, "bucket")
+		assert.ErrorContains(t, err, "listing failed", "BucketExists")
+		_, err = b.ListBucket(ctx, "bucket", nil, gofakes3.ListBucketPage{})
+		assert.ErrorContains(t, err, "listing failed", "ListBucket")
+		_, err = b.HeadObject(ctx, "bucket", "object.txt")
+		assert.ErrorContains(t, err, "listing failed", "HeadObject")
+		_, err = b.PutObject(ctx, "bucket", "new.txt", map[string]string{}, strings.NewReader("x"), 1)
+		assert.ErrorContains(t, err, "listing failed", "PutObject")
+		_, err = b.CreateMultipartUpload(ctx, "bucket", "new.txt", map[string]string{})
+		assert.ErrorContains(t, err, "listing failed", "CreateMultipartUpload")
+		err = b.DeleteBucket(ctx, "bucket")
+		assert.ErrorContains(t, err, "listing failed", "DeleteBucket")
+	})
 }

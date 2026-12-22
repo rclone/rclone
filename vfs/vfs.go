@@ -687,6 +687,9 @@ func fillInMissingSizes(total, used, free, unknownFree int64) (newTotal, newUsed
 	// used is now defined
 	if free < 0 {
 		free = total - used
+		if free < 0 {
+			free = 0
+		}
 	}
 	return total, used, free
 }
@@ -980,14 +983,14 @@ func (vfs *VFS) Readlink(name string) (s string, err error) {
 // On Windows, a symlink to a non-existent oldname creates a file symlink;
 // if oldname is later created as a directory the symlink will not work.
 // It returns the node created
-func (vfs *VFS) CreateSymlink(oldname, newname string) (Node, error) {
+func (vfs *VFS) CreateSymlink(oldname, newname string) (node Node, err error) {
 	if !vfs.Opt.Links {
 		fs.Errorf(newname, "symlinks not supported without the --links flag")
 		return nil, ENOSYS
 	}
 
 	// Destination can't exist
-	_, err := vfs.Stat(newname)
+	_, err = vfs.Stat(newname)
 	if err == nil {
 		return nil, EEXIST
 	} else if err != ENOENT {
@@ -1019,6 +1022,9 @@ func (vfs *VFS) CreateSymlink(oldname, newname string) (Node, error) {
 
 	// Write the symlink data
 	_, err = fh.Write([]byte(strings.ReplaceAll(oldname, "\\", "/")))
+	if err != nil {
+		return nil, err
+	}
 
 	return file, nil
 }

@@ -168,8 +168,6 @@ func TestDumpTrace(t *testing.T) {
 		defer func() {
 			ci.Dump, ci.LogLevel, ci.InsecureSkipVerify = oldDump, oldLevel, oldInsecure
 		}()
-		ResetTransport()
-		defer ResetTransport()
 
 		client := NewClientCustom(context.Background(), nil)
 		for range count {

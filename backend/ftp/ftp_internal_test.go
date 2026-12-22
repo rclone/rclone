@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/textproto"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"github.com/jlaffaye/ftp"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
@@ -243,4 +246,176 @@ func TestPutFtpConnectionDiscardsDeadConnection(t *testing.T) {
 		assert.Nil(t, c)
 		assert.Empty(t, f.pool)
 	})
+}
+
+// fakeDataReader stands in for the RETR data stream of ftpReadCloser.
+type fakeDataReader struct {
+	data     []byte
+	closeErr error
+}
+
+func (r *fakeDataReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func (r *fakeDataReader) Close() error { return r.closeErr }
+
+// TestFtpReadCloserClose checks that an early-closed RETR answered with 425
+// is masked only when nothing was read, that a connection which got QUIT is
+// never pooled, and that a second Close does not touch the pool.
+func TestFtpReadCloserClose(t *testing.T) {
+	err425 := &textproto.Error{Code: ftp.StatusCanNotOpenDataConnection, Msg: "Can't open data connection."}
+	newReader := func(t *testing.T, data []byte, closeErr error) (*ftpReadCloser, *Fs) {
+		server := startFakeFTPServer(t)
+		c, err := ftp.Dial(server.ln.Addr().String())
+		require.NoError(t, err)
+		f := &Fs{opt: Options{}}
+		return &ftpReadCloser{rc: &fakeDataReader{data: data, closeErr: closeErr}, c: c, f: f}, f
+	}
+
+	t.Run("425 before any read is masked and the connection is not pooled", func(t *testing.T) {
+		rc, f := newReader(t, nil, err425)
+		assert.NoError(t, rc.Close())
+		assert.Empty(t, f.pool)
+		assert.NoError(t, rc.Close())
+		assert.Empty(t, f.pool)
+	})
+
+	t.Run("425 after data was read stays an error", func(t *testing.T) {
+		rc, f := newReader(t, []byte("partial"), err425)
+		buf := make([]byte, 4)
+		n, err := rc.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, 4, n)
+		err = rc.Close()
+		require.Error(t, err)
+		assert.Equal(t, ftp.StatusCanNotOpenDataConnection, textprotoError(err).Code)
+		assert.Empty(t, f.pool)
+	})
+
+	t.Run("clean close pools the connection once", func(t *testing.T) {
+		rc, f := newReader(t, []byte("data"), nil)
+		_, err := io.ReadAll(rc)
+		require.NoError(t, err)
+		assert.NoError(t, rc.Close())
+		require.Len(t, f.pool, 1)
+		assert.NoError(t, rc.Close())
+		assert.Len(t, f.pool, 1)
+		_ = f.pool[0].Quit()
+	})
+}
+
+// startPasvFTPServer starts an FTP server on 127.0.0.1 whose PASV reply
+// sends data connections to 127.0.0.2, returning its port.
+func startPasvFTPServer(t *testing.T) string {
+	t.Helper()
+	data, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Skipf("can't listen on 127.0.0.2: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = data.Close()
+	})
+	dataPort := data.Addr().(*net.TCPAddr).Port
+	session := func(conn net.Conn) {
+		defer func() { _ = conn.Close() }()
+		_, _ = fmt.Fprint(conn, "220 fake FTP server\r\n")
+		scanner := bufio.NewScanner(conn)
+		for scanner.Scan() {
+			cmd, _, _ := strings.Cut(scanner.Text(), " ")
+			switch strings.ToUpper(cmd) {
+			case "USER":
+				_, _ = fmt.Fprint(conn, "331 need password\r\n")
+			case "PASS":
+				_, _ = fmt.Fprint(conn, "230 logged in\r\n")
+			case "FEAT":
+				_, _ = fmt.Fprint(conn, "211-Features:\r\n PASV\r\n211 End\r\n")
+			case "EPSV":
+				_, _ = fmt.Fprint(conn, "500 unknown command\r\n")
+			case "PASV":
+				_, _ = fmt.Fprintf(conn, "227 Entering Passive Mode (127,0,0,2,%d,%d)\r\n", dataPort/256, dataPort%256)
+			case "LIST":
+				_, _ = fmt.Fprint(conn, "150 opening\r\n")
+				dataConn, err := data.Accept()
+				if err != nil {
+					return
+				}
+				_, _ = fmt.Fprint(dataConn, "-rw-r--r-- 1 user group 5 Jan 01 00:00 file.txt\r\n")
+				_ = dataConn.Close()
+				_, _ = fmt.Fprint(conn, "226 done\r\n")
+			case "QUIT":
+				_, _ = fmt.Fprint(conn, "221 bye\r\n")
+				return
+			default:
+				_, _ = fmt.Fprint(conn, "200 OK\r\n")
+			}
+		}
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go session(conn)
+		}
+	}()
+	return fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
+}
+
+// TestTrustPasvIP checks that the PASV reply IP is only used with
+// trust_pasv_ip and that the error suggests it when it isn't set.
+func TestTrustPasvIP(t *testing.T) {
+	ctx := context.Background()
+	port := startPasvFTPServer(t)
+	newFs := func(trust bool) fs.Fs {
+		f, err := NewFs(ctx, "TestTrustPasvIP", "", configmap.Simple{
+			"host":          "127.0.0.1",
+			"port":          port,
+			"user":          "user",
+			"pass":          obscure.MustObscure("pass"),
+			"trust_pasv_ip": fmt.Sprint(trust),
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = f.Features().Shutdown(ctx) })
+		return f
+	}
+
+	t.Run("untrusted", func(t *testing.T) {
+		_, err := newFs(false).List(ctx, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "127.0.0.2")
+		assert.Contains(t, err.Error(), "--ftp-trust-pasv-ip")
+	})
+
+	t.Run("trusted", func(t *testing.T) {
+		entries, err := newFs(true).List(ctx, "")
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		assert.Equal(t, "file.txt", entries[0].Remote())
+	})
+}
+
+// Bad TLS options give an error from NewFs rather than ending the
+// process
+func TestNewFsBadTLS(t *testing.T) {
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.CaCert = []string{filepath.Join(t.TempDir(), "missing")}
+	_, err := NewFs(ctx, "test", "", configmap.Simple{"host": "localhost", "user": "user", "pass": obscure.MustObscure("pass")})
+	assert.ErrorContains(t, err, "--ca-cert")
+}
+
+// There is no terminal to ask for the password on over the rc
+func TestNewFsAskPasswordRC(t *testing.T) {
+	ctx := fs.WithRCRequest(context.Background())
+	_, err := NewFs(ctx, "test", "", configmap.Simple{"host": "localhost", "user": "user", "ask_password": "true"})
+	assert.ErrorContains(t, err, "ask_password")
 }

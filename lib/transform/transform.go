@@ -23,7 +23,9 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/lib/encoder"
+	"golang.org/x/text/cases"
 	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/language"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -63,7 +65,9 @@ func Path(ctx context.Context, s string, isDir bool) string {
 		}
 		if err != nil {
 			err = fs.CountError(ctx, fserrors.NoRetryError(err))
-			fs.Errorf(s, "Failed to transform: %v", err)
+			fs.Errorf(old, "Failed to transform: %v", err)
+			// a failed transform must not change where the file ends up
+			return old
 		}
 	}
 	if old != s {
@@ -89,10 +93,13 @@ func transformPath(s string, t transform, baseOnly bool) (string, error) {
 
 	if baseOnly {
 		transformedBase, err := transformPathSegment(path.Base(s), t)
+		if err != nil {
+			return "", err
+		}
 		if err := validateSegment(transformedBase); err != nil {
 			return "", err
 		}
-		return path.Join(path.Dir(s), transformedBase), err
+		return path.Join(path.Dir(s), escapeDots(transformedBase)), nil
 	}
 
 	segments := strings.Split(s, "/")
@@ -105,7 +112,7 @@ func transformPath(s string, t transform, baseOnly bool) (string, error) {
 		if err := validateSegment(convSeg); err != nil {
 			return "", err
 		}
-		transformedSegments = append(transformedSegments, convSeg)
+		transformedSegments = append(transformedSegments, escapeDots(convSeg))
 	}
 	return path.Join(transformedSegments...), nil
 }
@@ -217,7 +224,8 @@ func transformPathSegment(s string, t transform) (string, error) {
 	case ConvUppercase:
 		return strings.ToUpper(s), nil
 	case ConvTitlecase:
-		return strings.ToTitle(s), nil
+		// A Caser is not safe for concurrent use, so make one per call.
+		return cases.Title(language.Und).String(s), nil
 	case ConvASCII:
 		return toASCII(s), nil
 	case ConvURL:
@@ -319,6 +327,24 @@ func validateSegment(s string) error {
 	return nil
 }
 
+// escapeDots replaces a segment of "." or ".." with its full width equivalent
+// so that joining it to a path can't change where the path points.
+//
+// The equivalent is quoted as otherwise a backend whose encoding doesn't
+// include Dot would decode it back to the original.
+//
+// Failing the transform instead would leave the whole path unchanged, which
+// march wouldn't match with the copied file as it only transforms the leaf.
+func escapeDots(s string) string {
+	switch s {
+	case ".":
+		return string(encoder.QuoteRune) + "．"
+	case "..":
+		return string(encoder.QuoteRune) + "．" + string(encoder.QuoteRune) + "．"
+	}
+	return s
+}
+
 // ParseGlobs determines whether a string contains {brackets}
 // and returns the substring (including both brackets) for replacing
 // substring is first opening bracket to last closing bracket --
@@ -397,7 +423,11 @@ func AppyTimeGlobs(s string, t time.Time) string {
 }
 
 func mapper(s string, command string) (string, error) {
-	out, err := exec.Command(command, s).CombinedOutput()
+	cmd := exec.Command(command, s)
+	if err := fs.CheckExec(cmd); err != nil {
+		return s, fmt.Errorf("--name-transform command: %w", err)
+	}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		out = bytes.TrimSpace(out)
 		return s, fmt.Errorf("%s: error running command %q: %v", out, command+" "+s, err)

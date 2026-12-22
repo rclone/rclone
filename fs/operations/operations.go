@@ -471,7 +471,9 @@ func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.
 	if doMove := fdst.Features().Move; doMove != nil && (SameConfig(src.Fs(), fdst) || (SameRemoteType(src.Fs(), fdst) && (fdst.Features().ServerSideAcrossConfigs || ci.ServerSideAcrossConfigs))) {
 		// Delete destination if it exists and is not the same file as src (could be same file while seemingly different if the remote is case insensitive)
 		if dst != nil {
-			remote = transform.Path(ctx, dst.Remote(), false)
+			if !transform.Transforming(ctx) {
+				remote = dst.Remote()
+			}
 			if !SameObject(src, dst) {
 				err = DeleteFile(ctx, dst)
 				if err != nil {
@@ -766,6 +768,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 
 // Retry runs fn up to maxTries times if it returns a retriable error
 func Retry(ctx context.Context, o any, maxTries int, fn func() error) (err error) {
+	maxTries = max(maxTries, 1) // always try at least once
 	for tries := 1; tries <= maxTries; tries++ {
 		// Call the function which might error
 		err = fn()
@@ -923,10 +926,7 @@ func ListLong(ctx context.Context, f fs.Fs, w io.Writer) error {
 // HashSum returns the human-readable hash for ht passed in.  This may
 // be UNSUPPORTED or ERROR. If it isn't returning a valid hash it will
 // return an error.
-func HashSum(ctx context.Context, ht hash.Type, base64Encoded bool, downloadFlag bool, o fs.Object) (string, error) {
-	var sum string
-	var err error
-
+func HashSum(ctx context.Context, ht hash.Type, base64Encoded bool, downloadFlag bool, o fs.Object) (sum string, err error) {
 	// If downloadFlag is true, download and hash the file.
 	// If downloadFlag is false, call o.Hash asking the remote for the hash
 	if downloadFlag {
@@ -935,6 +935,8 @@ func HashSum(ctx context.Context, ht hash.Type, base64Encoded bool, downloadFlag
 
 		tr := accounting.Stats(ctx).NewTransfer(o, nil)
 		defer func() {
+			// Mark the returned error as counted so that callers don't count it again
+			err = fs.CountError(ctx, err)
 			tr.Done(ctx, err)
 		}()
 
@@ -1367,7 +1369,7 @@ func catObject(ctx context.Context, o fs.Object, w io.Writer, offset, count int6
 	opt := fs.RangeOption{Start: offset, End: -1}
 	size := o.Size()
 	if opt.Start < 0 && size >= 0 {
-		opt.Start += size
+		opt.Start = max(opt.Start+size, 0)
 	}
 	if count >= 0 {
 		opt.End = opt.Start + count - 1
@@ -2041,6 +2043,12 @@ func BackupDir(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, srcFileName string) 
 
 // MoveBackupDir moves a file to the backup dir
 func MoveBackupDir(ctx context.Context, backupDir fs.Fs, dst fs.Object) (err error) {
+	// dst.Remote() is already transformed, so don't transform it again
+	if transform.Transforming(ctx) {
+		var ci *fs.ConfigInfo
+		ctx, ci = fs.AddConfig(ctx)
+		ci.NameTransform = nil
+	}
 	remoteWithSuffix := SuffixName(ctx, dst.Remote())
 	overwritten, _ := backupDir.NewObject(ctx, remoteWithSuffix)
 	_, err = Move(ctx, backupDir, overwritten, remoteWithSuffix, dst)

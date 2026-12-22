@@ -83,7 +83,7 @@ func Initialise() {
 	ci.LowLevelRetries = *LowLevelRetries
 	ci.UseListR = *UseListR
 	log.InitLogging()
-	_ = fs.LogReload(ci)
+	_ = ci.Reload(context.Background())
 }
 
 // Item represents an item for checking
@@ -474,6 +474,14 @@ func RandomRemote() (fs.Fs, string, func(), error) {
 			Purge(parentRemote)
 			if err != nil {
 				fs.Logf(nil, "Failed to purge %v: %v", parentRemote, err)
+			}
+		}
+		// The remote isn't in the fs cache so release its resources
+		// (e.g. pooled connections) here rather than letting them
+		// pile up until they time out.
+		if do := remote.Features().Shutdown; do != nil {
+			if err := do(context.Background()); err != nil {
+				fs.Logf(nil, "Failed to shutdown %v: %v", remote, err)
 			}
 		}
 	}

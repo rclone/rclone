@@ -913,7 +913,11 @@ func (f *Fs) CleanUp(ctx context.Context) error {
 	}
 	opts.Parameters.Set("folderid", dirIDtoNumber(rootID))
 	opts.Parameters.Set("username", f.opt.Username)
-	opts.Parameters.Set("password", obscure.MustReveal(f.opt.Password))
+	password, err := obscure.Reveal(f.opt.Password)
+	if err != nil {
+		return fmt.Errorf("couldn't decrypt password: %w", err)
+	}
+	opts.Parameters.Set("password", password)
 	var resp *http.Response
 	var result api.Error
 	return f.pacer.Call(func() (bool, error) {
@@ -1537,6 +1541,8 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		if err != nil {
 			return fmt.Errorf("failed to make multipart upload for 0 length file: %w", err)
 		}
+		// Stop the form writer reading in if the request fails before sending it all
+		defer func() { _ = formReader.Close() }()
 
 		contentLength := overhead + size
 
