@@ -1122,9 +1122,9 @@ func (s *syncCopyMove) SrcOnly(src fs.DirEntry) (recurse bool) {
 	switch x := src.(type) {
 	case fs.Object:
 		s.logger(s.ctx, operations.MissingOnDst, x, nil, nil)
-		s.markParentNotEmpty(src)
 
 		if s.trackRenames {
+			s.markParentNotEmpty(src)
 			// Save object to check for a rename later
 			select {
 			case <-s.ctx.Done():
@@ -1137,6 +1137,11 @@ func (s *syncCopyMove) SrcOnly(src fs.DirEntry) (recurse bool) {
 			if err != nil {
 				s.processError(err)
 				s.logger(s.ctx, operations.TransferError, x, nil, err)
+			}
+			// A file found in --compare-dest isn't copied, so its
+			// parents may never be created on the destination
+			if !NoNeedTransfer || len(s.ci.CompareDest) == 0 {
+				s.markParentNotEmpty(src)
 			}
 			if !NoNeedTransfer {
 				// No need to check since doesn't exist
