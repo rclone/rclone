@@ -41,6 +41,27 @@ func init() {
 		Name:        "dosya",
 		Description: "dosya.dev",
 		NewFs:       NewFs,
+		MetadataInfo: &fs.MetadataInfo{
+			Help: `The creation and modification time of files are supported.`,
+			System: map[string]fs.MetadataHelp{
+				"btime": {
+					Help:    "Time of file birth (creation), with a resolution of 1 second",
+					Type:    "RFC 3339",
+					Example: "2006-01-02T15:04:05Z",
+				},
+				"mtime": {
+					Help:    "Time of last modification, with a resolution of 1 second",
+					Type:    "RFC 3339",
+					Example: "2006-01-02T15:04:05Z",
+				},
+				"content-type": {
+					Help:     "MIME type, which the server gets from the file name",
+					Type:     "string",
+					Example:  "text/plain",
+					ReadOnly: true,
+				},
+			},
+		},
 		Options: []fs.Option{{
 			Help:      "Your API Key, get it from https://dosya.dev/profile under \"API keys\".",
 			Name:      "api_key",
@@ -384,6 +405,8 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		CaseInsensitive:         false,
 		CanHaveEmptyDirectories: true,
 		ReadMimeType:            true,
+		ReadMetadata:            true,
+		WriteMetadata:           true,
 		ChunkWriterDoesntSeek:   true,
 	}).Fill(ctx, f)
 
@@ -582,7 +605,7 @@ func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 
 // put uploads size bytes of in as a new file, which is src
 func (f *Fs) put(ctx context.Context, in io.Reader, size int64, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
-	to, err := f.newTarget(ctx, src, src.Remote())
+	to, err := f.newTarget(ctx, src, src.Remote(), options)
 	if err != nil {
 		return nil, err
 	}
@@ -608,15 +631,16 @@ func (f *Fs) retryIfGone(err error) error {
 }
 
 // fileFromUpload builds the FileItem for the object an upload just created.
-// The single-shot upload response omits updated_at, so the modification time
-// is taken from what was sent (modTime) rather than defaulting to the create
-// time - it is the time the server stored via the source-mtime header. The
-// SHA-256 comes straight from the response (empty for a multipart upload, see
-// Object.Hash).
-func fileFromUpload(resp *api.UploadCompleteResponse, modTime time.Time) api.FileItem {
-	updatedAt := resp.File.CreatedAt
-	if !modTime.IsZero() {
-		updatedAt = float64(modTime.Unix())
+// The response has the time of the upload only, so the times are taken from
+// what was sent, which is what the server stored. The SHA-256 comes straight
+// from the response (empty for a multipart upload, see Object.Hash).
+func fileFromUpload(resp *api.UploadCompleteResponse, times fileTimes) api.FileItem {
+	createdAt, updatedAt := resp.File.CreatedAt, resp.File.CreatedAt
+	if !times.modified.IsZero() {
+		updatedAt = float64(times.modified.Unix())
+	}
+	if !times.created.IsZero() {
+		createdAt = float64(times.created.Unix())
 	}
 	return api.FileItem{
 		ID:          resp.File.ID,
@@ -625,7 +649,7 @@ func fileFromUpload(resp *api.UploadCompleteResponse, modTime time.Time) api.Fil
 		MimeType:    resp.File.MimeType,
 		Extension:   resp.File.Extension,
 		Region:      resp.File.Region,
-		CreatedAt:   resp.File.CreatedAt,
+		CreatedAt:   createdAt,
 		UpdatedAt:   updatedAt,
 		ContentHash: resp.File.ContentHash,
 	}
@@ -666,12 +690,34 @@ func (f *Fs) removeDir(ctx context.Context, dir string, ifEmpty bool) error {
 	})
 }
 
+// hasTimes returns whether the object was created at the time to store it
+// with, which can only be set by uploading it, and modified at that
+func (o *Object) hasTimes(ctx context.Context, times fileTimes) (created, modified bool) {
+	created = times.created.IsZero() || times.created.Unix() == int64(o.file.CreatedAt)
+	return created, times.modified.Unix() == o.ModTime(ctx).Unix()
+}
+
 // Move src to this remote using server-side move operations
 func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
 	srcObj, ok := src.(*Object)
 	if !ok {
 		fs.Debugf(src, "Can't move - not same remote type")
 		return nil, fs.ErrorCantMove
+	}
+	times, err := f.timesOf(ctx, src, fs.MetadataAsOpenOptions(ctx))
+	if err != nil {
+		return nil, err
+	}
+	created, modified := srcObj.hasTimes(ctx, times)
+	if created && !modified {
+		// Before the move, as src has to be there if this can't be done
+		err = srcObj.SetModTime(ctx, times.modified)
+	}
+	if !created || err == fs.ErrorCantSetModTime {
+		fs.Debugf(src, "Can't move - can't set metadata")
+		return nil, fs.ErrorCantMove
+	} else if err != nil {
+		return nil, err
 	}
 
 	dstDir, dstLeaf := dircache.SplitPath(remote)
@@ -753,6 +799,14 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (dst fs.Obj
 		fs.Debugf(src, "Can't copy - not same remote type")
 		return nil, fs.ErrorCantCopy
 	}
+	times, err := f.timesOf(ctx, src, fs.MetadataAsOpenOptions(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if created, _ := srcObj.hasTimes(ctx, times); !created {
+		fs.Debugf(src, "Can't copy - can't set metadata")
+		return nil, fs.ErrorCantCopy
+	}
 
 	dstDir, dstLeaf := dircache.SplitPath(remote)
 	dstName, err := f.encodeName(dstLeaf)
@@ -793,7 +847,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (dst fs.Obj
 	// not the copy's wall-clock time. Reading "now" here made the object
 	// rclone holds in memory disagree with the one read back from the remote
 	// (its Fingerprint check compares the two exactly).
-	return &Object{
+	o := &Object{
 		fs:     f,
 		remote: remote,
 		file: api.FileItem{
@@ -807,7 +861,22 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (dst fs.Obj
 			UpdatedAt:   srcObj.file.UpdatedAt,
 			ContentHash: srcObj.file.ContentHash,
 		},
-	}, nil
+	}
+	if _, modified := o.hasTimes(ctx, times); modified {
+		return o, nil
+	}
+	err = o.SetModTime(ctx, times.modified)
+	if err == nil {
+		return o, nil
+	}
+	if removeErr := o.Remove(ctx); removeErr != nil {
+		fs.Debugf(o, "Failed to remove copy: %v", removeErr)
+	}
+	if err == fs.ErrorCantSetModTime {
+		fs.Debugf(srcObj, "Can't copy - can't set metadata")
+		return nil, fs.ErrorCantCopy
+	}
+	return nil, err
 }
 
 // Purge deletes all the files and the container
@@ -904,9 +973,30 @@ func (o *Object) Storable() bool {
 	return true
 }
 
-// SetModTime sets the metadata on the object to set the modification date
+// SetModTime sets the modification time of the file
 func (o *Object) SetModTime(ctx context.Context, t time.Time) error {
-	return fs.ErrorCantSetModTime
+	err := o.fs.setModified(ctx, o.file.ID, t)
+	if err != nil {
+		return err
+	}
+	o.wrote()
+	o.file.UpdatedAt = float64(t.Unix())
+	return nil
+}
+
+// Metadata returns metadata for an object
+//
+// It should return nil if there is no Metadata
+func (o *Object) Metadata(ctx context.Context) (metadata fs.Metadata, err error) {
+	metadata.Set("mtime", o.ModTime(ctx).Format(time.RFC3339Nano))
+	if o.file.CreatedAt > 0 {
+		// Listings have this if --metadata is set
+		metadata.Set("btime", time.Unix(int64(o.file.CreatedAt), 0).Format(time.RFC3339Nano))
+	}
+	if o.file.MimeType != "" {
+		metadata.Set("content-type", o.file.MimeType)
+	}
+	return metadata, nil
 }
 
 // Open opens the file for read
@@ -917,7 +1007,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 
 // Update replaces the file content
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
-	to, err := o.fs.newTarget(ctx, src, o.remote)
+	to, err := o.fs.newTarget(ctx, src, o.remote, options)
 	if err != nil {
 		return err
 	}
@@ -937,7 +1027,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	}
 
 	// Update object metadata
-	o.file = fileFromUpload(resp, to.modTime)
+	o.file = fileFromUpload(resp, to.times)
 
 	return nil
 }
@@ -991,5 +1081,6 @@ var (
 	_ dircache.DirCacher = (*Fs)(nil)
 	_ fs.Object          = (*Object)(nil)
 	_ fs.MimeTyper       = (*Object)(nil)
+	_ fs.Metadataer      = (*Object)(nil)
 	_ fs.IDer            = (*Object)(nil)
 )

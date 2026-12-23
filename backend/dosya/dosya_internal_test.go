@@ -15,6 +15,7 @@ import (
 	"github.com/rclone/rclone/backend/dosya/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -425,4 +426,96 @@ func TestCopyTaken(t *testing.T) {
 	})
 	_, err = f.Copy(ctx, src, "dst")
 	assert.ErrorContains(t, err, "taken")
+}
+
+func TestMetadata(t *testing.T) {
+	modified, created, later := time.Unix(1200000000, 0), time.Unix(1100000000, 0), time.Unix(1300000000, 0)
+	rfc3339 := func(t time.Time) string { return t.Format(time.RFC3339Nano) }
+	// with returns a context for --metadata and --metadata-set
+	with := func(set fs.Metadata) context.Context {
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.Metadata, ci.MetadataSet = true, set
+		return ctx
+	}
+	// check that this is what the object has, and the server however it is asked
+	check := func(t *testing.T, s *fakeServer, o fs.Object, modified, created time.Time) {
+		t.Helper()
+		listed, err := s.mustFs("").NewObject(with(nil), o.Remote())
+		require.NoError(t, err)
+		s.noTree = true
+		listedWithout, err := s.mustFs("").NewObject(with(nil), o.Remote())
+		require.NoError(t, err)
+		s.noTree = false
+		for _, o := range []fs.Object{o, listed, listedWithout} {
+			meta, err := fs.GetMetadata(context.Background(), o)
+			require.NoError(t, err)
+			assert.Equal(t, rfc3339(modified), meta["mtime"])
+			assert.Equal(t, rfc3339(created), meta["btime"])
+		}
+	}
+	newSrc := func() fs.Object {
+		return object.NewMemoryObject("file", later, []byte("content")).
+			WithMetadata(fs.Metadata{"mtime": rfc3339(modified), "btime": rfc3339(created), "mode": "644"})
+	}
+
+	for _, cutoff := range []fs.SizeSuffix{100, 0} {
+		t.Run(fmt.Sprintf("Upload%d", cutoff), func(t *testing.T) {
+			s := newFakeServer(t)
+			f := s.mustFs("")
+			f.opt.UploadCutoff = cutoff
+			o, err := operations.Copy(with(nil), f, nil, "file", newSrc())
+			require.NoError(t, err)
+			check(t, s, o, modified, created)
+			o, err = operations.Copy(with(fs.Metadata{"btime": rfc3339(later), "mtime": "no time"}), f, o, "file", newSrc())
+			require.NoError(t, err)
+			check(t, s, o, later, later)
+		})
+	}
+
+	t.Run("SetModTime", func(t *testing.T) {
+		ctx := context.Background()
+		s := newFakeServer(t)
+		s.write("file", "content")
+		o, err := s.mustFs("").NewObject(ctx, "file")
+		require.NoError(t, err)
+		s.requests()
+		assert.False(t, operations.NeedTransfer(ctx, o, object.NewMemoryObject("file", later, []byte("content"))))
+		assert.Equal(t, []string{"PUT /api/files/{id}/modified"}, s.requests())
+		check(t, s, o, later, time.Unix(1500000000, 0))
+		s.hook("PUT /api/files/{id}/modified", func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+			w.WriteHeader(http.StatusNotFound)
+		})
+		assert.ErrorIs(t, o.SetModTime(ctx, modified), fs.ErrorCantSetModTime)
+		assert.Equal(t, later, o.ModTime(ctx))
+	})
+
+	for name, do := range map[string]func(f *Fs, ctx context.Context, src fs.Object, remote string) (fs.Object, error){
+		"Copy": (*Fs).Copy,
+		"Move": (*Fs).Move,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newFakeServer(t)
+			f := s.mustFs("")
+			o, err := operations.Copy(with(nil), f, nil, "file", newSrc())
+			require.NoError(t, err)
+			o, err = do(f, with(nil), o, "dir/other")
+			require.NoError(t, err)
+			check(t, s, o, modified, created)
+			o, err = do(f, with(fs.Metadata{"mtime": rfc3339(later)}), o, "dir/later")
+			require.NoError(t, err)
+			check(t, s, o, later, created)
+
+			// Those which can't be set take an upload, and until then
+			// nothing may have changed
+			want := s.entries("dir")
+			s.hook("PUT /api/files/{id}/modified", func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+				w.WriteHeader(http.StatusNotFound)
+			})
+			for _, key := range []string{"mtime", "btime"} {
+				_, err = do(f, with(fs.Metadata{key: rfc3339(modified.Add(time.Hour))}), o, "dir/third")
+				assert.ErrorContains(t, err, "can't "+strings.ToLower(name))
+				assert.Equal(t, want, s.entries("dir"))
+			}
+		})
+	}
 }

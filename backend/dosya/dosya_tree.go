@@ -87,7 +87,8 @@ type tree struct {
 func newTree(r *api.TreeResponse) (*tree, error) {
 	folders, files := len(r.Folders.ID), len(r.Files.ID)
 	if len(r.Folders.Parent) != folders || len(r.Folders.Name) != folders || len(r.Folders.MTime) != folders || len(r.Folders.Closed) != folders ||
-		len(r.Files.Name) != files || len(r.Files.Size) != files || len(r.Files.MTime) != files || len(r.Files.Mime) != files || len(r.Files.Hash) != files {
+		len(r.Files.Name) != files || len(r.Files.Size) != files || len(r.Files.MTime) != files || len(r.Files.Mime) != files || len(r.Files.Hash) != files ||
+		(len(r.Files.Created) != files && len(r.Files.Created) != 0) {
 		return nil, errors.New("bad tree from server: columns differ in length")
 	}
 	for _, mime := range r.Files.Mime {
@@ -146,6 +147,9 @@ func (t *tree) file(i int) api.FileItem {
 	if mime := t.Files.Mime[i]; mime >= 0 {
 		file.MimeType = t.Mimes[mime]
 	}
+	if len(t.Files.Created) > 0 {
+		file.CreatedAt = float64(t.Files.Created[i])
+	}
 	return file
 }
 
@@ -194,6 +198,9 @@ func (f *Fs) askTree(ctx context.Context, dirID string, path []string, depth str
 	}
 	if maxFiles > 0 {
 		opts.Parameters["max_files"] = []string{strconv.Itoa(maxFiles)}
+	}
+	if fs.GetConfig(ctx).Metadata {
+		opts.Parameters["created"] = []string{"1"}
 	}
 
 	var result api.TreeResponse

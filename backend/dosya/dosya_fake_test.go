@@ -89,6 +89,7 @@ func newFakeServer(t testing.TB) *fakeServer {
 		"PUT /api/upload/{id}/part/{part}": s.uploadPart,
 		"POST /api/upload/{id}/complete":   s.completeUpload,
 		"DELETE /api/upload/{id}":          s.abortUpload,
+		"PUT /api/files/{id}/modified":     s.setModified,
 	} {
 		s.handle(mux, route, func(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
@@ -396,6 +397,9 @@ func (s *fakeServer) tree(r *http.Request) (int, any) {
 	}
 	out := s.treeOf(folder, q.Get("depth"), limit)
 	out.Chain = chain
+	if q.Get("created") == "" {
+		out.Files.Created = nil
+	}
 	return http.StatusOK, out
 }
 
@@ -447,6 +451,7 @@ func addFile(t *api.TreeResponse, file *fakeFile) {
 	t.Files.MTime = append(t.Files.MTime, int64(file.UpdatedAt))
 	t.Files.Mime = append(t.Files.Mime, len(t.Mimes))
 	t.Files.Hash = append(t.Files.Hash, file.ContentHash)
+	t.Files.Created = append(t.Files.Created, int64(file.CreatedAt))
 	t.Mimes = append(t.Mimes, file.MimeType)
 }
 
@@ -528,6 +533,15 @@ func (s *fakeServer) moveFile(r *http.Request) (int, any) {
 	return http.StatusOK, api.Response{OK: true}
 }
 
+func (s *fakeServer) setModified(r *http.Request) (int, any) {
+	file := s.files[r.PathValue("id")]
+	if file == nil {
+		return refuse(http.StatusNotFound, "File not found")
+	}
+	file.UpdatedAt = float64(decode[api.SetModifiedRequest](r).ModifiedAt)
+	return http.StatusOK, api.Response{OK: true}
+}
+
 func (s *fakeServer) copyFile(r *http.Request) (int, any) {
 	in := decode[api.CopyFileRequest](r)
 	file, parent := s.files[r.PathValue("id")], s.folders[idOf(in.FolderID)]
@@ -538,6 +552,7 @@ func (s *fakeServer) copyFile(r *http.Request) (int, any) {
 		return refuse(http.StatusConflict, "This name is taken")
 	}
 	copied := s.store(parent.ID, in.Name, file.content, int64(file.UpdatedAt))
+	copied.CreatedAt = file.CreatedAt
 	return http.StatusOK, api.CopyFileResponse{Response: api.Response{OK: true}, FileID: copied.ID, Name: in.Name}
 }
 
@@ -627,6 +642,9 @@ func (s *fakeServer) uploaded(r *http.Request, parent, name string, fileID *stri
 	}
 	modTime, _ := strconv.ParseInt(r.Header.Get(sourceMTimeHeader), 10, 64)
 	file := s.store(parent, name, content, modTime)
+	if created, err := strconv.ParseInt(r.Header.Get(sourceCTimeHeader), 10, 64); err == nil {
+		file.CreatedAt = float64(created)
+	}
 	var out api.UploadCompleteResponse
 	out.OK = true
 	out.File.ID, out.File.Name, out.File.SizeBytes, out.File.MimeType = file.ID, file.Name, file.SizeBytes, file.MimeType

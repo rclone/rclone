@@ -65,6 +65,11 @@ type FolderItem struct {
 	IsSynced  int     `json:"is_synced"`
 }
 
+// SetModifiedRequest is the request body for PUT /api/files/:id/modified
+type SetModifiedRequest struct {
+	ModifiedAt int64 `json:"modified_at"`
+}
+
 // ListResponse is the response from GET /api/files
 type ListResponse struct {
 	Response
@@ -278,6 +283,8 @@ type TreeResponse struct {
 		MTime []int64  `json:"mtime"`
 		Mime  []int    `json:"mime"` // index into Mimes or -1
 		Hash  []string `json:"hash"`
+		// Only if asked for
+		Created []int64 `json:"created,omitempty"`
 	} `json:"files"`
 	Mimes []string `json:"mimes"`
 }

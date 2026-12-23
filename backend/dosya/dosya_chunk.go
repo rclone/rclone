@@ -7,7 +7,6 @@ import (
 	"path"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/rclone/rclone/backend/dosya/api"
 	"github.com/rclone/rclone/fs"
@@ -17,17 +16,20 @@ import (
 
 // target is where to upload a file to
 type target struct {
-	f       *Fs
-	dirID   string
-	remote  string
-	fileID  *string // the file to make a new version of, if it is known
-	modTime time.Time
+	f      *Fs
+	dirID  string
+	remote string
+	fileID *string // the file to make a new version of, if it is known
+	times  fileTimes
 }
 
 // newTarget returns where to upload src to as remote, making the folder for it
 // if that isn't there
-func (f *Fs) newTarget(ctx context.Context, src fs.ObjectInfo, remote string) (to target, err error) {
-	to = target{f: f, remote: remote, modTime: src.ModTime(ctx)}
+func (f *Fs) newTarget(ctx context.Context, src fs.ObjectInfo, remote string, options []fs.OpenOption) (to target, err error) {
+	to = target{f: f, remote: remote}
+	if to.times, err = f.timesOf(ctx, src, options); err != nil {
+		return to, err
+	}
 	dir, _ := dircache.SplitPath(remote)
 	to.dirID, err = f.ensureDir(ctx, dir)
 	return to, err
@@ -47,7 +49,7 @@ func (to target) object(resp *api.UploadCompleteResponse) *Object {
 	return &Object{
 		fs:     to.f,
 		remote: to.remote,
-		file:   fileFromUpload(resp, to.modTime),
+		file:   fileFromUpload(resp, to.times),
 	}
 }
 
@@ -82,7 +84,7 @@ type opener struct{ f *Fs }
 // isn't there
 func (o opener) OpenChunkWriter(ctx context.Context, remote string, src fs.ObjectInfo, options ...fs.OpenOption) (info fs.ChunkWriterInfo, writer fs.ChunkWriter, err error) {
 	err = o.f.again(func() error {
-		to, err := o.f.newTarget(ctx, src, remote)
+		to, err := o.f.newTarget(ctx, src, remote, options)
 		if err != nil {
 			return err
 		}
@@ -185,13 +187,13 @@ func (w *chunkWriter) Close(ctx context.Context) (err error) {
 	} else if written != w.size {
 		return fmt.Errorf("expected %d bytes in all chunks, but got %d: %w", w.size, written, io.ErrUnexpectedEOF)
 	}
-	w.uploaded, err = w.f.completeUpload(ctx, w.sessionID, total, w.to.modTime)
+	w.uploaded, err = w.f.completeUpload(ctx, w.sessionID, total, w.to.times)
 	w.f.listings.wrote(w.to.dirID)
 	if err != nil {
 		return w.f.retryIfGone(err)
 	}
 	// rclone is going to ask for the file next
-	w.f.listings.noteFile(w.to.dirID, w.to.remote, fileFromUpload(w.uploaded, w.to.modTime))
+	w.f.listings.noteFile(w.to.dirID, w.to.remote, fileFromUpload(w.uploaded, w.to.times))
 	return nil
 }
 

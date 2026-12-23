@@ -2,7 +2,7 @@ backend: dosya
 name: dosya.dev
 tier: Tier 1
 maintainers: External
-features_score: 6
+features_score: 7
 integration_tests: Passing
 data_integrity: Hash
 performance: Medium
@@ -24,7 +24,9 @@ features:
 - PublicLink
 - Purge
 - PutStream
+- ReadMetadata
 - ReadMimeType
+- WriteMetadata
 hashes:
 - sha256
 precision: 1000000000

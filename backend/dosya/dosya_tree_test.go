@@ -228,6 +228,7 @@ func TestListWhatWasWritten(t *testing.T) {
 		"Copy":       func(f *Fs, o fs.Object) error { _, err := f.Copy(ctx, o, "d/copied"); return err },
 		"PutInParts": func(f *Fs, o fs.Object) error { return copyInChunks(ctx, f, "c/new", "content") },
 		"PutStream":  func(f *Fs, o fs.Object) error { return stream(ctx, f, "c/new", "content") },
+		"SetModTime": func(f *Fs, o fs.Object) error { return o.SetModTime(ctx, time.Unix(1700000000, 0)) },
 	} {
 		for when, list := range map[string]func(s *fakeServer, f *Fs, write func()){
 			"AfterTree": func(s *fakeServer, f *Fs, write func()) {

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -28,18 +27,51 @@ import (
 	"github.com/rclone/rclone/lib/rest"
 )
 
-// sourceMTimeHeader is the request header the upload endpoints read to set a
-// file's modification time (Unix seconds); see lib/upload/source-timestamps.ts.
-const sourceMTimeHeader = "x-dosya-source-mtime"
+// Request headers the upload endpoints read to set the modification and
+// creation time of a file (Unix seconds); see lib/upload/source-timestamps.ts.
+const (
+	sourceMTimeHeader = "x-dosya-source-mtime"
+	sourceCTimeHeader = "x-dosya-source-ctime"
+)
 
-// modTimeHeaders returns the ExtraHeaders that carry a source modification time
-// on an upload, or nil when there is nothing plausible to send. The server
-// clamps implausible values itself, but a zero time is never worth a header.
-func modTimeHeaders(modTime time.Time) map[string]string {
-	if modTime.IsZero() {
-		return nil
+// fileTimes are the times to store a file with, zero for one that isn't known
+type fileTimes struct {
+	modified, created time.Time
+}
+
+// headers returns the ExtraHeaders that carry the times on an upload. The
+// server clamps implausible values itself, but a zero time is never worth a
+// header.
+func (t fileTimes) headers() map[string]string {
+	headers := map[string]string{}
+	if !t.modified.IsZero() {
+		headers[sourceMTimeHeader] = strconv.FormatInt(t.modified.Unix(), 10)
 	}
-	return map[string]string{sourceMTimeHeader: strconv.FormatInt(modTime.Unix(), 10)}
+	if !t.created.IsZero() {
+		headers[sourceCTimeHeader] = strconv.FormatInt(t.created.Unix(), 10)
+	}
+	return headers
+}
+
+// timesOf returns the times to store src with. Those from its metadata take
+// precedence if --metadata is in use.
+func (f *Fs) timesOf(ctx context.Context, src fs.ObjectInfo, options []fs.OpenOption) (times fileTimes, err error) {
+	times.modified = src.ModTime(ctx)
+	meta, err := fs.GetMetadataOptions(ctx, f, src, options)
+	if err != nil {
+		return times, fmt.Errorf("failed to read metadata from source object: %w", err)
+	}
+	for key, dst := range map[string]*time.Time{"mtime": &times.modified, "btime": &times.created} {
+		if value, ok := meta[key]; ok {
+			t, err := time.Parse(time.RFC3339Nano, value)
+			if err != nil {
+				fs.Debugf(src, "Ignoring metadata %s: %v", key, err)
+				continue
+			}
+			*dst = t
+		}
+	}
+	return times, nil
 }
 
 // workspaceHintHeader names the workspace a by-id request is about. The API
@@ -409,6 +441,35 @@ func (f *Fs) deleteFile(ctx context.Context, fileID string) error {
 	return nil
 }
 
+// setModified sets the modification time of a file. It returns
+// fs.ErrorCantSetModTime if only uploading the file again may do that: the
+// server is too old, or doesn't take that time or a change of this file.
+func (f *Fs) setModified(ctx context.Context, fileID string, modTime time.Time) error {
+	request := api.SetModifiedRequest{ModifiedAt: modTime.Unix()}
+	opts := rest.Opts{
+		Method:       "PUT",
+		Path:         "/api/files/" + fileID + "/modified",
+		ExtraHeaders: f.byIDHeaders(),
+	}
+
+	var result api.Response
+	err := f.pacer.Call(func() (bool, error) {
+		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
+		return shouldRetry(ctx, resp, err)
+	})
+	if hasStatus(err, http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound) {
+		fs.Debugf(f, "Couldn't set modification time: %v", err)
+		return fs.ErrorCantSetModTime
+	}
+	if err != nil {
+		return fmt.Errorf("couldn't set modification time: %w", err)
+	}
+	if !result.OK {
+		return fmt.Errorf("API error: %s", result.Error)
+	}
+	return nil
+}
+
 // moveFile moves a file to a new folder and, if newName is non-empty,
 // renames it in the same request
 func (f *Fs) moveFile(ctx context.Context, fileID string, folderID string, newName string) error {
@@ -588,12 +649,12 @@ func (f *Fs) uploadPart(ctx context.Context, in io.ReadSeeker, size int64, sessi
 
 // completeUpload finalizes a multipart upload. total is the number of parts if
 // the server may not know it yet.
-func (f *Fs) completeUpload(ctx context.Context, sessionID string, total int, modTime time.Time) (*api.UploadCompleteResponse, error) {
+func (f *Fs) completeUpload(ctx context.Context, sessionID string, total int, times fileTimes) (*api.UploadCompleteResponse, error) {
 	opts := rest.Opts{
 		Method:       "POST",
 		Path:         "/api/upload/" + sessionID + "/complete",
 		Parameters:   totalParts(total),
-		ExtraHeaders: modTimeHeaders(modTime),
+		ExtraHeaders: times.headers(),
 	}
 
 	var result api.UploadCompleteResponse
@@ -718,8 +779,8 @@ func (f *Fs) uploadOneShot(ctx context.Context, in io.Reader, size int64, mimeTy
 		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
 
-	headers := map[string]string{clientSHA256Header: hex.EncodeToString(hasher.Sum(nil))}
-	maps.Copy(headers, modTimeHeaders(to.modTime))
+	headers := to.times.headers()
+	headers[clientSHA256Header] = hex.EncodeToString(hasher.Sum(nil))
 	params := url.Values{}
 	params.Set("workspace_id", f.opt.WorkspaceID)
 	params.Set("file_name", name)

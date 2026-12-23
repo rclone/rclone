@@ -131,8 +131,8 @@ rclone copy work:docs/ personal:backup/
 
 dosya.dev supports modification times with a resolution of 1 second. The
 modification time is sent with the upload, so a copied or synced file keeps
-its original timestamp. Modification times cannot be changed after upload
-without re-uploading the file.
+its original timestamp. It can be changed later without uploading the file
+again.
 
 dosya.dev supports SHA-256 checksums. The server computes them from the bytes
 it receives, so `rclone check` and hash-based sync work without downloading.
