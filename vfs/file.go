@@ -418,6 +418,25 @@ func nonNegative(i int64) int64 {
 	return 0
 }
 
+// tooBigToCache returns true if --vfs-cache-max-file-size is set and the
+// file is larger than it, so it should not be stored in the disk cache.
+//
+// Files of unknown size are treated as too big as we can't show that
+// they would fit.
+func (f *File) tooBigToCache() bool {
+	limit := f.d.vfs.Opt.CacheMaxFileSize
+	if limit < 0 {
+		return false
+	}
+	f.mu.RLock()
+	o := f.o
+	f.mu.RUnlock()
+	if o != nil && o.Size() < 0 {
+		return true
+	}
+	return f.Size() > int64(limit)
+}
+
 // Size of the file
 func (f *File) Size() int64 {
 	f.mu.RLock()
@@ -906,7 +925,7 @@ func (f *File) Open(flags int) (fd Handle, err error) {
 			fd, err = f.openWrite(flags)
 		}
 	} else if read {
-		if CacheMode >= vfscommon.CacheModeFull {
+		if CacheMode >= vfscommon.CacheModeFull && !f.tooBigToCache() {
 			fd, err = f.openRW(flags)
 		} else {
 			fd, err = f.openRead()
