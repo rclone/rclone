@@ -453,7 +453,7 @@ func (s *fakeServer) createFolder(r *http.Request) (int, any) {
 	var out api.CreateFolderResponse
 	out.OK = true
 	out.Folder.ID, out.Folder.Name, out.Folder.ParentID = folder.ID, folder.Name, &folder.parent
-	_ = made
+	out.CreatedFolders = made
 	return http.StatusCreated, out
 }
 

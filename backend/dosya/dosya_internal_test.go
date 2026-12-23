@@ -2,9 +2,11 @@ package dosya
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"github.com/rclone/rclone/fs/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 const concurrentLimitBody = `{"ok":false,"error":"You have 5 uploads in progress. Wait for them to finish before starting more.","error_code":"concurrent_upload_limit","max_concurrent_uploads":5}`
@@ -180,4 +183,83 @@ func TestInitUploadStopsWaitingWhenContextCancelled(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 5*time.Second)
+}
+
+func TestMkdir(t *testing.T) {
+	name := strings.Repeat("n", 90)
+	deep := strings.Repeat(name+"/", 11) + name
+	for _, test := range []struct {
+		root, dir string
+		want      int // requests to make folders
+	}{
+		{"", "one", 1},
+		{"there", "a/b/c", 1},
+		{"there/missing/root", "a/b", 2},
+		{"", deep, 3}, // the server takes 500 bytes
+		{"there", `it's/new`, 1},
+		{"there", `it's/a "b"/c`, 2},
+	} {
+		t.Run(test.dir, func(t *testing.T) {
+			ctx := context.Background()
+			s := newFakeServer(t)
+			s.mkdir("there/it's") // made by a client which doesn't replace that
+			f, err := s.newFs(test.root)
+			require.NoError(t, err)
+			for range 2 {
+				require.NoError(t, f.Mkdir(ctx, test.dir))
+				_, err = f.List(ctx, test.dir)
+				require.NoError(t, err)
+			}
+			made := 0
+			for _, route := range s.requests() {
+				if route == "POST /api/folders" {
+					made++
+				}
+			}
+			assert.LessOrEqual(t, made, 2*test.want)
+			s.remove(path.Join(test.root, test.dir)) // by another client
+			require.NoError(t, f.Mkdir(ctx, test.dir))
+			_, err = s.mustFs(test.root).List(ctx, test.dir)
+			require.NoError(t, err, "is where it should be")
+			folders, _ := s.inside(s.mkdir("there").ID)
+			assert.LessOrEqual(t, len(folders), 2, "it's is there once")
+		})
+	}
+}
+
+// Files going to the same new folder don't make it more than once, and those
+// for others don't wait for it
+func TestMkdirAtTheSameTime(t *testing.T) {
+	s := newFakeServer(t)
+	f, err := s.newFs("missing")
+	require.NoError(t, err)
+	s.requests()
+	var here atomic.Int32
+	all := make(chan struct{})
+	s.hook("POST /api/folders", func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		s.mu.Lock()
+		hasRoot := len(s.folders) > 1
+		s.mu.Unlock()
+		if hasRoot {
+			if here.Add(1) == 4 {
+				close(all)
+			}
+			<-all
+		}
+		serve(w, r)
+	})
+	var g errgroup.Group
+	for i := range 32 {
+		g.Go(func() error { return f.Mkdir(context.Background(), fmt.Sprintf("dir%d", i%4)) })
+	}
+	require.NoError(t, g.Wait())
+	assert.Len(t, s.folders, 1+1+4)
+}
+
+func TestPurgeOfTheWorkspace(t *testing.T) {
+	s := newFakeServer(t)
+	f := s.mustFs("")
+	assert.Error(t, f.Purge(context.Background(), ""))
+	assert.Error(t, f.Rmdir(context.Background(), ""))
+	assert.Empty(t, s.requests())
 }

@@ -303,6 +303,11 @@ func TestReplacedFolder(t *testing.T) {
 			_, err := f.NewObject(ctx, "dir/file")
 			return err
 		}},
+		"Mkdir": {do: func(t *testing.T, f *Fs, src fs.Object) error { return f.Mkdir(ctx, "dir/sub") }},
+		"Purge": {
+			do:   func(t *testing.T, f *Fs, src fs.Object) error { return f.Purge(ctx, "dir") },
+			want: map[string]string{"src": "source"},
+		},
 	} {
 		for _, replaced := range []string{"root/dir", "root"} {
 			t.Run(name+"/"+replaced, func(t *testing.T) {

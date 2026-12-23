@@ -57,6 +57,23 @@ var (
 	errMissing = errors.New("path not found")
 )
 
+// missingPath is errMissing with what is known of the path
+type missingPath struct {
+	dirID string   // the last folder on the way that is there
+	names []string // the rest of the path
+	at    time.Time
+}
+
+// Error satisfies the error interface
+func (e *missingPath) Error() string {
+	return errMissing.Error()
+}
+
+// Unwrap returns the error it is
+func (e *missingPath) Unwrap() error {
+	return errMissing
+}
+
 // tree is an answer from the tree route
 type tree struct {
 	*api.TreeResponse
@@ -211,9 +228,9 @@ func (f *Fs) askTree(ctx context.Context, dirID string, path []string, depth str
 
 // getTree does askTree for the path of names.
 //
-// It returns errMissing if there is nothing at the path and errNoTree if that
-// has to be found out by listing the folders on the way. The IDs of those it
-// did find are noted for FindLeaf.
+// It returns errMissing, as a *missingPath, if there is nothing at the path and
+// errNoTree if that has to be found out by listing the folders on the way. The
+// IDs of those it did find are noted for FindLeaf.
 func (f *Fs) getTree(ctx context.Context, dirID string, names []string, depth string, maxFiles int) (*tree, error) {
 	path := make([]string, len(names))
 	for i, name := range names {
@@ -229,7 +246,7 @@ func (f *Fs) getTree(ctx context.Context, dirID string, names []string, depth st
 			}
 			f.listings.noteFolder(dirID, names[0], "")
 		}
-		return nil, errMissing
+		return nil, &missingPath{dirID: dirID, names: names, at: time.Now()}
 	}
 	if err != nil {
 		return nil, err
@@ -258,6 +275,9 @@ func (f *Fs) exactName(leaf string) bool {
 // listings is what came with the answer to one question and may be the
 // answer to the next
 type listings struct {
+	// What NewFs found missing of the root
+	missing atomic.Pointer[missingPath]
+
 	keep    time.Duration            // how long to hold on to any of this
 	noTree  atomic.Bool              // the server doesn't have the tree route
 	hasTree atomic.Bool              // the server has the tree route
@@ -486,10 +506,10 @@ func (f *Fs) holdTree(ctx context.Context, dirID string, names []string, depth s
 
 // nearest finds the root and returns the last folder on the way to dir that is
 // in the directory cache and the names after that
-func (f *Fs) nearest(ctx context.Context, dir string) (dirID string, names []string, err error) {
+func (f *Fs) nearest(ctx context.Context, dir string, create bool) (dirID string, names []string, err error) {
 	f.rootMu.RLock()
 	defer f.rootMu.RUnlock()
-	if err = f.dirCache.FindRoot(ctx, false); err != nil {
+	if err = f.dirCache.FindRoot(ctx, create); err != nil {
 		return "", nil, err
 	}
 	for {
@@ -513,7 +533,7 @@ func (f *Fs) findFile(ctx context.Context, remote string) (file api.FileItem, er
 	if leaf == "" {
 		return file, fs.ErrorObjectNotFound
 	}
-	dirID, names, err := f.nearest(ctx, dir)
+	dirID, names, err := f.nearest(ctx, dir, false)
 	if err == fs.ErrorDirNotFound {
 		return file, fs.ErrorObjectNotFound
 	} else if err != nil {
@@ -553,7 +573,7 @@ func (f *Fs) findFile(ctx context.Context, remote string) (file api.FileItem, er
 
 // findListing finds the folder dir and lists it
 func (f *Fs) findListing(ctx context.Context, dir string) (listing *api.ListResponse, err error) {
-	dirID, names, err := f.nearest(ctx, dir)
+	dirID, names, err := f.nearest(ctx, dir, false)
 	if err != nil {
 		return nil, err
 	}

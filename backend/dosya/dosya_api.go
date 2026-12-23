@@ -242,6 +242,7 @@ func (f *Fs) createFolder(ctx context.Context, name string, parentID string) (*a
 
 	var result api.CreateFolderResponse
 	err := f.pacer.Call(func() (bool, error) {
+		result = api.CreateFolderResponse{}
 		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
 		return shouldRetry(ctx, resp, err)
 	})

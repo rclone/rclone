@@ -99,6 +99,8 @@ type CreateFolderResponse struct {
 		ParentID  *string `json:"parent_id"`
 		Workspace string  `json:"workspace_id"`
 	} `json:"folder"`
+	// The folders that had to be made for a name with more than one in it
+	CreatedFolders []FolderItem `json:"created_folders"`
 }
 
 // DeleteFolderResponse is the response from DELETE /api/folders/:id

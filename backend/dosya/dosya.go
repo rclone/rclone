@@ -23,6 +23,7 @@ import (
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/random"
 	"github.com/rclone/rclone/lib/rest"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -112,6 +113,8 @@ type Fs struct {
 	rootMu *sync.RWMutex
 	// Listings which came with the answer to something else
 	listings *listings
+	// Folders being made, so files going to the same one wait for it
+	making *singleflight.Group
 }
 
 // Object represents a dosya.dev file
@@ -188,6 +191,117 @@ func (f *Fs) CreateDir(ctx context.Context, pathID, leaf string) (newID string, 
 	return resp.Folder.ID, nil
 }
 
+// The most a folder path can be, in the UTF-16 code units the server counts
+// it in, of which there are never more than bytes
+const maxFolderPath = 500
+
+// makePath makes the folders names, each in the one before and the first in
+// the folder parentID, and notes their IDs for FindLeaf.
+//
+// It stops at a name that may be there already under another spelling, which
+// takes a look at the folder it is in.
+func (f *Fs) makePath(ctx context.Context, parentID string, names []string) error {
+	for len(names) > 0 {
+		n, size := 0, 0
+		for n < len(names) && f.exactName(names[n]) && (n == 0 || size+1+len(names[n]) <= maxFolderPath) {
+			size += 1 + len(names[n])
+			n++
+		}
+		if n == 0 {
+			return nil
+		}
+		resp, err := f.createFolder(ctx, strings.Join(names[:n], "/"), parentID)
+		f.listings.wrote(parentID)
+		if err != nil {
+			return err
+		}
+		// Follow the IDs back from the last folder. The answer has the
+		// parent of that and of all those which weren't there before.
+		id, parent := resp.Folder.ID, resp.Folder.ParentID
+		for i := n - 1; i >= 0; i-- {
+			in := parentID
+			if i > 0 {
+				if parent == nil {
+					break
+				}
+				in = *parent
+			}
+			f.listings.wrote(in)
+			f.listings.noteFolder(in, names[i], id)
+			id, parent = in, nil
+			for _, folder := range resp.CreatedFolders {
+				if folder.ID == id {
+					parent = folder.ParentID
+				}
+			}
+		}
+		parentID = resp.Folder.ID
+		names = names[n:]
+	}
+	return nil
+}
+
+// ensureDir finds the ID of dir, making it if it isn't there.
+//
+// The directory cache makes one path at a time, a folder at a time, and looks
+// for each folder first. The server finds or makes all of a path in one
+// request, so have it do that for the part that isn't in the cache. The
+// directory cache then finds the IDs without asking, or else does it its way.
+func (f *Fs) ensureDir(ctx context.Context, dir string) (dirID string, err error) {
+	err = f.again(func() (err error) {
+		dirID, err = f.makeDir(ctx, dir)
+		return err
+	})
+	return dirID, err
+}
+
+// makeDir does ensureDir with what is in the directory cache
+func (f *Fs) makeDir(ctx context.Context, dir string) (dirID string, err error) {
+	if !f.dirCache.FoundRoot() {
+		_, err = makeOnce(ctx, f.making, "/", func(ctx context.Context) (string, error) {
+			if missing := f.listings.missing.Swap(nil); missing != nil && time.Since(missing.at) <= f.listings.keep && !f.dirCache.FoundRoot() {
+				if err := f.makePath(ctx, missing.dirID, missing.names); err != nil {
+					return "", err
+				}
+			}
+			return "", f.dirCache.FindRoot(ctx, true)
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	dirID, names, err := f.nearest(ctx, dir, true)
+	if err != nil || len(names) == 0 {
+		return dirID, err
+	}
+	return makeOnce(ctx, f.making, dir, func(ctx context.Context) (string, error) {
+		dirID, names, err := f.nearest(ctx, dir, true)
+		if err != nil {
+			return "", err
+		}
+		if err = f.makePath(ctx, dirID, names); err != nil {
+			return "", err
+		}
+		return f.dirCache.FindDir(ctx, dir, true)
+	})
+}
+
+// makeOnce calls fn once for all those who want key at the same time
+func makeOnce[T any](ctx context.Context, group *singleflight.Group, key string, fn func(ctx context.Context) (T, error)) (out T, err error) {
+	made := group.DoChan(key, func() (any, error) {
+		return fn(context.WithoutCancel(ctx))
+	})
+	select {
+	case r := <-made:
+		if r.Err != nil {
+			return out, r.Err
+		}
+		return r.Val.(T), nil
+	case <-ctx.Done():
+		return out, ctx.Err()
+	}
+}
+
 // Name of the remote (as passed into NewFs)
 func (f *Fs) Name() string {
 	return f.name
@@ -239,6 +353,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		pacer:    fs.NewPacer(ctx, pacer.NewS3(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(0))),
 		listings: newListings(),
 		rootMu:   new(sync.RWMutex),
+		making:   new(singleflight.Group),
 	}
 
 	// No DuplicateFiles: an upload that names no existing file but whose
@@ -269,8 +384,10 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		// FindRoot. If it isn't there then ask again when it is needed,
 		// as something else may have made it by then.
 		t, err := f.holdTree(ctx, rootID, strings.Split(root, "/"), depthOne, treeRootMaxFiles)
+		var missing *missingPath
 		switch {
-		case errors.Is(err, errMissing):
+		case errors.As(err, &missing):
+			f.listings.missing.Store(missing)
 			f.listings.forgetMissing()
 			return f, nil
 		case errors.Is(err, errNoTree):
@@ -419,7 +536,8 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
 	remote := src.Remote()
 
-	_, directoryID, err := f.dirCache.FindPath(ctx, remote, true)
+	dir, _ := dircache.SplitPath(remote)
+	directoryID, err := f.ensureDir(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -463,26 +581,37 @@ func fileFromUpload(resp *api.UploadCompleteResponse, modTime time.Time) api.Fil
 
 // Mkdir makes the directory (container, bucket)
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
-	_, err := f.dirCache.FindDir(ctx, dir, true)
+	if dir != "" {
+		// It may be gone, and asking for it takes as long as making it
+		f.dirCache.FlushDir(dir)
+	}
+	_, err := f.ensureDir(ctx, dir)
 	return err
 }
 
 // Rmdir removes the directory (container, bucket) if empty
 func (f *Fs) Rmdir(ctx context.Context, dir string) error {
-	directoryID, err := f.dirCache.FindDir(ctx, dir, false)
-	if err != nil {
-		return err
-	}
-
 	// The server checks emptiness itself (?if_empty=1) and answers
 	// fs.ErrorDirectoryNotEmpty's 409 without a separate listing call.
-	err = f.removeFolder(ctx, directoryID, true)
-	if err != nil {
-		return err
-	}
+	return f.removeDir(ctx, dir, true)
+}
 
-	f.flushDir(dir)
-	return nil
+// removeDir removes the folder dir, if it is empty or with all that is in it
+func (f *Fs) removeDir(ctx context.Context, dir string, ifEmpty bool) error {
+	return f.again(func() error {
+		directoryID, err := f.dirCache.FindDir(ctx, dir, false)
+		if err != nil {
+			return err
+		}
+		if directoryID == rootID {
+			return errors.New("can't purge root directory")
+		}
+		err = f.removeFolder(ctx, directoryID, ifEmpty)
+		if err != fs.ErrorDirectoryNotEmpty {
+			f.flushDir(dir)
+		}
+		return err
+	})
 }
 
 // Move src to this remote using server-side move operations
@@ -686,19 +815,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 
 // Purge deletes all the files and the container
 func (f *Fs) Purge(ctx context.Context, dir string) error {
-	directoryID, err := f.dirCache.FindDir(ctx, dir, false)
-	if err != nil {
-		return err
-	}
-
-	// DELETE /api/folders/:id?permanent=1 recursively deletes all contents
-	err = f.removeFolder(ctx, directoryID, false)
-	if err != nil {
-		return err
-	}
-
-	f.flushDir(dir)
-	return nil
+	return f.removeDir(ctx, dir, false)
 }
 
 // PublicLink generates a public link to the remote path
