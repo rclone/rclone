@@ -11,9 +11,6 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/backend/dosya/api"
-	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/lib/pacer"
-	"github.com/rclone/rclone/lib/rest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -79,20 +76,11 @@ func swapWaitTimings(delay, max time.Duration) func() {
 
 // newTestFs makes an Fs which talks to srv
 func newTestFs(srv *httptest.Server) *Fs {
-	ctx := context.Background()
-	f := &Fs{
-		name: "test",
-		opt:  Options{WorkspaceID: "ws_test"},
-		pacer: fs.NewPacer(ctx, pacer.NewDefault(
-			pacer.MinSleep(time.Millisecond),
-			pacer.MaxSleep(time.Millisecond),
-			pacer.DecayConstant(decayConstant),
-			pacer.AttackConstant(attackConstant),
-		)),
-	}
-	f.rest = rest.NewClient(srv.Client()).SetRoot(srv.URL).SetErrorHandler(errorHandler)
+	f := newFakeFs(srv.Client().Transport)
+	f.rest.SetRoot(srv.URL)
 	return f
 }
+
 func TestUnlink(t *testing.T) {
 	_, err := (&Fs{}).PublicLink(context.Background(), "file", 0, true)
 	assert.ErrorContains(t, err, "can't remove links")

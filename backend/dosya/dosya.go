@@ -26,10 +26,8 @@ import (
 const (
 	rootID         = "root"
 	defaultBaseURL = "https://api.dosya.dev"
-	minSleep       = 100 * time.Millisecond
-	maxSleep       = 2 * time.Second
-	decayConstant  = 2
-	attackConstant = 0
+	minSleep       = 100 * time.Millisecond // after an error, there is no delay before that
+	maxSleep       = 5 * time.Second
 )
 
 func init() {
@@ -215,7 +213,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		name:  name,
 		root:  root,
 		opt:   *opt,
-		pacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant), pacer.AttackConstant(attackConstant))),
+		pacer: fs.NewPacer(ctx, pacer.NewS3(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(0))),
 	}
 
 	// No DuplicateFiles: an upload that names no existing file but whose

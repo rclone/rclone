@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/rest"
 	"github.com/stretchr/testify/assert"
@@ -35,18 +36,17 @@ func jsonResp(status int, body string) *http.Response {
 	}
 }
 
+// newFakeFs makes an Fs which sends its requests to rt
 func newFakeFs(rt http.RoundTripper) *Fs {
 	ctx := context.Background()
-	f := &Fs{
-		name: "test",
-		opt:  Options{WorkspaceID: "ws_test"},
-		pacer: fs.NewPacer(ctx, pacer.NewDefault(
-			pacer.MinSleep(time.Millisecond),
-			pacer.MaxSleep(time.Millisecond),
-			pacer.DecayConstant(decayConstant),
-			pacer.AttackConstant(attackConstant),
-		)),
+	fsInfo := fs.MustFind("dosya")
+	config := fs.ConfigMap(fsInfo.Prefix, fsInfo.Options, "", configmap.Simple{"workspace_id": "ws_test"})
+	newFs, err := NewFs(ctx, "test", "", config)
+	if err != nil {
+		panic(err)
 	}
+	f := newFs.(*Fs)
+	f.pacer = fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(time.Millisecond)))
 	f.rest = rest.NewClient(&http.Client{Transport: rt}).SetRoot("https://fake.invalid").SetErrorHandler(errorHandler)
 	return f
 }
