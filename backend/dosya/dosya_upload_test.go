@@ -83,6 +83,7 @@ func (s *fakeUploadServer) roundTrip(r *http.Request) (*http.Response, error) {
 		var err error
 		body, err = io.ReadAll(r.Body)
 		require.NoError(s.t, err)
+		require.NoError(s.t, r.Body.Close())
 	}
 	path := r.URL.Path
 	// Bodies are recorded for every attempt, including the ones answered

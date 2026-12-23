@@ -93,6 +93,10 @@ func newTestFs(srv *httptest.Server) *Fs {
 	f.rest = rest.NewClient(srv.Client()).SetRoot(srv.URL).SetErrorHandler(errorHandler)
 	return f
 }
+func TestUnlink(t *testing.T) {
+	_, err := (&Fs{}).PublicLink(context.Background(), "file", 0, true)
+	assert.ErrorContains(t, err, "can't remove links")
+}
 
 // limitServer answers the first n init calls with the concurrent upload
 // limit error and the rest with success

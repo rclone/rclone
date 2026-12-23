@@ -618,6 +618,9 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 
 // PublicLink generates a public link to the remote path
 func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, unlink bool) (string, error) {
+	if unlink {
+		return "", errors.New("can't remove links, use https://app.dosya.dev to do that")
+	}
 	o, err := f.NewObject(ctx, remote)
 	if err != nil {
 		return "", err
