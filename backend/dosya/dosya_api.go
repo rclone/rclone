@@ -209,15 +209,17 @@ func isConcurrentUploadLimit(err error) bool {
 // listPageSize is the largest page GET /api/files will serve
 const listPageSize = 500
 
-// listFilesAndFolders lists files and folders in a directory
+// listFilesAndFolders lists files and folders in a directory, or those in the
+// trash of the workspace if deleted is set
 //
 // The API pages files (at most listPageSize per page) but returns every
 // folder on each page, so the files from all pages are gathered and the
 // folders are taken from the first page only.
 //
 // Each page starts at the cursor that came with the one before, as a file could
-// be missed by going by page numbers if another is removed meanwhile.
-func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string) (*api.ListResponse, error) {
+// be missed by going by page numbers if another is removed meanwhile. The trash
+// only has those though.
+func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string, deleted bool) (*api.ListResponse, error) {
 	var listing *api.ListResponse
 	cursor := ""
 	for page := 1; ; page++ {
@@ -235,6 +237,9 @@ func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string) (*api.Lis
 		}
 		if folderID != "" && folderID != rootID {
 			opts.Parameters["folder_id"] = []string{folderID}
+		}
+		if deleted {
+			opts.Parameters["deleted"] = []string{"1"}
 		}
 
 		var result api.ListResponse

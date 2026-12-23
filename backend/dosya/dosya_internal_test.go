@@ -2,6 +2,7 @@ package dosya
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -518,4 +519,34 @@ func TestMetadata(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCleanUp(t *testing.T) {
+	ctx := context.Background()
+	s := newFakeServer(t)
+	s.write("keep", "x")
+	for i := range listPageSize + 1 {
+		s.trash[fmt.Sprintf("fil_t%d", i)] = "file"
+	}
+	s.trash["fld_t"] = "folder"
+	f := s.mustFs("")
+	refused := errors.New("refused")
+	s.hook("DELETE /api/files/{id}", func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		if r.PathValue("id") == "fil_t7" && refused != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		serve(w, r)
+	})
+	assert.ErrorContains(t, f.CleanUp(ctx), "couldn't empty the trash")
+	assert.Equal(t, map[string]string{"fil_t7": "file"}, s.trash, "one that can't be deleted doesn't keep the others")
+	refused = nil
+	s.trash["fld_t2"] = "folder"
+	s.hookOnce("DELETE /api/folders/{id}", func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		serve(httptest.NewRecorder(), r) // another client does it
+		w.WriteHeader(http.StatusNotFound)
+	})
+	require.NoError(t, f.CleanUp(ctx))
+	assert.Empty(t, s.trash)
+	assert.Equal(t, map[string]string{"keep": "x"}, s.contents())
 }

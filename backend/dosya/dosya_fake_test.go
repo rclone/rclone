@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path"
 	"slices"
 	"sort"
@@ -38,9 +40,10 @@ type fakeServer struct {
 	asked   []string               // the route of each request
 	hooks   map[string]fakeHook    // by route
 
-	noTree   bool // the server is from before GET /api/sync/tree
-	maxFiles int  // most files in an answer to that
-	parallel bool // parts can be sent before the first one is there
+	noTree   bool              // the server is from before GET /api/sync/tree
+	maxFiles int               // most files in an answer to that
+	parallel bool              // parts can be sent before the first one is there
+	trash    map[string]string // names by ID
 }
 
 type fakeFolder struct {
@@ -73,6 +76,7 @@ func newFakeServer(t testing.TB) *fakeServer {
 		uploads:  map[string]*fakeUpload{},
 		hooks:    map[string]fakeHook{},
 		maxFiles: 20000,
+		trash:    map[string]string{},
 	}
 	mux := http.NewServeMux()
 	for route, answer := range map[string]func(r *http.Request) (status int, out any){
@@ -343,6 +347,9 @@ func refuse(status int, message string) (int, any) {
 
 func (s *fakeServer) list(r *http.Request) (int, any) {
 	q := r.URL.Query()
+	if q.Get("deleted") == "1" {
+		return s.listTrash(q)
+	}
 	folder := s.folders[q.Get("folder_id")]
 	if folder == nil {
 		return refuse(http.StatusNotFound, "Folder not found")
@@ -367,6 +374,30 @@ func (s *fakeServer) list(r *http.Request) (int, any) {
 		out.Files = append(out.Files, file.FileItem)
 	}
 	return http.StatusOK, out
+}
+
+// listTrash lists the trash, the pages of which only have numbers
+func (s *fakeServer) listTrash(q url.Values) (int, any) {
+	page, _ := strconv.Atoi(q.Get("page"))
+	perPage, _ := strconv.Atoi(q.Get("per_page"))
+	var out api.ListResponse
+	out.OK = true
+	for _, id := range slices.Sorted(maps.Keys(s.trash)) {
+		if strings.HasPrefix(id, "fld") {
+			out.Folders = append(out.Folders, api.FolderItem{ID: id, Name: s.trash[id]})
+		} else {
+			out.Files = append(out.Files, api.FileItem{ID: id, Name: s.trash[id]})
+		}
+	}
+	out.Pagination.TotalPages = (len(out.Files) + perPage - 1) / perPage
+	out.Files = out.Files[min((page-1)*perPage, len(out.Files)):min(page*perPage, len(out.Files))]
+	return http.StatusOK, out
+}
+
+// purge deletes what is in the trash
+func (s *fakeServer) purge(id string) (int, any) {
+	delete(s.trash, id)
+	return http.StatusOK, api.DeleteFolderResponse{Response: api.Response{OK: true}, Permanent: true, Complete: true}
 }
 
 func (s *fakeServer) tree(r *http.Request) (int, any) {
@@ -472,6 +503,9 @@ func (s *fakeServer) createFolder(r *http.Request) (int, any) {
 }
 
 func (s *fakeServer) deleteFolder(r *http.Request) (int, any) {
+	if s.trash[r.PathValue("id")] != "" {
+		return s.purge(r.PathValue("id"))
+	}
 	folder := s.folders[r.PathValue("id")]
 	if folder == nil {
 		return refuse(http.StatusNotFound, "Folder not found")
@@ -511,6 +545,9 @@ func mayMove(same, taken bool) (int, any) {
 
 func (s *fakeServer) deleteFile(r *http.Request) (int, any) {
 	id := r.PathValue("id")
+	if s.trash[id] != "" {
+		return s.purge(id)
+	}
 	if s.files[id] == nil {
 		return refuse(http.StatusNotFound, "File not found")
 	}

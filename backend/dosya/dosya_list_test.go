@@ -42,7 +42,7 @@ func TestListFilesAndFoldersFollowsPages(t *testing.T) {
 	var pages []int
 	f := newFakeFs(fakeListServer(t, 2*listPageSize+7, &pages))
 
-	listing, err := f.listFilesAndFolders(context.Background(), "fld_parent")
+	listing, err := f.listFilesAndFolders(context.Background(), "fld_parent", false)
 	require.NoError(t, err)
 
 	assert.Equal(t, []int{1, 2, 3}, pages)
@@ -66,7 +66,7 @@ func TestListFilesAndFoldersWhileOneIsRemoved(t *testing.T) {
 			delete(s.files, file.ID)
 		}
 	})
-	listing, err := f.listFilesAndFolders(context.Background(), s.mkdir("dir").ID)
+	listing, err := f.listFilesAndFolders(context.Background(), s.mkdir("dir").ID, false)
 	require.NoError(t, err)
 	assert.Len(t, listing.Files, 2*listPageSize+7)
 }

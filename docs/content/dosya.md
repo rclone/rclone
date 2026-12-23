@@ -293,3 +293,6 @@ rclone deletes files and directories permanently, in a single request
 (`DELETE ?permanent=1`), bypassing the workspace trash. Removing a
 directory also asks the server whether it is empty (`?if_empty=1`)
 rather than listing it first.
+
+`rclone cleanup remote:` permanently deletes everything in the trash of the
+workspace, whichever directory it is from.

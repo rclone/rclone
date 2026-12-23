@@ -15,6 +15,7 @@ features:
 - About
 - CanHaveEmptyDirectories
 - ChunkWriterDoesntSeek
+- CleanUp
 - Copy
 - DirCacheFlush
 - DirMove

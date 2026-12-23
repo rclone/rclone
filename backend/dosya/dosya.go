@@ -23,9 +23,11 @@ import (
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/encoder"
+	"github.com/rclone/rclone/lib/errcount"
 	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/rest"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -884,6 +886,50 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 	return f.removeDir(ctx, dir, false)
 }
 
+// CleanUp empties the trash of the workspace, which has what was deleted with
+// other clients
+func (f *Fs) CleanUp(ctx context.Context) error {
+	// All of it first, as the pages move when files are deleted
+	trash, err := f.listFilesAndFolders(ctx, rootID, true)
+	if err != nil {
+		return err
+	}
+	var (
+		g    errgroup.Group
+		errs = errcount.New()
+	)
+	g.SetLimit(max(fs.GetConfig(ctx).Checkers, 1))
+	purge := func(name string, remove func() error) {
+		g.Go(func() error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			err := remove()
+			switch {
+			case err == nil:
+			case hasStatus(err, http.StatusNotFound):
+				// gone with the folder it was in
+			case ctx.Err() != nil:
+				return ctx.Err()
+			default:
+				fs.Errorf(f, "Failed to delete %q from the trash: %v", name, err)
+				errs.Add(err)
+			}
+			return nil
+		})
+	}
+	for _, folder := range trash.Folders {
+		purge(folder.Name, func() error { return f.removeFolder(ctx, folder.ID, false) })
+	}
+	for _, file := range trash.Files {
+		purge(file.Name, func() error { return f.deleteFile(ctx, file.ID) })
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	return errs.Err("couldn't empty the trash")
+}
+
 // PublicLink generates a public link to the remote path
 func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, unlink bool) (string, error) {
 	if unlink {
@@ -1073,6 +1119,7 @@ var (
 	_ fs.DirMover        = (*Fs)(nil)
 	_ fs.Copier          = (*Fs)(nil)
 	_ fs.Purger          = (*Fs)(nil)
+	_ fs.CleanUpper      = (*Fs)(nil)
 	_ fs.PublicLinker    = (*Fs)(nil)
 	_ fs.Abouter         = (*Fs)(nil)
 	_ fs.DirCacheFlusher = (*Fs)(nil)

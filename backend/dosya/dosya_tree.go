@@ -653,7 +653,7 @@ func (f *Fs) listFolder(ctx context.Context, dirID string) (*api.ListResponse, e
 			return listing, nil
 		}
 	}
-	return f.listFilesAndFolders(ctx, dirID)
+	return f.listFilesAndFolders(ctx, dirID, false)
 }
 
 // walking returns the tree that should have the listing of the folder dir in
@@ -764,7 +764,7 @@ func (b branch) list(ctx context.Context, f *Fs) branch {
 	}
 	if t == nil || len(t.Files.N) == 0 {
 		var listing *api.ListResponse
-		listing, b.err = f.listFilesAndFolders(ctx, b.dirID)
+		listing, b.err = f.listFilesAndFolders(ctx, b.dirID, false)
 		if b.err != nil {
 			return b
 		}
