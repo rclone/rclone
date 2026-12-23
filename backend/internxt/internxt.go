@@ -37,9 +37,9 @@ import (
 )
 
 const (
-	minSleep            = 10 * time.Millisecond
+	minSleep            = 50 * time.Millisecond
 	maxSleep            = 2 * time.Second
-	decayConstant       = 2
+	decayConstant       = 1
 	maxUploadParts      = 10000
 	minChunkSize        = fs.SizeSuffix(5 * 1024 * 1024)
 	minUploadCutoff     = fs.SizeSuffix(100 * 1024 * 1024)
