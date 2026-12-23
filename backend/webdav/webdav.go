@@ -1271,8 +1271,32 @@ func (f *Fs) copyOrMove(ctx context.Context, src fs.Object, remote string, metho
 	if f.useOCMtime {
 		opts.ExtraHeaders["X-OC-Mtime"] = fmt.Sprintf("%d", src.ModTime(ctx).Unix())
 	}
+	var expectedSize int64
+	var expectedModTime time.Time
+	verifyMove := false
+	if method == "MOVE" && srcObj.readMetaData(ctx) == nil {
+		expectedSize = srcObj.size
+		expectedModTime = srcObj.modTime
+		verifyMove = expectedSize >= 0
+	}
+	moveAttempted := false
 	// Direct the MOVE/COPY to the source server
 	err = srcFs.pacer.Call(func() (bool, error) {
+		if moveAttempted && verifyMove {
+			if _, sourceErr := srcFs.NewObject(ctx, srcObj.remote); errors.Is(sourceErr, fs.ErrorObjectNotFound) {
+				if dstObj, dstErr := f.NewObject(ctx, remote); dstErr == nil && dstObj.Size() == expectedSize {
+					if srcFs.precision == fs.ModTimeNotSupported || f.precision == fs.ModTimeNotSupported {
+						return false, nil
+					}
+					precision := max(srcFs.precision, f.precision)
+					dstModTime := dstObj.ModTime(ctx)
+					if !expectedModTime.IsZero() && !dstModTime.IsZero() && expectedModTime.Truncate(precision).Equal(dstModTime.Truncate(precision)) {
+						return false, nil
+					}
+				}
+			}
+		}
+		moveAttempted = true
 		resp, err = srcFs.srv.Call(ctx, &opts)
 		return srcFs.shouldRetry(ctx, resp, err)
 	})
@@ -1283,7 +1307,7 @@ func (f *Fs) copyOrMove(ctx context.Context, src fs.Object, remote string, metho
 	if err != nil {
 		return nil, fmt.Errorf("copy NewObject failed: %w", err)
 	}
-	if f.useOCMtime && resp.Header.Get("X-OC-Mtime") != "accepted" && f.propsetMtime && !dstObj.ModTime(ctx).Equal(src.ModTime(ctx)) {
+	if f.useOCMtime && (resp == nil || resp.Header.Get("X-OC-Mtime") != "accepted") && f.propsetMtime && !dstObj.ModTime(ctx).Equal(src.ModTime(ctx)) {
 		fs.Debugf(dstObj, "Setting modtime after copy to %v", src.ModTime(ctx))
 		err = dstObj.SetModTime(ctx, src.ModTime(ctx))
 		if err != nil {

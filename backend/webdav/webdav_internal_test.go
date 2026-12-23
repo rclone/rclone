@@ -106,6 +106,106 @@ func TestChunkedUploadRetriesOnlyFailedChunk(t *testing.T) {
 	}
 }
 
+func TestMoveRetryAfterSuccessfulMove(t *testing.T) {
+	tests := []struct {
+		name            string
+		destinationSize int64
+		wantSuccess     bool
+	}{
+		{name: "move completed", destinationSize: 10, wantSuccess: true},
+		{name: "destination does not match", destinationSize: 9},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			const modTime = "Wed, 07 Dec 2022 12:00:00 GMT"
+			var mu sync.Mutex
+			sourceExists := true
+			destinationExists := false
+			destinationSize := int64(0)
+			moveCalls := 0
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case "PROPFIND":
+					mu.Lock()
+					var exists bool
+					var size int64
+					switch r.URL.Path {
+					case "/source":
+						exists = sourceExists
+						size = 10
+					case "/destination":
+						exists = destinationExists
+						size = destinationSize
+					default:
+						mu.Unlock()
+						t.Errorf("unexpected PROPFIND path %q", r.URL.Path)
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					mu.Unlock()
+					if !exists {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					w.WriteHeader(http.StatusMultiStatus)
+					_, _ = fmt.Fprintf(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>%s</d:href><d:propstat><d:prop><d:getcontentlength>%d</d:getcontentlength><d:getlastmodified>%s</d:getlastmodified><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`, r.URL.Path, size, modTime)
+				case "MOVE":
+					mu.Lock()
+					moveCalls++
+					if moveCalls == 1 {
+						sourceExists = false
+						destinationExists = true
+						destinationSize = test.destinationSize
+						mu.Unlock()
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					mu.Unlock()
+					w.WriteHeader(http.StatusForbidden)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			ts := httptest.NewServer(handler)
+			defer ts.Close()
+
+			configfile.Install()
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.LowLevelRetries = 2
+			f, err := webdav.NewFs(ctx, remoteName, "", configmap.Simple{
+				"type":            "webdav",
+				"url":             ts.URL,
+				"vendor":          "rclone",
+				"pacer_min_sleep": "1ms",
+			})
+			require.NoError(t, err)
+			src, err := f.NewObject(ctx, "source")
+			require.NoError(t, err)
+
+			dst, err := f.Features().Move(ctx, src, "destination")
+			if test.wantSuccess {
+				require.NoError(t, err)
+				require.NotNil(t, dst)
+				assert.Equal(t, int64(10), dst.Size())
+			} else {
+				require.Error(t, err)
+				assert.Nil(t, dst)
+			}
+			mu.Lock()
+			assert.False(t, sourceExists)
+			assert.True(t, destinationExists)
+			assert.Equal(t, test.destinationSize, destinationSize)
+			if test.wantSuccess {
+				assert.Equal(t, 1, moveCalls, "a completed MOVE should not be repeated")
+			} else {
+				assert.Equal(t, 2, moveCalls, "a mismatched destination should preserve the retry")
+			}
+			mu.Unlock()
+		})
+	}
+}
+
 var (
 	remoteName = "TestWebDAV"
 	headers    = []string{"X-Potato", "sausage", "X-Rhubarb", "cucumber"}
