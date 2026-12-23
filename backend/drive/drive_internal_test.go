@@ -964,3 +964,55 @@ func TestRefillListRInputSendsQueuedDirectory(t *testing.T) {
 	require.Equal(t, listREntry{id: "folder", path: "folder"}, got)
 	wg.Done()
 }
+
+func TestMergeDirsSkipsDuplicateIDs(t *testing.T) {
+	ctx := context.Background()
+	var requests []string
+	f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path+"?"+r.URL.RawQuery)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/files":
+			_, _ = w.Write([]byte(`{"files":[]}`))
+		case r.Method == http.MethodPatch && (r.URL.Path == "/files/idB" || r.URL.Path == "/files/"):
+			_, _ = w.Write([]byte(`{"id":"idB"}`))
+		default:
+			t.Fatalf("unexpected request: %s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery)
+		}
+	}))
+
+	f.dirResourceKeys = new(stdsync.Map)
+	dirA := fs.NewDir("dup", time.Time{}).SetID("idA")
+	dirB := fs.NewDir("dup", time.Time{}).SetID("idB")
+
+	require.NoError(t, f.MergeDirs(ctx, []fs.Directory{dirA, dirA}))
+	require.Empty(t, requests)
+
+	require.NoError(t, f.MergeDirs(ctx, []fs.Directory{dirA, dirB, dirA}))
+	require.Len(t, requests, 2)
+	assert.Contains(t, requests[0], "idB")
+	assert.Equal(t, http.MethodPatch+" /files/idB?", requests[1][:len(http.MethodPatch+" /files/idB?")])
+	for _, req := range requests {
+		assert.NotContains(t, req, "idA")
+	}
+
+	// A repeated non-first entry must be dropped too, not just one
+	// matching the destination.
+	requests = nil
+	require.NoError(t, f.MergeDirs(ctx, []fs.Directory{dirA, dirB, dirB}))
+	require.Len(t, requests, 2)
+	assert.Contains(t, requests[0], "idB")
+	assert.Equal(t, http.MethodPatch+" /files/idB?", requests[1][:len(http.MethodPatch+" /files/idB?")])
+	for _, req := range requests {
+		assert.NotContains(t, req, "idA")
+	}
+
+	// Distinct directories with empty IDs must both be kept and merged.
+	requests = nil
+	emptyA := fs.NewDir("dup1", time.Time{})
+	emptyB := fs.NewDir("dup2", time.Time{})
+	require.NoError(t, f.MergeDirs(ctx, []fs.Directory{emptyA, emptyB}))
+	require.Len(t, requests, 2)
+	assert.Equal(t, http.MethodGet+" /files?", requests[0][:len(http.MethodGet+" /files?")])
+	assert.Equal(t, http.MethodPatch+" /files/?", requests[1][:len(http.MethodPatch+" /files/?")])
+}
