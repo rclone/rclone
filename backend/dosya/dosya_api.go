@@ -313,31 +313,9 @@ func (f *Fs) removeFolder(ctx context.Context, folderID string, ifEmpty bool) er
 // maxFolderPurgePasses bounds the DELETE calls spent purging one folder
 const maxFolderPurgePasses = 1000
 
-// renameFolder renames a folder
-func (f *Fs) renameFolder(ctx context.Context, folderID string, newName string) error {
-	request := api.RenameFolderRequest{Name: newName}
-	opts := rest.Opts{
-		Method:       "PUT",
-		Path:         "/api/folders/" + folderID + "/rename",
-		ExtraHeaders: f.byIDHeaders(),
-	}
-
-	var result api.Response
-	err := f.pacer.Call(func() (bool, error) {
-		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
-		return shouldRetry(ctx, resp, err)
-	})
-	if err != nil {
-		return fmt.Errorf("couldn't rename folder: %w", err)
-	}
-	if !result.OK {
-		return fmt.Errorf("API error: %s", result.Error)
-	}
-	return nil
-}
-
-// moveFolder moves a folder to a new parent
-func (f *Fs) moveFolder(ctx context.Context, folderID string, newParentID string, newName string) (renamed bool, err error) {
+// moveFolder moves a folder to a new parent and, if newName is non-empty,
+// renames it in the same request
+func (f *Fs) moveFolder(ctx context.Context, folderID string, newParentID string, newName string) error {
 	request := api.MoveFolderRequest{Name: newName}
 	if newParentID != "" && newParentID != rootID {
 		request.ParentID = &newParentID
@@ -348,20 +326,18 @@ func (f *Fs) moveFolder(ctx context.Context, folderID string, newParentID string
 		ExtraHeaders: f.byIDHeaders(),
 	}
 
-	var result api.MoveFolderResponse
-	err = f.pacer.Call(func() (bool, error) {
+	var result api.Response
+	err := f.pacer.Call(func() (bool, error) {
 		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
 		return shouldRetry(ctx, resp, err)
 	})
 	if err != nil {
-		return false, fmt.Errorf("couldn't move folder: %w", err)
+		return fmt.Errorf("couldn't move folder: %w", err)
 	}
 	if !result.OK {
-		return false, fmt.Errorf("API error: %s", result.Error)
+		return fmt.Errorf("API error: %s", result.Error)
 	}
-	// Servers that predate the name field ignore it and answer without a
-	// name, leaving the caller to rename separately
-	return newName != "" && result.Name == newName, nil
+	return nil
 }
 
 // deleteFile deletes a file
@@ -404,29 +380,6 @@ func (f *Fs) deleteFile(ctx context.Context, fileID string) error {
 		if !permanent.OK {
 			return fmt.Errorf("API error: %s", permanent.Error)
 		}
-	}
-	return nil
-}
-
-// renameFile renames a file
-func (f *Fs) renameFile(ctx context.Context, fileID string, newName string) error {
-	request := api.RenameFileRequest{Name: newName}
-	opts := rest.Opts{
-		Method:       "PUT",
-		Path:         "/api/files/" + fileID + "/rename",
-		ExtraHeaders: f.byIDHeaders(),
-	}
-
-	var result api.RenameFileResponse
-	err := f.pacer.Call(func() (bool, error) {
-		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
-		return shouldRetry(ctx, resp, err)
-	})
-	if err != nil {
-		return fmt.Errorf("couldn't rename file: %w", err)
-	}
-	if !result.OK {
-		return fmt.Errorf("API error: %s", result.Error)
 	}
 	return nil
 }

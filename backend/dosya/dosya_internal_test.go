@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/backend/dosya/api"
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -262,4 +263,69 @@ func TestPurgeOfTheWorkspace(t *testing.T) {
 	assert.Error(t, f.Purge(context.Background(), ""))
 	assert.Error(t, f.Rmdir(context.Background(), ""))
 	assert.Empty(t, s.requests())
+}
+
+func TestServerSide(t *testing.T) {
+	ctx := context.Background()
+	for name, test := range map[string]struct {
+		do   func(f *Fs, src fs.Object) error
+		most int // requests
+		want map[string]string
+	}{
+		"Move": {
+			func(f *Fs, src fs.Object) error { _, err := f.Move(ctx, src, "to/b"); return err },
+			2, map[string]string{"to/b": "source", "dir/dst": "old"},
+		},
+		"Copy": {
+			func(f *Fs, src fs.Object) error { _, err := f.Copy(ctx, src, "to/b"); return err },
+			3, map[string]string{"dir/src": "source", "to/b": "source", "dir/dst": "old"},
+		},
+		"CopyOver": {
+			func(f *Fs, src fs.Object) error { _, err := f.Copy(ctx, src, "dir/dst"); return err },
+			5, map[string]string{"dir/src": "source", "dir/dst": "source"},
+		},
+		"DirMove": {
+			func(f *Fs, src fs.Object) error { return f.DirMove(ctx, f, "dir", "to/moved") },
+			5, map[string]string{"to/moved/src": "source", "to/moved/dst": "old"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newFakeServer(t)
+			s.write("dir/src", "source")
+			s.write("dir/dst", "old")
+			f := s.mustFs("")
+			src, err := f.NewObject(ctx, "dir/src")
+			require.NoError(t, err)
+			s.requests()
+			require.NoError(t, test.do(f, src))
+			assert.LessOrEqual(t, len(s.requests()), test.most)
+			assert.Equal(t, test.want, s.contents())
+		})
+	}
+}
+
+// A file stays until there is a copy to replace it
+func TestCopyFails(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := newFakeServer(t)
+	s.write("src", "new")
+	s.write("dst", "old")
+	want := s.contents()
+	f := s.mustFs("")
+	src, err := f.NewObject(ctx, "src")
+	require.NoError(t, err)
+	s.hook("POST /api/files/{id}/copy", func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+	_, err = f.Copy(ctx, src, "dst")
+	require.Error(t, err)
+	assert.Equal(t, want, s.contents())
+	s.hook("POST /api/files/{id}/copy", func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		cancel()
+		_, _ = io.Copy(io.Discard, r.Body) // or it isn't told that the client went away
+		<-r.Context().Done()
+	})
+	_, err = f.Copy(ctx, src, "dst")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, want, s.contents())
 }

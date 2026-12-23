@@ -113,21 +113,10 @@ type DeleteFolderResponse struct {
 	FoldersRemoved int  `json:"folders_removed"`
 }
 
-// RenameFolderRequest is the request body for PUT /api/folders/:id/rename
-type RenameFolderRequest struct {
-	Name string `json:"name"`
-}
-
 // MoveFolderRequest is the request body for PUT /api/folders/:id/move
 type MoveFolderRequest struct {
 	ParentID *string `json:"parent_id"`
 	Name     string  `json:"name,omitempty"`
-}
-
-// MoveFolderResponse is the response from PUT /api/folders/:id/move
-type MoveFolderResponse struct {
-	Response
-	Name string `json:"name"`
 }
 
 // UploadInitRequest is the request body for POST /api/upload/init
@@ -193,17 +182,6 @@ type UploadPartResponse struct {
 type DeleteFileResponse struct {
 	Response
 	Permanent bool `json:"permanent"`
-}
-
-// RenameFileRequest is the request body for PUT /api/files/:id/rename
-type RenameFileRequest struct {
-	Name string `json:"name"`
-}
-
-// RenameFileResponse is the response from PUT /api/files/:id/rename
-type RenameFileResponse struct {
-	Response
-	Name string `json:"name"`
 }
 
 // MoveFileRequest is the request body for PUT /api/files/:id/move

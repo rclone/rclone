@@ -18,10 +18,10 @@ import (
 	"github.com/rclone/rclone/fs/config/configstruct"
 	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/lib/pacer"
-	"github.com/rclone/rclone/lib/random"
 	"github.com/rclone/rclone/lib/rest"
 	"golang.org/x/sync/singleflight"
 )
@@ -622,43 +622,31 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		return nil, fs.ErrorCantMove
 	}
 
-	srcLeaf := f.opt.Enc.ToStandardName(srcObj.file.Name)
-	_, srcDirID, err := srcObj.fs.dirCache.FindPath(ctx, srcObj.remote, false)
-	if err != nil {
-		return nil, err
-	}
-
-	// Find destination directory
-	dstLeaf, dstDirID, err := f.dirCache.FindPath(ctx, remote, true)
-	if err != nil {
-		return nil, err
-	}
-
+	dstDir, dstLeaf := dircache.SplitPath(remote)
 	dstName, err := f.encodeName(dstLeaf)
 	if err != nil {
 		return nil, err
 	}
-
-	needsMove := srcDirID != dstDirID
-	needsRename := srcLeaf != dstLeaf
-
-	// Moving and renaming in the same request (rather than a moveFile call
-	// followed by a separate renameFile call) matters when both are needed:
-	// a two-step move-then-rename can transiently place the file's CURRENT
-	// name into a destination folder that already holds an unrelated file
-	// with that name, even though the FINAL name is free - the server only
-	// allows one active name per folder, so that intermediate state 409s.
-	if needsMove || needsRename {
-		newName := ""
-		if needsRename {
-			newName = dstName
-		}
-		err = f.moveFile(ctx, srcObj.file.ID, dstDirID, newName)
-		srcObj.wrote()
-		f.listings.wrote(dstDirID)
+	// Moving and renaming in the same request matters when both are needed: a
+	// two-step move-then-rename can transiently place the file's CURRENT name
+	// into a destination folder that already holds an unrelated file with that
+	// name, even though the FINAL name is free - the server only allows one
+	// active name per folder, so that intermediate state 409s.
+	newName := ""
+	if dstName != srcObj.file.Name {
+		newName = dstName
+	}
+	err = f.again(func() error {
+		dstDirID, err := f.makeDir(ctx, dstDir)
 		if err != nil {
-			return nil, err
+			return err
 		}
+		defer srcObj.wrote()
+		defer f.listings.wrote(dstDirID)
+		return f.moveFile(ctx, srcObj.file.ID, dstDirID, newName)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	// Return new object. file.Name must reflect the destination leaf, not
@@ -683,111 +671,61 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		fs.Debugf(srcFs, "Can't move directory - not same remote type")
 		return fs.ErrorCantDirMove
 	}
-
-	srcID, srcDirectoryID, _, dstDirectoryID, dstLeaf, err := f.dirCache.DirMove(ctx, srcFs.dirCache, srcFs.root, srcRemote, f.root, dstRemote)
-	if err != nil {
-		return err
-	}
-
-	srcLeaf := srcRemote
-	if idx := strings.LastIndex(srcRemote, "/"); idx >= 0 {
-		srcLeaf = srcRemote[idx+1:]
-	}
-	needsRename := srcLeaf != dstLeaf
-	newName := ""
-	if needsRename {
-		newName, err = f.encodeName(dstLeaf)
+	return f.again(func() error {
+		srcID, _, srcLeaf, dstDirectoryID, dstLeaf, err := f.dirCache.DirMove(ctx, srcFs.dirCache, srcFs.root, srcRemote, f.root, dstRemote)
 		if err != nil {
 			return err
 		}
-	}
-
-	defer f.listings.forget()
-
-	// Move folder to new parent only if parent changed. The new name goes
-	// in the same request, as for files in Move: a move followed by a
-	// separate rename can collide with an unrelated folder sharing the
-	// CURRENT name in the destination even though the final name is free.
-	if srcDirectoryID != dstDirectoryID {
-		renamed, err := f.moveFolder(ctx, srcID, dstDirectoryID, newName)
-		if err != nil {
-			return fmt.Errorf("couldn't move directory: %w", err)
+		// The new name goes in the same request, as for files in move
+		newName := ""
+		if srcLeaf != dstLeaf {
+			if newName, err = f.encodeName(dstLeaf); err != nil {
+				return err
+			}
 		}
-		if renamed {
-			needsRename = false
+		defer f.listings.forget()
+		err = f.moveFolder(ctx, srcID, dstDirectoryID, newName)
+		if hasStatus(err, http.StatusNotFound) {
+			srcFs.flushDir("") // again only does that for f
+		} else {
+			srcFs.flushDir(srcRemote)
 		}
-	}
-
-	if needsRename {
-		err = f.renameFolder(ctx, srcID, newName)
-		if err != nil {
-			return fmt.Errorf("couldn't rename directory: %w", err)
-		}
-	}
-
-	srcFs.flushDir(srcRemote)
-	return nil
+		return err
+	})
 }
 
 // Copy src to this remote using server-side copy operations
-func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (dst fs.Object, err error) {
 	srcObj, ok := src.(*Object)
 	if !ok {
 		fs.Debugf(src, "Can't copy - not same remote type")
 		return nil, fs.ErrorCantCopy
 	}
 
-	dstLeaf, dstDirID, err := f.dirCache.FindPath(ctx, remote, true)
-	if err != nil {
-		return nil, err
-	}
-
-	// The copy API creates a new row named after the source file when
-	// copying across folders, which collides with one already at the
-	// destination. Copy under a temporary name, then delete the old
-	// destination, then move the copy onto the name - so a copy that fails
-	// leaves the destination as it was. Deleting it up front lost it
-	// (prior art: backend/box).
-	existingObj, err := f.NewObject(ctx, remote)
-	switch err {
-	case nil:
-		tempRemote := remote + "-rclone-copy-" + random.String(8)
-		fs.Debugf(remote, "dst already exists, copying to temp name %v", tempRemote)
-		tempObj, err := f.Copy(ctx, src, tempRemote)
-		if err != nil {
-			return nil, err
-		}
-		fs.Debugf(tempRemote, "moving to real name %v", remote)
-		if err := existingObj.Remove(ctx); err != nil {
-			return nil, fmt.Errorf("couldn't remove existing destination file: %w", err)
-		}
-		return f.Move(ctx, tempObj, remote)
-	case fs.ErrorObjectNotFound:
-		// nothing at the destination, so copy straight onto the name
-	default:
-		return nil, err
-	}
-
+	dstDir, dstLeaf := dircache.SplitPath(remote)
 	dstName, err := f.encodeName(dstLeaf)
 	if err != nil {
 		return nil, err
 	}
-
-	defer f.listings.wrote(dstDirID)
-	resp, err := f.copyFile(ctx, srcObj.file.ID, dstDirID, dstName)
+	// The server doesn't replace a file with a copy
+	cleanup, err := operations.RemoveExisting(context.WithoutCancel(ctx), f, remote, "server side copy")
 	if err != nil {
-		return nil, fmt.Errorf("couldn't copy file: %w", err)
+		return nil, err
 	}
+	defer cleanup(&err)
 
-	// Servers that predate the name field ignore it and name the copy after
-	// the source, or "Copy of <original>" in the same folder. Rename to the
-	// requested destination name if it differs.
-	if resp.Name != dstName {
-		err = f.renameFile(ctx, resp.FileID, dstName)
+	var resp *api.CopyFileResponse
+	err = f.again(func() error {
+		dstDirID, err := f.makeDir(ctx, dstDir)
 		if err != nil {
-			return nil, fmt.Errorf("couldn't rename copied file: %w", err)
+			return err
 		}
-		resp.Name = dstName
+		defer f.listings.wrote(dstDirID)
+		resp, err = f.copyFile(ctx, srcObj.file.ID, dstDirID, dstName)
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	// A server-side copy is byte-identical to the source and the API

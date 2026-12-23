@@ -30,13 +30,10 @@ func TestByIDCallsSendWorkspaceHint(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, f.removeFolder(ctx, "fld_1", false))
-	require.NoError(t, f.renameFolder(ctx, "fld_1", "n"))
-	_, err := f.moveFolder(ctx, "fld_1", "fld_2", "n")
-	require.NoError(t, err)
+	require.NoError(t, f.moveFolder(ctx, "fld_1", "fld_2", "n"))
 	require.NoError(t, f.deleteFile(ctx, "fil_1"))
-	require.NoError(t, f.renameFile(ctx, "fil_1", "n"))
 	require.NoError(t, f.moveFile(ctx, "fil_1", "fld_2", "n"))
-	_, err = f.copyFile(ctx, "fil_1", "fld_2", "n")
+	_, err := f.copyFile(ctx, "fil_1", "fld_2", "n")
 	require.NoError(t, err)
 	_, err = f.createShareLink(ctx, "fil_1", 0)
 	require.NoError(t, err)
@@ -44,7 +41,7 @@ func TestByIDCallsSendWorkspaceHint(t *testing.T) {
 	for call, header := range seen {
 		assert.Equal(t, "ws_test", header, call)
 	}
-	assert.Len(t, seen, 8)
+	assert.Len(t, seen, 6)
 }
 
 // The download's API request carries the hint; the presigned R2 fetch must not.

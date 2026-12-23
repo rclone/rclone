@@ -308,6 +308,24 @@ func TestReplacedFolder(t *testing.T) {
 			do:   func(t *testing.T, f *Fs, src fs.Object) error { return f.Purge(ctx, "dir") },
 			want: map[string]string{"src": "source"},
 		},
+		"Copy": {
+			do:   func(t *testing.T, f *Fs, src fs.Object) error { _, err := f.Copy(ctx, src, "dir/dst"); return err },
+			want: map[string]string{"src": "source", "root/dir/file": "new", "root/dir/dst": "source"},
+		},
+		"Move": {
+			do:   func(t *testing.T, f *Fs, src fs.Object) error { _, err := f.Move(ctx, src, "dir/dst"); return err },
+			want: map[string]string{"root/dir/file": "new", "root/dir/dst": "source"},
+		},
+		"DirMove": {
+			do:   func(t *testing.T, f *Fs, src fs.Object) error { return f.DirMove(ctx, f, "dir", "other") },
+			want: map[string]string{"src": "source", "root/other/file": "new"},
+		},
+		"DirMoveTo": { // another remote of the same workspace
+			do: func(t *testing.T, f *Fs, src fs.Object) error {
+				return src.Fs().(*Fs).DirMove(ctx, f, "dir", "other")
+			},
+			want: map[string]string{"src": "source", "other/file": "new"},
+		},
 	} {
 		for _, replaced := range []string{"root/dir", "root"} {
 			t.Run(name+"/"+replaced, func(t *testing.T) {
