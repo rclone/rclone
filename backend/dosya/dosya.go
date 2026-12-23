@@ -113,6 +113,23 @@ unknown size it is 10 MiB.`,
 			Default:  defaultUploadCutoff,
 			Advanced: true,
 		}, {
+			Name: "read_ahead",
+			Help: `Memory to use for reading ahead when downloading.
+
+This makes downloads quicker by getting more than one piece of a file and
+the files that are going to be next before they are needed. It takes up to
+4 connections for each of ` + "`--transfers`" + ` and ` + "`--checkers`" + `.
+
+Files are read ahead while they are being downloaded in the order they are
+listed. One that has been read ahead but isn't downloaded after all, for
+example because rclone was stopped, still counts as a download on dosya.dev.
+There are never more of those than were downloaded before.
+
+Set this to 0 to read nothing ahead. That is also so with
+` + "`--max-buffer-memory`" + `.`,
+			Default:  fs.SizeSuffix(128 * 1024 * 1024),
+			Advanced: true,
+		}, {
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,
 			Advanced: true,
@@ -136,6 +153,7 @@ type Options struct {
 	APIURL            string               `config:"api_url"`
 	UploadConcurrency int                  `config:"upload_concurrency"`
 	UploadCutoff      fs.SizeSuffix        `config:"upload_cutoff"`
+	ReadAhead         fs.SizeSuffix        `config:"read_ahead"`
 	Enc               encoder.MultiEncoder `config:"encoding"`
 }
 
@@ -147,6 +165,11 @@ type Fs struct {
 	features *fs.Features
 	rest     *rest.Client
 	pacer    *fs.Pacer
+	// The same for reading from the storage, which has its own limits. This
+	// client gives up if there is no answer for a while.
+	storage      *rest.Client
+	storagePacer *fs.Pacer
+
 	dirCache *dircache.DirCache
 	// Held for reading from finding the root until the directory cache has
 	// been looked at, as the paths in that start at the root of the workspace
@@ -156,6 +179,10 @@ type Fs struct {
 	listings *listings
 	// Folders being made, so files going to the same one wait for it
 	making *singleflight.Group
+	// Links being made, so the requests for the same file share one
+	signing *singleflight.Group
+	// Reads files before they are asked for
+	ahead *readAhead
 	// Takes one for each part being uploaded
 	parts chan struct{}
 }
@@ -165,6 +192,7 @@ type Object struct {
 	fs     *Fs
 	remote string
 	file   api.FileItem
+	link   *link // the last one for reading it, protected by readAhead.mu
 }
 
 // findWorkspace fills in the workspace ID when the config leaves it blank.
@@ -378,6 +406,10 @@ func (f *Fs) Features() *fs.Features {
 	return f.features
 }
 
+func newPacer(ctx context.Context) *fs.Pacer {
+	return fs.NewPacer(ctx, pacer.NewS3(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(0)))
+}
+
 // NewFs makes a new Fs object from the path
 func NewFs(ctx context.Context, name string, root string, config configmap.Mapper) (fs.Fs, error) {
 	opt := new(Options)
@@ -389,14 +421,16 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	root = strings.Trim(root, "/")
 
 	f := &Fs{
-		name:     name,
-		root:     root,
-		opt:      *opt,
-		pacer:    fs.NewPacer(ctx, pacer.NewS3(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(0))),
-		listings: newListings(),
-		rootMu:   new(sync.RWMutex),
-		making:   new(singleflight.Group),
-		parts:    make(chan struct{}, max(opt.UploadConcurrency, 1)*max(fs.GetConfig(ctx).Transfers, 1)),
+		name:         name,
+		root:         root,
+		opt:          *opt,
+		pacer:        newPacer(ctx),
+		storagePacer: newPacer(ctx),
+		listings:     newListings(),
+		rootMu:       new(sync.RWMutex),
+		making:       new(singleflight.Group),
+		signing:      new(singleflight.Group),
+		parts:        make(chan struct{}, max(opt.UploadConcurrency, 1)*max(fs.GetConfig(ctx).Transfers, 1)),
 	}
 
 	// No DuplicateFiles: an upload that names no existing file but whose
@@ -409,12 +443,20 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		ReadMimeType:            true,
 		ReadMetadata:            true,
 		WriteMetadata:           true,
+		FilterAware:             true,
 		ChunkWriterDoesntSeek:   true,
 	}).Fill(ctx, f)
 
 	client := fshttp.NewClient(ctx)
 	f.rest = rest.NewClient(client).SetRoot(strings.TrimSuffix(opt.APIURL, "/")).SetErrorHandler(errorHandler)
 	f.rest.SetHeader("Authorization", "Bearer "+f.opt.APIKey)
+	f.storage = rest.NewClient(fshttp.NewClientCustom(ctx, func(t *http.Transport) {
+		t.ResponseHeaderTimeout = answerTimeout
+		// Keep the connections for reading ahead
+		t.MaxIdleConnsPerHost = max(t.MaxIdleConnsPerHost, storageRequests(ctx))
+		t.MaxIdleConns = max(t.MaxIdleConns, 2*t.MaxIdleConnsPerHost)
+	})).SetErrorHandler(errorHandler)
+	f.ahead = newReadAhead(ctx, f)
 
 	if f.opt.WorkspaceID == "" {
 		err = f.findWorkspace(ctx)
@@ -493,7 +535,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		if err != nil {
 			return err
 		}
-		entries = f.entries(dir, listing, since)
+		entries = f.entries(ctx, dir, listing, since)
 		return nil
 	})
 	return entries, err
@@ -501,7 +543,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 
 // entries turns the listing of dir into entries. since is what
 // listings.flushed was before it was asked for.
-func (f *Fs) entries(dir string, listing *api.ListResponse, since int64) (entries fs.DirEntries) {
+func (f *Fs) entries(ctx context.Context, dir string, listing *api.ListResponse, since int64) (entries fs.DirEntries) {
 	for _, folder := range listing.Folders {
 		folderName := f.opt.Enc.ToStandardName(folder.Name)
 		fullPath := getRemote(dir, folderName)
@@ -510,6 +552,7 @@ func (f *Fs) entries(dir string, listing *api.ListResponse, since int64) (entrie
 		entries = append(entries, d)
 		f.putDir(fullPath, folder.ID, since)
 	}
+	objects := make([]*Object, 0, len(listing.Files))
 	for _, file := range listing.Files {
 		fileName := f.opt.Enc.ToStandardName(file.Name)
 		remote := getRemote(dir, fileName)
@@ -519,7 +562,9 @@ func (f *Fs) entries(dir string, listing *api.ListResponse, since int64) (entrie
 			file:   file,
 		}
 		entries = append(entries, o)
+		objects = append(objects, o)
 	}
+	f.ahead.note(ctx, dir, objects)
 	return entries
 }
 
@@ -1047,8 +1092,27 @@ func (o *Object) Metadata(ctx context.Context) (metadata fs.Metadata, err error)
 
 // Open opens the file for read
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
-	fs.FixRangeOption(options, o.file.SizeBytes)
-	return o.fs.downloadFile(ctx, o.file.ID, options)
+	size := o.file.SizeBytes
+	fs.FixRangeOption(options, size)
+	start, end, whole := int64(0), size, true
+	var others []fs.OpenOption
+	for _, option := range options {
+		switch x := option.(type) {
+		case *fs.HashesOption:
+		case *fs.RangeOption:
+			offset, limit := x.Decode(size)
+			start, whole = offset, false
+			if limit >= 0 {
+				end = min(offset+limit, size)
+			}
+		default:
+			others = append(others, option)
+		}
+	}
+	if start >= end {
+		return io.NopCloser(strings.NewReader("")), nil
+	}
+	return o.fs.ahead.newReader(ctx, o, start, end, whole, others)
 }
 
 // Update replaces the file content
@@ -1058,6 +1122,8 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return err
 	}
 	defer o.fs.listings.wrote(to.dirID)
+	defer o.fs.ahead.changed(o)
+	o.fs.ahead.changed(o)
 
 	// Upload as new version of existing file, unless that was gone the last
 	// time this was tried
@@ -1081,6 +1147,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 // Remove removes this object
 func (o *Object) Remove(ctx context.Context) error {
 	defer o.wrote()
+	o.fs.ahead.changed(o)
 	return o.fs.deleteFile(ctx, o.file.ID)
 }
 

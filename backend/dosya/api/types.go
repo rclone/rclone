@@ -253,6 +253,26 @@ type WorkspaceInfoResponse struct {
 	} `json:"storage"`
 }
 
+// DownloadURLsRequest is the body of POST /api/files/download-urls
+type DownloadURLsRequest struct {
+	FileIDs []string `json:"file_ids"`
+}
+
+// DownloadURLsResponse is the response from POST /api/files/download-urls:
+// one signed storage URL per file the caller may download, and the ids of
+// those it may not (or that do not exist) in Missing.
+type DownloadURLsResponse struct {
+	Response
+	Files []struct {
+		ID        string `json:"id"`
+		URL       string `json:"url"`
+		Name      string `json:"name"`
+		SizeBytes int64  `json:"size_bytes"`
+		ExpiresIn int    `json:"expires_in"`
+	} `json:"files"`
+	Missing []string `json:"missing"`
+}
+
 // TreeResponse is the response from GET /api/sync/tree: what is at a path
 // and, to the depth asked for, below it.
 //

@@ -4,8 +4,11 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/rclone/rclone/backend/dosya/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -55,13 +58,14 @@ func TestDownloadSendsWorkspaceHintOnlyToTheAPI(t *testing.T) {
 			return
 		}
 		blobHint = r.Header.Get("X-Dosya-Workspace")
-		_, _ = w.Write([]byte("bytes"))
+		http.ServeContent(w, r, "", time.Time{}, strings.NewReader("bytes"))
 	}))
 	defer srv.Close()
 	f := newTestFs(srv)
 	f.opt.APIURL = srv.URL
 
-	rc, err := f.downloadFile(context.Background(), "fil_1", nil)
+	o := &Object{fs: f, remote: "file", file: api.FileItem{ID: "fil_1", SizeBytes: 5}}
+	rc, err := o.Open(context.Background())
 	require.NoError(t, err)
 	_ = rc.Close()
 

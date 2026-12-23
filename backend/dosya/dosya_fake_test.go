@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/backend/dosya/api"
 	"github.com/rclone/rclone/fs"
@@ -44,6 +45,8 @@ type fakeServer struct {
 	maxFiles int               // most files in an answer to that
 	parallel bool              // parts can be sent before the first one is there
 	trash    map[string]string // names by ID
+	charged  map[string]int    // number of links to a file that were asked for, by ID
+	blobs    map[string]string // contents of the versions there are links to
 }
 
 type fakeFolder struct {
@@ -65,6 +68,12 @@ type fakeUpload struct {
 
 const fakePartSize = 5
 
+const (
+	linkRoute  = "GET /api/files/{id}/download"
+	linksRoute = "POST /api/files/download-urls"
+	blobRoute  = "GET /blob/{id}/{version}" // of the storage
+)
+
 // fakeHook gets a request instead of serve, which answers it
 type fakeHook func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc)
 
@@ -77,6 +86,8 @@ func newFakeServer(t testing.TB) *fakeServer {
 		hooks:    map[string]fakeHook{},
 		maxFiles: 20000,
 		trash:    map[string]string{},
+		charged:  map[string]int{},
+		blobs:    map[string]string{},
 	}
 	mux := http.NewServeMux()
 	for route, answer := range map[string]func(r *http.Request) (status int, out any){
@@ -107,6 +118,9 @@ func newFakeServer(t testing.TB) *fakeServer {
 			_ = json.NewEncoder(w).Encode(out)
 		})
 	}
+	s.handle(mux, linkRoute, s.download)
+	s.handle(mux, linksRoute, s.downloadURLs)
+	s.handle(mux, blobRoute, s.blob)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected request %s %s", r.Method, r.URL)
 	})
@@ -687,4 +701,49 @@ func (s *fakeServer) uploaded(r *http.Request, parent, name string, fileID *stri
 	out.File.ID, out.File.Name, out.File.SizeBytes, out.File.MimeType = file.ID, file.Name, file.SizeBytes, file.MimeType
 	out.File.CreatedAt, out.File.ContentHash = file.CreatedAt, file.ContentHash
 	return http.StatusCreated, out
+}
+
+// link returns a link to a file, which is charged for, or "" if there is no
+// such file
+func (s *fakeServer) link(id string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	file := s.files[id]
+	if file == nil {
+		return ""
+	}
+	s.charged[id]++
+	s.blobs[file.ContentHash] = file.content
+	return fmt.Sprintf("%s/blob/%s/%s?X-Amz-Expires=300&number=%d", s.url, id, file.ContentHash, s.charged[id])
+}
+
+func (s *fakeServer) download(w http.ResponseWriter, r *http.Request) {
+	link := s.link(r.PathValue("id"))
+	if link == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Location", link)
+	w.WriteHeader(http.StatusFound)
+}
+
+func (s *fakeServer) downloadURLs(w http.ResponseWriter, r *http.Request) {
+	files := []map[string]string{}
+	for _, id := range decode[api.DownloadURLsRequest](r).FileIDs {
+		if link := s.link(id); link != "" {
+			files = append(files, map[string]string{"id": id, "url": link})
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "files": files})
+}
+
+func (s *fakeServer) blob(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	content := s.blobs[r.PathValue("version")]
+	s.mu.Unlock()
+	if r.Header.Get("Authorization") != "" {
+		s.t.Error("the API key was sent to the storage")
+	}
+	http.ServeContent(w, r, "", time.Time{}, strings.NewReader(content))
 }

@@ -768,7 +768,7 @@ func (b branch) list(ctx context.Context, f *Fs) branch {
 		if b.err != nil {
 			return b
 		}
-		b.entries = f.entries(b.dir, listing, since)
+		b.entries = f.entries(ctx, b.dir, listing, since)
 		for _, folder := range listing.Folders {
 			b.more = append(b.more, branch{dir: getRemote(b.dir, f.opt.Enc.ToStandardName(folder.Name)), dirID: folder.ID})
 		}
@@ -782,7 +782,7 @@ func (b branch) list(ctx context.Context, f *Fs) branch {
 			dirs[i] = getRemote(dirs[t.Folders.Parent[i]], f.opt.Enc.ToStandardName(t.Folders.Name[i]))
 		}
 		if listing, ok := t.listing(i); ok {
-			b.entries = append(b.entries, f.entries(dirs[i], listing, since)...)
+			b.entries = append(b.entries, f.entries(ctx, dirs[i], listing, since)...)
 		} else {
 			b.more = append(b.more, branch{dir: dirs[i], dirID: dirID, locked: t.Folders.Closed[i] != 0})
 		}

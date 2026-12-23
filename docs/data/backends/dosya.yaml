@@ -19,6 +19,7 @@ features:
 - Copy
 - DirCacheFlush
 - DirMove
+- FilterAware
 - ListR
 - Move
 - OpenChunkWriter

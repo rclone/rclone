@@ -534,32 +534,33 @@ func (f *Fs) copyFile(ctx context.Context, fileID string, folderID string, name 
 	return &result, nil
 }
 
-// downloadFile downloads a file by its ID
+// downloadURL returns a signed storage URL for a file
 //
-// The download endpoint answers 302 with a presigned R2 URL in Location, so
-// this is two calls. Both go through the rest client, which is built on
-// fshttp, so --timeout, --contimeout, --ca-cert, --no-check-certificate,
-// --user-agent, --bind, --dump and the proxy settings apply to downloads as
-// they do to every other call, and errorHandler and shouldRetry decide the
-// errors and the retries uniformly.
-func (f *Fs) downloadFile(ctx context.Context, fileID string, options []fs.OpenOption) (io.ReadCloser, error) {
-	// NoRedirect stops the client following the 302 with the API's
-	// Authorization header attached. A 302 is not a 2xx, so Call reports it
-	// as an error (having read and closed the body); the Location header
-	// is what actually matters, and finding it clears the error, as in
-	// backend/linkbox.
+// NoRedirect stops the client following the 302 with the API's
+// Authorization header attached. A 302 is not a 2xx, so Call reports it
+// as an error (having read and closed the body); the Location header
+// is what actually matters, and finding it clears the error, as in
+// backend/linkbox.
+func (f *Fs) downloadURL(ctx context.Context, fileID string) (*link, error) {
 	opts := rest.Opts{
 		Method:       "GET",
 		Path:         "/api/files/" + fileID + "/download",
 		ExtraHeaders: f.byIDHeaders(),
 		NoRedirect:   true,
 	}
-	var downloadURL string
+	var l *link
 	err := f.pacer.Call(func() (bool, error) {
+		asked := time.Now()
 		resp, err := f.rest.Call(ctx, &opts)
 		if resp != nil {
 			if location := resp.Header.Get("Location"); location != "" {
-				downloadURL, err = location, nil
+				l, err = newLink(location, asked), nil
+			} else if resp.StatusCode == http.StatusTooManyRequests {
+				// Files that are open come first when more are allowed
+				d, _ := retryAfter(resp)
+				f.ahead.mu.Lock()
+				f.ahead.wait(d + signPause)
+				f.ahead.mu.Unlock()
 			}
 		}
 		return shouldRetry(ctx, resp, err)
@@ -567,30 +568,55 @@ func (f *Fs) downloadFile(ctx context.Context, fileID string, options []fs.OpenO
 	if err != nil {
 		return nil, fmt.Errorf("couldn't get download URL: %w", err)
 	}
-	if downloadURL == "" {
+	if l == nil {
 		return nil, errors.New("no download URL in redirect response")
 	}
+	return l, nil
+}
 
-	// Fetch the object from the presigned URL. It carries its own
-	// credentials and R2 refuses a request that also has an Authorization
-	// header, so the client-level bearer token is removed by setting the
-	// header empty: the rest client skips a header with an empty value.
-	opts = rest.Opts{
-		Method:       "GET",
-		RootURL:      downloadURL,
-		Options:      options,
-		ExtraHeaders: map[string]string{"Authorization": ""},
+const (
+	downloadURLsPath     = "/api/files/download-urls"
+	downloadMarkerHeader = "X-Dosya-Download" // set on every answer from the route
+	downloadURLsMax      = 100                // most files it takes
+)
+
+// downloadURLs returns signed storage URLs by file ID, leaving out files that
+// can't be downloaded
+func (f *Fs) downloadURLs(ctx context.Context, fileIDs []string) (map[string]*link, error) {
+	request := api.DownloadURLsRequest{FileIDs: fileIDs}
+	opts := rest.Opts{
+		Method:       "POST",
+		Path:         downloadURLsPath,
+		ExtraHeaders: f.byIDHeaders(),
 	}
+	var result api.DownloadURLsResponse
 	var resp *http.Response
-	err = f.pacer.Call(func() (bool, error) {
+	var asked time.Time
+	err := f.ahead.pacer.Call(func() (bool, error) {
 		var err error
-		resp, err = f.rest.Call(ctx, &opts)
+		asked = time.Now()
+		resp, err = f.rest.CallJSON(ctx, &opts, &request, &result)
+		if hasStatus(err, http.StatusTooManyRequests) {
+			return false, err // asking for one at a time may work
+		}
 		return shouldRetry(ctx, resp, err)
 	})
-	if err != nil {
-		return nil, fmt.Errorf("couldn't download file: %w", err)
+	if resp != nil && resp.StatusCode == http.StatusNotFound && resp.Header.Get(downloadMarkerHeader) != "" {
+		return nil, nil // none of the files
 	}
-	return resp.Body, nil
+	if err != nil {
+		return nil, fmt.Errorf("couldn't get download URLs: %w", err)
+	}
+	if !result.OK {
+		return nil, fmt.Errorf("API error: %s", result.Error)
+	}
+	links := make(map[string]*link, len(result.Files))
+	for _, file := range result.Files {
+		if file.URL != "" {
+			links[file.ID] = newLink(file.URL, asked)
+		}
+	}
+	return links, nil
 }
 
 // totalParts returns the parameters to tell the server the number of parts of
