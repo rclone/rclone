@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rclone/rclone/backend/dosya/api"
@@ -104,6 +106,12 @@ type Fs struct {
 	rest     *rest.Client
 	pacer    *fs.Pacer
 	dirCache *dircache.DirCache
+	// Held for reading from finding the root until the directory cache has
+	// been looked at, as the paths in that start at the root of the workspace
+	// while this isn't known
+	rootMu *sync.RWMutex
+	// Listings which came with the answer to something else
+	listings *listings
 }
 
 // Object represents a dosya.dev file
@@ -143,7 +151,18 @@ func (f *Fs) findWorkspace(ctx context.Context) error {
 
 // FindLeaf finds a directory of name leaf in the folder with ID pathID
 func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut string, found bool, err error) {
-	listing, err := f.listFilesAndFolders(ctx, pathID)
+	id, ok := f.listings.takeFolder(pathID, leaf)
+	if !ok {
+		_, err = f.getTree(ctx, pathID, []string{leaf}, depthNone, 0)
+		if err != nil && !errors.Is(err, errMissing) && !errors.Is(err, errNoTree) {
+			return "", false, err
+		}
+		id, ok = f.listings.takeFolder(pathID, leaf)
+	}
+	if ok {
+		return id, id != "", nil
+	}
+	listing, err := f.listFolder(ctx, pathID)
 	if err != nil {
 		return "", false, err
 	}
@@ -157,6 +176,7 @@ func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut strin
 
 // CreateDir makes a directory with pathID as parent and name leaf
 func (f *Fs) CreateDir(ctx context.Context, pathID, leaf string) (newID string, err error) {
+	defer f.listings.wrote(pathID)
 	name, err := f.encodeName(leaf)
 	if err != nil {
 		return "", err
@@ -213,10 +233,12 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	root = strings.Trim(root, "/")
 
 	f := &Fs{
-		name:  name,
-		root:  root,
-		opt:   *opt,
-		pacer: fs.NewPacer(ctx, pacer.NewS3(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(0))),
+		name:     name,
+		root:     root,
+		opt:      *opt,
+		pacer:    fs.NewPacer(ctx, pacer.NewS3(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(0))),
+		listings: newListings(),
+		rootMu:   new(sync.RWMutex),
 	}
 
 	// No DuplicateFiles: an upload that names no existing file but whose
@@ -241,6 +263,34 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	}
 
 	f.dirCache = dircache.New(root, rootID, f)
+
+	if root != "" {
+		// Get the root along with its ID, which is then noted for
+		// FindRoot. If it isn't there then ask again when it is needed,
+		// as something else may have made it by then.
+		t, err := f.holdTree(ctx, rootID, strings.Split(root, "/"), depthOne, treeRootMaxFiles)
+		switch {
+		case errors.Is(err, errMissing):
+			f.listings.forgetMissing()
+			return f, nil
+		case errors.Is(err, errNoTree):
+		case hasStatus(err, http.StatusForbidden):
+			// It may be there even if it can't be listed
+		case err != nil:
+			return nil, err
+		case t.isFile():
+			// Make the Fs of the folder it is in
+			newRoot, leaf := dircache.SplitPath(root)
+			f.root = newRoot
+			f.dirCache = dircache.New(newRoot, rootID, f)
+			if err := f.dirCache.FindRoot(ctx, false); err != nil {
+				return nil, err
+			}
+			dirID, _ := f.dirCache.Get("")
+			f.listings.noteFile(dirID, leaf, t.file(0))
+			return f, fs.ErrorIsFile
+		}
+	}
 
 	// Find the current root
 	err = f.dirCache.FindRoot(ctx, false)
@@ -274,25 +324,29 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 
 // List the objects and directories in dir into entries
 func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err error) {
-	directoryID, err := f.dirCache.FindDir(ctx, dir, false)
-	if err != nil {
-		return nil, err
-	}
+	err = f.again(func() error {
+		since := f.listings.flushed.Load()
+		listing, err := f.findListing(ctx, dir)
+		if err != nil {
+			return err
+		}
+		entries = f.entries(dir, listing, since)
+		return nil
+	})
+	return entries, err
+}
 
-	listing, err := f.listFilesAndFolders(ctx, directoryID)
-	if err != nil {
-		return nil, err
-	}
-
+// entries turns the listing of dir into entries. since is what
+// listings.flushed was before it was asked for.
+func (f *Fs) entries(dir string, listing *api.ListResponse, since int64) (entries fs.DirEntries) {
 	for _, folder := range listing.Folders {
 		folderName := f.opt.Enc.ToStandardName(folder.Name)
 		fullPath := getRemote(dir, folderName)
 		modTime := time.Unix(int64(folder.CreatedAt), 0)
 		d := fs.NewDir(fullPath, modTime).SetID(folder.ID)
 		entries = append(entries, d)
-		f.dirCache.Put(fullPath, folder.ID)
+		f.putDir(fullPath, folder.ID, since)
 	}
-
 	for _, file := range listing.Files {
 		fileName := f.opt.Enc.ToStandardName(file.Name)
 		remote := getRemote(dir, fileName)
@@ -303,36 +357,49 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 		}
 		entries = append(entries, o)
 	}
-
-	return entries, nil
+	return entries
 }
 
 // NewObject finds the Object at remote
 func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
-	leaf, directoryID, err := f.dirCache.FindPath(ctx, remote, false)
-	if err != nil {
-		if err == fs.ErrorDirNotFound {
-			return nil, fs.ErrorObjectNotFound
-		}
-		return nil, err
-	}
-
-	listing, err := f.listFilesAndFolders(ctx, directoryID)
+	var file api.FileItem
+	err := f.again(func() (err error) {
+		file, err = f.findFile(ctx, remote)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
+	return &Object{
+		fs:     f,
+		remote: remote,
+		file:   file,
+	}, nil
+}
 
-	for _, file := range listing.Files {
-		if f.opt.Enc.ToStandardName(file.Name) == leaf {
-			return &Object{
-				fs:     f,
-				remote: remote,
-				file:   file,
-			}, nil
-		}
+// again calls fn, and once more if something that it went by isn't there.
+//
+// That comes from a directory cache which is out of date. There may be another
+// folder in place of the one it has the ID of by now, so everything is found
+// again before that. If that doesn't help then the error is not that the
+// directory wasn't found, as that is taken for an empty one.
+func (f *Fs) again(fn func() error) error {
+	err := fn()
+	if hasStatus(err, http.StatusNotFound) {
+		f.flushDir("")
+		err = fn()
 	}
+	return err
+}
 
-	return nil, fs.ErrorObjectNotFound
+// flushDir has the folder dir and what is in it found again, and the root too
+// if dir is ""
+func (f *Fs) flushDir(dir string) {
+	f.rootMu.Lock()
+	defer f.rootMu.Unlock()
+	// In this order, see putDir
+	f.listings.forget()
+	f.dirCache.FlushDir(dir)
 }
 
 // Put uploads a new file
@@ -356,6 +423,7 @@ func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 	if err != nil {
 		return nil, err
 	}
+	defer f.listings.wrote(directoryID)
 
 	modTime := src.ModTime(ctx)
 	resp, err := f.uploadFile(ctx, in, remote, src.Size(), modTime, fs.MimeType(ctx, src), directoryID, nil)
@@ -413,7 +481,7 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 		return err
 	}
 
-	f.dirCache.FlushDir(dir)
+	f.flushDir(dir)
 	return nil
 }
 
@@ -457,6 +525,8 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 			newName = dstName
 		}
 		err = f.moveFile(ctx, srcObj.file.ID, dstDirID, newName)
+		srcObj.wrote()
+		f.listings.wrote(dstDirID)
 		if err != nil {
 			return nil, err
 		}
@@ -503,6 +573,8 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		}
 	}
 
+	defer f.listings.forget()
+
 	// Move folder to new parent only if parent changed. The new name goes
 	// in the same request, as for files in Move: a move followed by a
 	// separate rename can collide with an unrelated folder sharing the
@@ -524,7 +596,7 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		}
 	}
 
-	srcFs.dirCache.FlushDir(srcRemote)
+	srcFs.flushDir(srcRemote)
 	return nil
 }
 
@@ -572,6 +644,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		return nil, err
 	}
 
+	defer f.listings.wrote(dstDirID)
 	resp, err := f.copyFile(ctx, srcObj.file.ID, dstDirID, dstName)
 	if err != nil {
 		return nil, fmt.Errorf("couldn't copy file: %w", err)
@@ -624,7 +697,7 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 		return err
 	}
 
-	f.dirCache.FlushDir(dir)
+	f.flushDir(dir)
 	return nil
 }
 
@@ -650,7 +723,7 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 // DirCacheFlush resets the directory cache - used in testing as an
 // optional interface
 func (f *Fs) DirCacheFlush() {
-	f.dirCache.ResetRoot()
+	f.flushDir("")
 }
 
 // About gets quota information from the Fs
@@ -673,6 +746,9 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 
 // String returns a description of the Object
 func (o *Object) String() string {
+	if o == nil {
+		return "<nil>"
+	}
 	return o.remote
 }
 
@@ -733,6 +809,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	if err != nil {
 		return err
 	}
+	defer o.fs.listings.wrote(directoryID)
 
 	// Upload as new version of existing file
 	fileID := o.file.ID
@@ -750,7 +827,18 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 
 // Remove removes this object
 func (o *Object) Remove(ctx context.Context) error {
+	defer o.wrote()
 	return o.fs.deleteFile(ctx, o.file.ID)
+}
+
+// wrote drops the listings the object is in
+func (o *Object) wrote() {
+	dir, _ := dircache.SplitPath(o.remote)
+	if directoryID, ok := o.fs.dirCache.Get(dir); ok {
+		o.fs.listings.wrote(directoryID)
+	} else {
+		o.fs.listings.forget()
+	}
 }
 
 // MimeType of an Object if known, "" otherwise
@@ -780,6 +868,7 @@ var (
 	_ fs.PublicLinker    = (*Fs)(nil)
 	_ fs.Abouter         = (*Fs)(nil)
 	_ fs.DirCacheFlusher = (*Fs)(nil)
+	_ fs.ListRer         = (*Fs)(nil)
 	_ dircache.DirCacher = (*Fs)(nil)
 	_ fs.Object          = (*Object)(nil)
 	_ fs.MimeTyper       = (*Object)(nil)

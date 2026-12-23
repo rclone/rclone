@@ -51,3 +51,22 @@ func TestListFilesAndFoldersFollowsPages(t *testing.T) {
 	// folders repeat on every page and must not be duplicated
 	assert.Len(t, listing.Folders, 1)
 }
+
+func TestListFilesAndFoldersWhileOneIsRemoved(t *testing.T) {
+	s := newFakeServer(t)
+	for i := range 2*listPageSize + 7 {
+		s.write(fmt.Sprintf("dir/%05d", i), "")
+	}
+	f := s.mustFs("")
+	pages := 0
+	s.hook("GET /api/files", func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		serve(w, r)
+		if pages++; pages == 1 {
+			_, file := s.named(s.mkdir("dir").ID, "00000")
+			delete(s.files, file.ID)
+		}
+	})
+	listing, err := f.listFilesAndFolders(context.Background(), s.mkdir("dir").ID)
+	require.NoError(t, err)
+	assert.Len(t, listing.Files, 2*listPageSize+7)
+}

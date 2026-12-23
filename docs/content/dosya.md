@@ -141,6 +141,12 @@ parts have no server-side hash (the parts are never re-read to hash the whole
 object), the same limitation the S3 backend has for multipart objects; those
 objects report an empty hash.
 
+### Listing directories
+
+Rclone gets a directory and what is below it with few requests, so going
+through many directories is quick. This remote supports `--fast-list`, but it
+isn't needed for that and takes more memory.
+
 ### Restricted filename characters
 
 In addition to the [default restricted characters set](/overview/#restricted-characters)

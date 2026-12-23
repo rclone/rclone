@@ -21,6 +21,8 @@ type Error struct {
 	Message              string `json:"error"`
 	ErrorCode            string `json:"error_code,omitempty"`
 	MaxConcurrentUploads int    `json:"max_concurrent_uploads,omitempty"`
+	// ID and name of the folders that were found of a path that wasn't
+	Chain [][2]string `json:"chain,omitempty"`
 }
 
 // Error satisfies the error interface
@@ -77,6 +79,8 @@ type Pagination struct {
 	PerPage    int `json:"per_page"`
 	TotalFiles int `json:"total_files"`
 	TotalPages int `json:"total_pages"`
+	// Where the next page starts, empty for the last one
+	NextCursor string `json:"next_cursor"`
 }
 
 // CreateFolderRequest is the request body for POST /api/folders
@@ -256,4 +260,38 @@ type WorkspaceInfoResponse struct {
 		Total int64 `json:"total"`
 		Free  int64 `json:"free"`
 	} `json:"storage"`
+}
+
+// TreeResponse is the response from GET /api/sync/tree: what is at a path
+// and, to the depth asked for, below it.
+//
+// Folders and files come as columns. The first folder is the one at the path
+// and the others follow the folder they are in. The files are in the order of
+// the folders they are in, by name.
+type TreeResponse struct {
+	Response
+	Kind string `json:"kind"` // "folder", or "file" for a path to one
+	// False if there was too much to list all that was asked for
+	Complete bool `json:"complete"`
+	// ID and name of every folder on the way, with the one at the path
+	Chain   [][2]string `json:"chain"`
+	Folders struct {
+		ID     []string `json:"id"`     // null for the root of the workspace
+		Parent []int    `json:"parent"` // which of these it is in, -1 for the first
+		Name   []string `json:"name"`
+		MTime  []int64  `json:"mtime"`
+		Closed []int    `json:"closed"` // 1 if it is locked, so not listed
+	} `json:"folders"`
+	Files struct {
+		// How many files are in each folder. Folders after the end of
+		// this haven't been listed.
+		N     []int    `json:"n"`
+		ID    []string `json:"id"`
+		Name  []string `json:"name"`
+		Size  []int64  `json:"size"`
+		MTime []int64  `json:"mtime"`
+		Mime  []int    `json:"mime"` // index into Mimes or -1
+		Hash  []string `json:"hash"`
+	} `json:"files"`
+	Mimes []string `json:"mimes"`
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -118,6 +119,13 @@ func errorHandler(resp *http.Response) error {
 	return apiErr
 }
 
+// hasStatus returns whether err is an answer from the API with one of the status
+// codes
+func hasStatus(err error, statusCodes ...int) bool {
+	var apiErr *api.Error
+	return errors.As(err, &apiErr) && slices.Contains(statusCodes, apiErr.StatusCode)
+}
+
 // encodeName returns the name to store leaf under. The server removes white
 // space around names, of which the encoding only takes care of the space. It is
 // an error if there is any other, as the file wouldn't be found again.
@@ -168,10 +176,13 @@ const listPageSize = 500
 //
 // The API pages files (at most listPageSize per page) but returns every
 // folder on each page, so the files from all pages are gathered and the
-// folders are taken from the first page only. Pages are ordered by name,
-// which the API tie-breaks on id, so offsets are stable between requests.
+// folders are taken from the first page only.
+//
+// Each page starts at the cursor that came with the one before, as a file could
+// be missed by going by page numbers if another is removed meanwhile.
 func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string) (*api.ListResponse, error) {
 	var listing *api.ListResponse
+	cursor := ""
 	for page := 1; ; page++ {
 		opts := rest.Opts{
 			Method: "GET",
@@ -180,6 +191,7 @@ func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string) (*api.Lis
 				"workspace_id": {f.opt.WorkspaceID},
 				"per_page":     {strconv.Itoa(listPageSize)},
 				"page":         {strconv.Itoa(page)},
+				"cursor":       {cursor},
 				"sort":         {"name"},
 				"dir":          {"asc"},
 			},
@@ -190,6 +202,7 @@ func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string) (*api.Lis
 
 		var result api.ListResponse
 		err := f.pacer.Call(func() (bool, error) {
+			result = api.ListResponse{}
 			resp, err := f.rest.CallJSON(ctx, &opts, nil, &result)
 			return shouldRetry(ctx, resp, err)
 		})
@@ -204,9 +217,11 @@ func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string) (*api.Lis
 		} else {
 			listing.Files = append(listing.Files, result.Files...)
 		}
-		if page >= result.Pagination.TotalPages || len(result.Files) == 0 {
+		next := result.Pagination.NextCursor
+		if next == "" && (cursor != "" || page >= result.Pagination.TotalPages) {
 			return listing, nil
 		}
+		cursor = next
 	}
 }
 
