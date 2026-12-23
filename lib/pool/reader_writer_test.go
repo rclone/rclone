@@ -488,6 +488,18 @@ func TestRWBoundaryConditions(t *testing.T) {
 	}
 }
 
+// Reading a whole number of pages shouldn't use another one to find EOF
+func TestRWReadFromWholePages(t *testing.T) {
+	bp := New(60*time.Second, blockSize, 4, false)
+	rw := NewRW(bp)
+	n, err := io.CopyN(rw, bytes.NewReader(make([]byte, 3*blockSize)), 2*blockSize)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2*blockSize), n)
+	assert.Equal(t, 2, bp.InUse())
+	require.NoError(t, rw.Close())
+	assert.Equal(t, 0, bp.InUse())
+}
+
 // The RW should be thread safe for reading and writing concurrently
 func TestRWConcurrency(t *testing.T) {
 	const bufSize = 1024

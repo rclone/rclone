@@ -21,6 +21,8 @@ type Error struct {
 	Message              string `json:"error"`
 	ErrorCode            string `json:"error_code,omitempty"`
 	MaxConcurrentUploads int    `json:"max_concurrent_uploads,omitempty"`
+	// ID and name of the folders that were found of a path that wasn't
+	Chain [][2]string `json:"chain,omitempty"`
 }
 
 // Error satisfies the error interface
@@ -47,9 +49,9 @@ type FileItem struct {
 	UpdatedAt float64 `json:"updated_at"`
 	FolderID  *string `json:"folder_id"`
 	IsSynced  int     `json:"is_synced"`
-	// ContentHash is the lowercase-hex SHA-256 of the file's bytes, or "" when
-	// the server has none (e.g. a file uploaded as an R2 multipart, whose parts
-	// are never re-read to hash the whole object - the same limitation S3 has).
+	// ContentHash is the lowercase-hex SHA-256 of the file's bytes, or "" while
+	// the server hasn't computed it, which takes a moment for a file uploaded
+	// in parts.
 	ContentHash string `json:"content_hash"`
 }
 
@@ -61,6 +63,11 @@ type FolderItem struct {
 	CreatedAt float64 `json:"created_at"`
 	FileCount int     `json:"file_count"`
 	IsSynced  int     `json:"is_synced"`
+}
+
+// SetModifiedRequest is the request body for PUT /api/files/:id/modified
+type SetModifiedRequest struct {
+	ModifiedAt int64 `json:"modified_at"`
 }
 
 // ListResponse is the response from GET /api/files
@@ -77,6 +84,8 @@ type Pagination struct {
 	PerPage    int `json:"per_page"`
 	TotalFiles int `json:"total_files"`
 	TotalPages int `json:"total_pages"`
+	// Where the next page starts, empty for the last one
+	NextCursor string `json:"next_cursor"`
 }
 
 // CreateFolderRequest is the request body for POST /api/folders
@@ -95,6 +104,8 @@ type CreateFolderResponse struct {
 		ParentID  *string `json:"parent_id"`
 		Workspace string  `json:"workspace_id"`
 	} `json:"folder"`
+	// The folders that had to be made for a name with more than one in it
+	CreatedFolders []FolderItem `json:"created_folders"`
 }
 
 // DeleteFolderResponse is the response from DELETE /api/folders/:id
@@ -107,21 +118,10 @@ type DeleteFolderResponse struct {
 	FoldersRemoved int  `json:"folders_removed"`
 }
 
-// RenameFolderRequest is the request body for PUT /api/folders/:id/rename
-type RenameFolderRequest struct {
-	Name string `json:"name"`
-}
-
 // MoveFolderRequest is the request body for PUT /api/folders/:id/move
 type MoveFolderRequest struct {
 	ParentID *string `json:"parent_id"`
 	Name     string  `json:"name,omitempty"`
-}
-
-// MoveFolderResponse is the response from PUT /api/folders/:id/move
-type MoveFolderResponse struct {
-	Response
-	Name string `json:"name"`
 }
 
 // UploadInitRequest is the request body for POST /api/upload/init
@@ -133,6 +133,10 @@ type UploadInitRequest struct {
 	Region      string  `json:"region,omitempty"`
 	FolderID    *string `json:"folder_id"`
 	FileID      *string `json:"file_id,omitempty"`
+	// Upload in parts even if the file is small
+	ForceMultipart bool `json:"force_multipart,omitempty"`
+	// FileSize isn't known, so the number of parts will be told later
+	SizeUnknown bool `json:"size_unknown,omitempty"`
 }
 
 // UploadInitResponse is the response from POST /api/upload/init
@@ -148,10 +152,12 @@ type UploadInitResponse struct {
 	Region      string `json:"region"`
 	Resumable   *struct {
 		PartSize      int64  `json:"part_size"`
-		TotalParts    int    `json:"total_parts"`
+		TotalParts    int    `json:"total_parts"` // 0 if the size is unknown
 		PartUploadURL string `json:"part_upload_url"`
 		CompleteURL   string `json:"complete_url"`
 		StatusURL     string `json:"status_url"`
+		// Set if the first part needn't be there before the others are sent
+		ParallelParts bool `json:"parallel_parts"`
 	} `json:"resumable"`
 }
 
@@ -168,7 +174,7 @@ type UploadCompleteResponse struct {
 		Version   int     `json:"version"`
 		CreatedAt float64 `json:"created_at"`
 		// SHA-256 of the uploaded bytes for a single-shot (small-file) upload;
-		// "" for a multipart upload, which the server does not hash.
+		// "" for a multipart upload, which the server hashes after this.
 		ContentHash string `json:"content_hash"`
 	} `json:"file"`
 }
@@ -187,17 +193,6 @@ type UploadPartResponse struct {
 type DeleteFileResponse struct {
 	Response
 	Permanent bool `json:"permanent"`
-}
-
-// RenameFileRequest is the request body for PUT /api/files/:id/rename
-type RenameFileRequest struct {
-	Name string `json:"name"`
-}
-
-// RenameFileResponse is the response from PUT /api/files/:id/rename
-type RenameFileResponse struct {
-	Response
-	Name string `json:"name"`
 }
 
 // MoveFileRequest is the request body for PUT /api/files/:id/move
@@ -256,4 +251,60 @@ type WorkspaceInfoResponse struct {
 		Total int64 `json:"total"`
 		Free  int64 `json:"free"`
 	} `json:"storage"`
+}
+
+// DownloadURLsRequest is the body of POST /api/files/download-urls
+type DownloadURLsRequest struct {
+	FileIDs []string `json:"file_ids"`
+}
+
+// DownloadURLsResponse is the response from POST /api/files/download-urls:
+// one signed storage URL per file the caller may download, and the ids of
+// those it may not (or that do not exist) in Missing.
+type DownloadURLsResponse struct {
+	Response
+	Files []struct {
+		ID        string `json:"id"`
+		URL       string `json:"url"`
+		Name      string `json:"name"`
+		SizeBytes int64  `json:"size_bytes"`
+		ExpiresIn int    `json:"expires_in"`
+	} `json:"files"`
+	Missing []string `json:"missing"`
+}
+
+// TreeResponse is the response from GET /api/sync/tree: what is at a path
+// and, to the depth asked for, below it.
+//
+// Folders and files come as columns. The first folder is the one at the path
+// and the others follow the folder they are in. The files are in the order of
+// the folders they are in, by name.
+type TreeResponse struct {
+	Response
+	Kind string `json:"kind"` // "folder", or "file" for a path to one
+	// False if there was too much to list all that was asked for
+	Complete bool `json:"complete"`
+	// ID and name of every folder on the way, with the one at the path
+	Chain   [][2]string `json:"chain"`
+	Folders struct {
+		ID     []string `json:"id"`     // null for the root of the workspace
+		Parent []int    `json:"parent"` // which of these it is in, -1 for the first
+		Name   []string `json:"name"`
+		MTime  []int64  `json:"mtime"`
+		Closed []int    `json:"closed"` // 1 if it is locked, so not listed
+	} `json:"folders"`
+	Files struct {
+		// How many files are in each folder. Folders after the end of
+		// this haven't been listed.
+		N     []int    `json:"n"`
+		ID    []string `json:"id"`
+		Name  []string `json:"name"`
+		Size  []int64  `json:"size"`
+		MTime []int64  `json:"mtime"`
+		Mime  []int    `json:"mime"` // index into Mimes or -1
+		Hash  []string `json:"hash"`
+		// Only if asked for
+		Created []int64 `json:"created,omitempty"`
+	} `json:"files"`
+	Mimes []string `json:"mimes"`
 }

@@ -2,11 +2,14 @@
 package dosya
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rclone/rclone/backend/dosya/api"
@@ -14,22 +17,25 @@ import (
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/encoder"
+	"github.com/rclone/rclone/lib/errcount"
+	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/pacer"
-	"github.com/rclone/rclone/lib/random"
 	"github.com/rclone/rclone/lib/rest"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
 	rootID         = "root"
 	defaultBaseURL = "https://api.dosya.dev"
-	minSleep       = 100 * time.Millisecond
-	maxSleep       = 2 * time.Second
-	decayConstant  = 2
-	attackConstant = 0
+	minSleep       = 100 * time.Millisecond // after an error, there is no delay before that
+	maxSleep       = 5 * time.Second
 )
 
 func init() {
@@ -37,6 +43,27 @@ func init() {
 		Name:        "dosya",
 		Description: "dosya.dev",
 		NewFs:       NewFs,
+		MetadataInfo: &fs.MetadataInfo{
+			Help: `The creation and modification time of files are supported.`,
+			System: map[string]fs.MetadataHelp{
+				"btime": {
+					Help:    "Time of file birth (creation), with a resolution of 1 second",
+					Type:    "RFC 3339",
+					Example: "2006-01-02T15:04:05Z",
+				},
+				"mtime": {
+					Help:    "Time of last modification, with a resolution of 1 second",
+					Type:    "RFC 3339",
+					Example: "2006-01-02T15:04:05Z",
+				},
+				"content-type": {
+					Help:     "MIME type, which the server gets from the file name",
+					Type:     "string",
+					Example:  "text/plain",
+					ReadOnly: true,
+				},
+			},
+		},
 		Options: []fs.Option{{
 			Help:      "Your API Key, get it from https://dosya.dev/profile under \"API keys\".",
 			Name:      "api_key",
@@ -60,16 +87,47 @@ from.`,
 			Help: `Concurrency for multipart uploads.
 
 This is the number of parts of the same file that are uploaded
-concurrently. The first part is always uploaded on its own, because
-the server creates the upload when it receives it.
+concurrently. They are held in memory for that, so this takes up to
+` + "`--transfers`" + ` times this many parts. The server decides on their size,
+which is 10 MiB for files up to 100 GB.
 
-Each part in flight is held in memory, so memory use grows with
-this value times the part size the server chooses.
+Files of at least ` + "`--multi-thread-cutoff`" + ` are not held in memory. Of
+those ` + "`--transfers`" + ` times this many parts are uploaded concurrently
+even if there is only one file.
 
-If you are uploading large files over high-speed links and these
-uploads do not fully utilize your bandwidth, then increasing this
-may help to speed up the transfers.`,
+If you are uploading small numbers of large files over high-speed links
+and these uploads do not fully utilize your bandwidth, then increasing
+this may help to speed up the transfers.`,
 			Default:  4,
+			Advanced: true,
+		}, {
+			Name: "upload_cutoff",
+			Help: `Cutoff for switching to multipart upload.
+
+Files up to this size are uploaded in a single request, which is quicker
+for small files. They are held in memory while they are uploaded, so that
+the request can be retried.
+
+The maximum is 50 MiB and larger values are treated as that. For files of
+unknown size it is 10 MiB.`,
+			Default:  defaultUploadCutoff,
+			Advanced: true,
+		}, {
+			Name: "read_ahead",
+			Help: `Memory to use for reading ahead when downloading.
+
+This makes downloads quicker by getting more than one piece of a file and
+the files that are going to be next before they are needed. It takes up to
+4 connections for each of ` + "`--transfers`" + ` and ` + "`--checkers`" + `.
+
+Files are read ahead while they are being downloaded in the order they are
+listed. One that has been read ahead but isn't downloaded after all, for
+example because rclone was stopped, still counts as a download on dosya.dev.
+There are never more of those than were downloaded before.
+
+Set this to 0 to read nothing ahead. That is also so with
+` + "`--max-buffer-memory`" + `.`,
+			Default:  fs.SizeSuffix(128 * 1024 * 1024),
 			Advanced: true,
 		}, {
 			Name:     config.ConfigEncoding,
@@ -94,6 +152,8 @@ type Options struct {
 	WorkspaceID       string               `config:"workspace_id"`
 	APIURL            string               `config:"api_url"`
 	UploadConcurrency int                  `config:"upload_concurrency"`
+	UploadCutoff      fs.SizeSuffix        `config:"upload_cutoff"`
+	ReadAhead         fs.SizeSuffix        `config:"read_ahead"`
 	Enc               encoder.MultiEncoder `config:"encoding"`
 }
 
@@ -105,7 +165,26 @@ type Fs struct {
 	features *fs.Features
 	rest     *rest.Client
 	pacer    *fs.Pacer
+	// The same for reading from the storage, which has its own limits. This
+	// client gives up if there is no answer for a while.
+	storage      *rest.Client
+	storagePacer *fs.Pacer
+
 	dirCache *dircache.DirCache
+	// Held for reading from finding the root until the directory cache has
+	// been looked at, as the paths in that start at the root of the workspace
+	// while this isn't known
+	rootMu *sync.RWMutex
+	// Listings which came with the answer to something else
+	listings *listings
+	// Folders being made, so files going to the same one wait for it
+	making *singleflight.Group
+	// Links being made, so the requests for the same file share one
+	signing *singleflight.Group
+	// Reads files before they are asked for
+	ahead *readAhead
+	// Takes one for each part being uploaded
+	parts chan struct{}
 }
 
 // Object represents a dosya.dev file
@@ -113,6 +192,7 @@ type Object struct {
 	fs     *Fs
 	remote string
 	file   api.FileItem
+	link   *link // the last one for reading it, protected by readAhead.mu
 }
 
 // findWorkspace fills in the workspace ID when the config leaves it blank.
@@ -145,7 +225,18 @@ func (f *Fs) findWorkspace(ctx context.Context) error {
 
 // FindLeaf finds a directory of name leaf in the folder with ID pathID
 func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut string, found bool, err error) {
-	listing, err := f.listFilesAndFolders(ctx, pathID)
+	id, ok := f.listings.takeFolder(pathID, leaf)
+	if !ok {
+		_, err = f.getTree(ctx, pathID, []string{leaf}, depthNone, 0)
+		if err != nil && !errors.Is(err, errMissing) && !errors.Is(err, errNoTree) {
+			return "", false, err
+		}
+		id, ok = f.listings.takeFolder(pathID, leaf)
+	}
+	if ok {
+		return id, id != "", nil
+	}
+	listing, err := f.listFolder(ctx, pathID)
 	if err != nil {
 		return "", false, err
 	}
@@ -159,12 +250,127 @@ func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut strin
 
 // CreateDir makes a directory with pathID as parent and name leaf
 func (f *Fs) CreateDir(ctx context.Context, pathID, leaf string) (newID string, err error) {
-	name := f.opt.Enc.FromStandardName(leaf)
+	defer f.listings.wrote(pathID)
+	name, err := f.encodeName(leaf)
+	if err != nil {
+		return "", err
+	}
 	resp, err := f.createFolder(ctx, name, pathID)
 	if err != nil {
 		return "", err
 	}
 	return resp.Folder.ID, nil
+}
+
+// The most a folder path can be, in the UTF-16 code units the server counts
+// it in, of which there are never more than bytes
+const maxFolderPath = 500
+
+// makePath makes the folders names, each in the one before and the first in
+// the folder parentID, and notes their IDs for FindLeaf.
+//
+// It stops at a name that may be there already under another spelling, which
+// takes a look at the folder it is in.
+func (f *Fs) makePath(ctx context.Context, parentID string, names []string) error {
+	for len(names) > 0 {
+		n, size := 0, 0
+		for n < len(names) && f.exactName(names[n]) && (n == 0 || size+1+len(names[n]) <= maxFolderPath) {
+			size += 1 + len(names[n])
+			n++
+		}
+		if n == 0 {
+			return nil
+		}
+		resp, err := f.createFolder(ctx, strings.Join(names[:n], "/"), parentID)
+		f.listings.wrote(parentID)
+		if err != nil {
+			return err
+		}
+		// Follow the IDs back from the last folder. The answer has the
+		// parent of that and of all those which weren't there before.
+		id, parent := resp.Folder.ID, resp.Folder.ParentID
+		for i := n - 1; i >= 0; i-- {
+			in := parentID
+			if i > 0 {
+				if parent == nil {
+					break
+				}
+				in = *parent
+			}
+			f.listings.wrote(in)
+			f.listings.noteFolder(in, names[i], id)
+			id, parent = in, nil
+			for _, folder := range resp.CreatedFolders {
+				if folder.ID == id {
+					parent = folder.ParentID
+				}
+			}
+		}
+		parentID = resp.Folder.ID
+		names = names[n:]
+	}
+	return nil
+}
+
+// ensureDir finds the ID of dir, making it if it isn't there.
+//
+// The directory cache makes one path at a time, a folder at a time, and looks
+// for each folder first. The server finds or makes all of a path in one
+// request, so have it do that for the part that isn't in the cache. The
+// directory cache then finds the IDs without asking, or else does it its way.
+func (f *Fs) ensureDir(ctx context.Context, dir string) (dirID string, err error) {
+	err = f.again(func() (err error) {
+		dirID, err = f.makeDir(ctx, dir)
+		return err
+	})
+	return dirID, err
+}
+
+// makeDir does ensureDir with what is in the directory cache
+func (f *Fs) makeDir(ctx context.Context, dir string) (dirID string, err error) {
+	if !f.dirCache.FoundRoot() {
+		_, err = makeOnce(ctx, f.making, "/", func(ctx context.Context) (string, error) {
+			if missing := f.listings.missing.Swap(nil); missing != nil && time.Since(missing.at) <= f.listings.keep && !f.dirCache.FoundRoot() {
+				if err := f.makePath(ctx, missing.dirID, missing.names); err != nil {
+					return "", err
+				}
+			}
+			return "", f.dirCache.FindRoot(ctx, true)
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	dirID, names, err := f.nearest(ctx, dir, true)
+	if err != nil || len(names) == 0 {
+		return dirID, err
+	}
+	return makeOnce(ctx, f.making, dir, func(ctx context.Context) (string, error) {
+		dirID, names, err := f.nearest(ctx, dir, true)
+		if err != nil {
+			return "", err
+		}
+		if err = f.makePath(ctx, dirID, names); err != nil {
+			return "", err
+		}
+		return f.dirCache.FindDir(ctx, dir, true)
+	})
+}
+
+// makeOnce calls fn once for all those who want key at the same time
+func makeOnce[T any](ctx context.Context, group *singleflight.Group, key string, fn func(ctx context.Context) (T, error)) (out T, err error) {
+	made := group.DoChan(key, func() (any, error) {
+		return fn(context.WithoutCancel(ctx))
+	})
+	select {
+	case r := <-made:
+		if r.Err != nil {
+			return out, r.Err
+		}
+		return r.Val.(T), nil
+	case <-ctx.Done():
+		return out, ctx.Err()
+	}
 }
 
 // Name of the remote (as passed into NewFs)
@@ -191,14 +397,17 @@ func (f *Fs) Precision() time.Duration {
 
 // Hashes returns the supported hash types of the filesystem
 func (f *Fs) Hashes() hash.Set {
-	// The server computes and stores the SHA-256 of a single-shot upload's
-	// bytes; multipart uploads have none (see Object.Hash).
+	// The server computes this for every file (see Object.Hash)
 	return hash.NewHashSet(hash.SHA256)
 }
 
 // Features returns the optional features of this Fs
 func (f *Fs) Features() *fs.Features {
 	return f.features
+}
+
+func newPacer(ctx context.Context) *fs.Pacer {
+	return fs.NewPacer(ctx, pacer.NewS3(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(0)))
 }
 
 // NewFs makes a new Fs object from the path
@@ -212,10 +421,16 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	root = strings.Trim(root, "/")
 
 	f := &Fs{
-		name:  name,
-		root:  root,
-		opt:   *opt,
-		pacer: fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant), pacer.AttackConstant(attackConstant))),
+		name:         name,
+		root:         root,
+		opt:          *opt,
+		pacer:        newPacer(ctx),
+		storagePacer: newPacer(ctx),
+		listings:     newListings(),
+		rootMu:       new(sync.RWMutex),
+		making:       new(singleflight.Group),
+		signing:      new(singleflight.Group),
+		parts:        make(chan struct{}, max(opt.UploadConcurrency, 1)*max(fs.GetConfig(ctx).Transfers, 1)),
 	}
 
 	// No DuplicateFiles: an upload that names no existing file but whose
@@ -226,11 +441,22 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		CaseInsensitive:         false,
 		CanHaveEmptyDirectories: true,
 		ReadMimeType:            true,
+		ReadMetadata:            true,
+		WriteMetadata:           true,
+		FilterAware:             true,
+		ChunkWriterDoesntSeek:   true,
 	}).Fill(ctx, f)
 
 	client := fshttp.NewClient(ctx)
 	f.rest = rest.NewClient(client).SetRoot(strings.TrimSuffix(opt.APIURL, "/")).SetErrorHandler(errorHandler)
 	f.rest.SetHeader("Authorization", "Bearer "+f.opt.APIKey)
+	f.storage = rest.NewClient(fshttp.NewClientCustom(ctx, func(t *http.Transport) {
+		t.ResponseHeaderTimeout = answerTimeout
+		// Keep the connections for reading ahead
+		t.MaxIdleConnsPerHost = max(t.MaxIdleConnsPerHost, storageRequests(ctx))
+		t.MaxIdleConns = max(t.MaxIdleConns, 2*t.MaxIdleConnsPerHost)
+	})).SetErrorHandler(errorHandler)
+	f.ahead = newReadAhead(ctx, f)
 
 	if f.opt.WorkspaceID == "" {
 		err = f.findWorkspace(ctx)
@@ -240,6 +466,36 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 	}
 
 	f.dirCache = dircache.New(root, rootID, f)
+
+	if root != "" {
+		// Get the root along with its ID, which is then noted for
+		// FindRoot. If it isn't there then ask again when it is needed,
+		// as something else may have made it by then.
+		t, err := f.holdTree(ctx, rootID, strings.Split(root, "/"), depthOne, treeRootMaxFiles)
+		var missing *missingPath
+		switch {
+		case errors.As(err, &missing):
+			f.listings.missing.Store(missing)
+			f.listings.forgetMissing()
+			return f, nil
+		case errors.Is(err, errNoTree):
+		case hasStatus(err, http.StatusForbidden):
+			// It may be there even if it can't be listed
+		case err != nil:
+			return nil, err
+		case t.isFile():
+			// Make the Fs of the folder it is in
+			newRoot, leaf := dircache.SplitPath(root)
+			f.root = newRoot
+			f.dirCache = dircache.New(newRoot, rootID, f)
+			if err := f.dirCache.FindRoot(ctx, false); err != nil {
+				return nil, err
+			}
+			dirID, _ := f.dirCache.Get("")
+			f.listings.noteFile(dirID, leaf, t.file(0))
+			return f, fs.ErrorIsFile
+		}
+	}
 
 	// Find the current root
 	err = f.dirCache.FindRoot(ctx, false)
@@ -273,25 +529,30 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 
 // List the objects and directories in dir into entries
 func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err error) {
-	directoryID, err := f.dirCache.FindDir(ctx, dir, false)
-	if err != nil {
-		return nil, err
-	}
+	err = f.again(func() error {
+		since := f.listings.flushed.Load()
+		listing, err := f.findListing(ctx, dir)
+		if err != nil {
+			return err
+		}
+		entries = f.entries(ctx, dir, listing, since)
+		return nil
+	})
+	return entries, err
+}
 
-	listing, err := f.listFilesAndFolders(ctx, directoryID)
-	if err != nil {
-		return nil, err
-	}
-
+// entries turns the listing of dir into entries. since is what
+// listings.flushed was before it was asked for.
+func (f *Fs) entries(ctx context.Context, dir string, listing *api.ListResponse, since int64) (entries fs.DirEntries) {
 	for _, folder := range listing.Folders {
 		folderName := f.opt.Enc.ToStandardName(folder.Name)
 		fullPath := getRemote(dir, folderName)
 		modTime := time.Unix(int64(folder.CreatedAt), 0)
 		d := fs.NewDir(fullPath, modTime).SetID(folder.ID)
 		entries = append(entries, d)
-		f.dirCache.Put(fullPath, folder.ID)
+		f.putDir(fullPath, folder.ID, since)
 	}
-
+	objects := make([]*Object, 0, len(listing.Files))
 	for _, file := range listing.Files {
 		fileName := f.opt.Enc.ToStandardName(file.Name)
 		remote := getRemote(dir, fileName)
@@ -301,83 +562,132 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			file:   file,
 		}
 		entries = append(entries, o)
+		objects = append(objects, o)
 	}
-
-	return entries, nil
+	f.ahead.note(ctx, dir, objects)
+	return entries
 }
 
 // NewObject finds the Object at remote
 func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
-	leaf, directoryID, err := f.dirCache.FindPath(ctx, remote, false)
-	if err != nil {
-		if err == fs.ErrorDirNotFound {
-			return nil, fs.ErrorObjectNotFound
-		}
-		return nil, err
-	}
-
-	listing, err := f.listFilesAndFolders(ctx, directoryID)
+	var file api.FileItem
+	err := f.again(func() (err error) {
+		file, err = f.findFile(ctx, remote)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	for _, file := range listing.Files {
-		if f.opt.Enc.ToStandardName(file.Name) == leaf {
-			return &Object{
-				fs:     f,
-				remote: remote,
-				file:   file,
-			}, nil
-		}
-	}
-
-	return nil, fs.ErrorObjectNotFound
-}
-
-// Put uploads a new file
-func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
-	existingObj, err := f.NewObject(ctx, src.Remote())
-	switch err {
-	case nil:
-		return existingObj, existingObj.Update(ctx, in, src, options...)
-	case fs.ErrorObjectNotFound:
-		return f.put(ctx, in, src, options...)
-	default:
-		return nil, err
-	}
-}
-
-// put uploads src as a new file
-func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
-	remote := src.Remote()
-
-	_, directoryID, err := f.dirCache.FindPath(ctx, remote, true)
-	if err != nil {
-		return nil, err
-	}
-
-	modTime := src.ModTime(ctx)
-	resp, err := f.uploadFile(ctx, in, remote, src.Size(), modTime, fs.MimeType(ctx, src), directoryID, nil)
-	if err != nil {
-		return nil, err
-	}
-
 	return &Object{
 		fs:     f,
 		remote: remote,
-		file:   fileFromUpload(resp, modTime),
+		file:   file,
 	}, nil
 }
 
+// again calls fn, and once more if something that it went by isn't there.
+//
+// That comes from a directory cache which is out of date. There may be another
+// folder in place of the one it has the ID of by now, so everything is found
+// again before that. If that doesn't help then the error is not that the
+// directory wasn't found, as that is taken for an empty one.
+func (f *Fs) again(fn func() error) error {
+	err := fn()
+	if hasStatus(err, http.StatusNotFound) {
+		f.flushDir("")
+		err = fn()
+	}
+	return err
+}
+
+// flushDir has the folder dir and what is in it found again, and the root too
+// if dir is ""
+func (f *Fs) flushDir(dir string) {
+	f.rootMu.Lock()
+	defer f.rootMu.Unlock()
+	// In this order, see putDir
+	f.listings.forget()
+	f.dirCache.FlushDir(dir)
+}
+
+// Put uploads a new file
+//
+// No existence check first: the server makes an upload whose
+// (workspace, folder, name) is already taken a new VERSION of that file
+// and answers with the same file id (see NewFs), so uploading straight away
+// behaves exactly as Update would, without listing the folder for every
+// file. rclone's callers (operations.Copy, sync) have already looked the
+// destination up and call Update themselves when it exists.
+func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	return f.put(ctx, in, src.Size(), src, options...)
+}
+
+// PutStream uploads a new file of unknown size
+//
+// rclone can't try again with it. So if the folder isn't there any more, that
+// is found again before the file is read, or while all of it is in memory.
+func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (o fs.Object, err error) {
+	hold := max(min(f.uploadCutoff(ctx), int64(streamStart)), 0)
+	if fs.GetConfig(ctx).MaxBufferMemory > 0 {
+		hold = 0 // the parts may need all of it
+	}
+	var start bytes.Buffer
+	size, err := io.CopyN(&start, in, hold+1)
+	if err == io.EOF {
+		err = f.again(func() (err error) {
+			o, err = f.put(ctx, bytes.NewReader(start.Bytes()), size, src, options...)
+			return err
+		})
+		return o, err
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to read file: %w", err)
+	}
+	w, err := multipart.UploadMultipart(ctx, src, io.MultiReader(&start, in), multipart.UploadMultipartOptions{Open: opener{f}, OpenOptions: options})
+	if err != nil {
+		return nil, err
+	}
+	chunks := w.(*chunkWriter)
+	return chunks.to.object(chunks.uploaded), nil
+}
+
+// put uploads size bytes of in as a new file, which is src
+func (f *Fs) put(ctx context.Context, in io.Reader, size int64, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	to, err := f.newTarget(ctx, src, src.Remote(), options)
+	if err != nil {
+		return nil, err
+	}
+	defer f.listings.wrote(to.dirID)
+	if to.fileID, err = f.otherSpelling(ctx, to); err != nil {
+		return nil, f.retryIfGone(err)
+	}
+	resp, err := f.uploadFile(ctx, in, size, src, to)
+	if err != nil {
+		return nil, f.retryIfGone(err)
+	}
+	return to.object(resp), nil
+}
+
+// retryIfGone has the upload that failed with err tried again if the folder, or
+// the file to replace, isn't there any more
+func (f *Fs) retryIfGone(err error) error {
+	if hasStatus(err, http.StatusNotFound) {
+		f.flushDir("")
+		return fserrors.RetryError(err)
+	}
+	return err
+}
+
 // fileFromUpload builds the FileItem for the object an upload just created.
-// The single-shot upload response omits updated_at, so the modification time
-// is taken from what was sent (modTime) rather than defaulting to the create
-// time - it is the time the server stored via the source-mtime header. The
-// SHA-256 comes straight from the response (empty for a multipart upload).
-func fileFromUpload(resp *api.UploadCompleteResponse, modTime time.Time) api.FileItem {
-	updatedAt := resp.File.CreatedAt
-	if !modTime.IsZero() {
-		updatedAt = float64(modTime.Unix())
+// The response has the time of the upload only, so the times are taken from
+// what was sent, which is what the server stored. The SHA-256 comes straight
+// from the response (empty for a multipart upload, see Object.Hash).
+func fileFromUpload(resp *api.UploadCompleteResponse, times fileTimes) api.FileItem {
+	createdAt, updatedAt := resp.File.CreatedAt, resp.File.CreatedAt
+	if !times.modified.IsZero() {
+		updatedAt = float64(times.modified.Unix())
+	}
+	if !times.created.IsZero() {
+		createdAt = float64(times.created.Unix())
 	}
 	return api.FileItem{
 		ID:          resp.File.ID,
@@ -386,7 +696,7 @@ func fileFromUpload(resp *api.UploadCompleteResponse, modTime time.Time) api.Fil
 		MimeType:    resp.File.MimeType,
 		Extension:   resp.File.Extension,
 		Region:      resp.File.Region,
-		CreatedAt:   resp.File.CreatedAt,
+		CreatedAt:   createdAt,
 		UpdatedAt:   updatedAt,
 		ContentHash: resp.File.ContentHash,
 	}
@@ -394,26 +704,44 @@ func fileFromUpload(resp *api.UploadCompleteResponse, modTime time.Time) api.Fil
 
 // Mkdir makes the directory (container, bucket)
 func (f *Fs) Mkdir(ctx context.Context, dir string) error {
-	_, err := f.dirCache.FindDir(ctx, dir, true)
+	if dir != "" {
+		// It may be gone, and asking for it takes as long as making it
+		f.dirCache.FlushDir(dir)
+	}
+	_, err := f.ensureDir(ctx, dir)
 	return err
 }
 
 // Rmdir removes the directory (container, bucket) if empty
 func (f *Fs) Rmdir(ctx context.Context, dir string) error {
-	directoryID, err := f.dirCache.FindDir(ctx, dir, false)
-	if err != nil {
-		return err
-	}
-
 	// The server checks emptiness itself (?if_empty=1) and answers
 	// fs.ErrorDirectoryNotEmpty's 409 without a separate listing call.
-	err = f.removeFolder(ctx, directoryID, true)
-	if err != nil {
-		return err
-	}
+	return f.removeDir(ctx, dir, true)
+}
 
-	f.dirCache.FlushDir(dir)
-	return nil
+// removeDir removes the folder dir, if it is empty or with all that is in it
+func (f *Fs) removeDir(ctx context.Context, dir string, ifEmpty bool) error {
+	return f.again(func() error {
+		directoryID, err := f.dirCache.FindDir(ctx, dir, false)
+		if err != nil {
+			return err
+		}
+		if directoryID == rootID {
+			return errors.New("can't purge root directory")
+		}
+		err = f.removeFolder(ctx, directoryID, ifEmpty)
+		if err != fs.ErrorDirectoryNotEmpty {
+			f.flushDir(dir)
+		}
+		return err
+	})
+}
+
+// hasTimes returns whether the object was created at the time to store it
+// with, which can only be set by uploading it, and modified at that
+func (o *Object) hasTimes(ctx context.Context, times fileTimes) (created, modified bool) {
+	created = times.created.IsZero() || times.created.Unix() == int64(o.file.CreatedAt)
+	return created, times.modified.Unix() == o.ModTime(ctx).Unix()
 }
 
 // Move src to this remote using server-side move operations
@@ -423,37 +751,47 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		fs.Debugf(src, "Can't move - not same remote type")
 		return nil, fs.ErrorCantMove
 	}
-
-	srcLeaf := f.opt.Enc.ToStandardName(srcObj.file.Name)
-	_, srcDirID, err := srcObj.fs.dirCache.FindPath(ctx, srcObj.remote, false)
+	times, err := f.timesOf(ctx, src, fs.MetadataAsOpenOptions(ctx))
 	if err != nil {
 		return nil, err
 	}
-
-	// Find destination directory
-	dstLeaf, dstDirID, err := f.dirCache.FindPath(ctx, remote, true)
-	if err != nil {
+	created, modified := srcObj.hasTimes(ctx, times)
+	if created && !modified {
+		// Before the move, as src has to be there if this can't be done
+		err = srcObj.SetModTime(ctx, times.modified)
+	}
+	if !created || err == fs.ErrorCantSetModTime {
+		fs.Debugf(src, "Can't move - can't set metadata")
+		return nil, fs.ErrorCantMove
+	} else if err != nil {
 		return nil, err
 	}
 
-	needsMove := srcDirID != dstDirID
-	needsRename := srcLeaf != dstLeaf
-
-	// Moving and renaming in the same request (rather than a moveFile call
-	// followed by a separate renameFile call) matters when both are needed:
-	// a two-step move-then-rename can transiently place the file's CURRENT
-	// name into a destination folder that already holds an unrelated file
-	// with that name, even though the FINAL name is free - the server only
-	// allows one active name per folder, so that intermediate state 409s.
-	if needsMove || needsRename {
-		newName := ""
-		if needsRename {
-			newName = f.opt.Enc.FromStandardName(dstLeaf)
-		}
-		err = f.moveFile(ctx, srcObj.file.ID, dstDirID, newName)
+	dstDir, dstLeaf := dircache.SplitPath(remote)
+	dstName, err := f.encodeName(dstLeaf)
+	if err != nil {
+		return nil, err
+	}
+	// Moving and renaming in the same request matters when both are needed: a
+	// two-step move-then-rename can transiently place the file's CURRENT name
+	// into a destination folder that already holds an unrelated file with that
+	// name, even though the FINAL name is free - the server only allows one
+	// active name per folder, so that intermediate state 409s.
+	newName := ""
+	if dstName != srcObj.file.Name {
+		newName = dstName
+	}
+	err = f.again(func() error {
+		dstDirID, err := f.makeDir(ctx, dstDir)
 		if err != nil {
-			return nil, err
+			return err
 		}
+		defer srcObj.wrote()
+		defer f.listings.wrote(dstDirID)
+		return f.moveFile(ctx, srcObj.file.ID, dstDirID, newName)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	// Return new object. file.Name must reflect the destination leaf, not
@@ -463,7 +801,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	// second move see srcLeaf == dstLeaf and skip the rename entirely,
 	// silently leaving the object under the wrong name.
 	newFile := srcObj.file
-	newFile.Name = f.opt.Enc.FromStandardName(dstLeaf)
+	newFile.Name = dstName
 	return &Object{
 		fs:     f,
 		remote: remote,
@@ -478,102 +816,76 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		fs.Debugf(srcFs, "Can't move directory - not same remote type")
 		return fs.ErrorCantDirMove
 	}
-
-	srcID, srcDirectoryID, _, dstDirectoryID, dstLeaf, err := f.dirCache.DirMove(ctx, srcFs.dirCache, srcFs.root, srcRemote, f.root, dstRemote)
-	if err != nil {
+	return f.again(func() error {
+		srcID, _, srcLeaf, dstDirectoryID, dstLeaf, err := f.dirCache.DirMove(ctx, srcFs.dirCache, srcFs.root, srcRemote, f.root, dstRemote)
+		if err != nil {
+			return err
+		}
+		// The new name goes in the same request, as for files in move
+		newName := ""
+		if srcLeaf != dstLeaf {
+			if newName, err = f.encodeName(dstLeaf); err != nil {
+				return err
+			}
+		}
+		defer f.listings.forget()
+		err = f.moveFolder(ctx, srcID, dstDirectoryID, newName)
+		if hasStatus(err, http.StatusNotFound) {
+			srcFs.flushDir("") // again only does that for f
+		} else {
+			srcFs.flushDir(srcRemote)
+		}
 		return err
-	}
-
-	srcLeaf := srcRemote
-	if idx := strings.LastIndex(srcRemote, "/"); idx >= 0 {
-		srcLeaf = srcRemote[idx+1:]
-	}
-	needsRename := srcLeaf != dstLeaf
-	newName := ""
-	if needsRename {
-		newName = f.opt.Enc.FromStandardName(dstLeaf)
-	}
-
-	// Move folder to new parent only if parent changed. The new name goes
-	// in the same request, as for files in Move: a move followed by a
-	// separate rename can collide with an unrelated folder sharing the
-	// CURRENT name in the destination even though the final name is free.
-	if srcDirectoryID != dstDirectoryID {
-		renamed, err := f.moveFolder(ctx, srcID, dstDirectoryID, newName)
-		if err != nil {
-			return fmt.Errorf("couldn't move directory: %w", err)
-		}
-		if renamed {
-			needsRename = false
-		}
-	}
-
-	if needsRename {
-		err = f.renameFolder(ctx, srcID, newName)
-		if err != nil {
-			return fmt.Errorf("couldn't rename directory: %w", err)
-		}
-	}
-
-	srcFs.dirCache.FlushDir(srcRemote)
-	return nil
+	})
 }
 
 // Copy src to this remote using server-side copy operations
-func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (dst fs.Object, err error) {
 	srcObj, ok := src.(*Object)
 	if !ok {
 		fs.Debugf(src, "Can't copy - not same remote type")
 		return nil, fs.ErrorCantCopy
 	}
-
-	dstLeaf, dstDirID, err := f.dirCache.FindPath(ctx, remote, true)
+	times, err := f.timesOf(ctx, src, fs.MetadataAsOpenOptions(ctx))
 	if err != nil {
 		return nil, err
 	}
+	if created, _ := srcObj.hasTimes(ctx, times); !created {
+		fs.Debugf(src, "Can't copy - can't set metadata")
+		return nil, fs.ErrorCantCopy
+	}
 
-	// The copy API creates a new row named after the source file when
-	// copying across folders, which collides with one already at the
-	// destination. Copy under a temporary name, then delete the old
-	// destination, then move the copy onto the name - so a copy that fails
-	// leaves the destination as it was. Deleting it up front lost it
-	// (prior art: backend/box).
-	existingObj, err := f.NewObject(ctx, remote)
-	switch err {
-	case nil:
-		tempRemote := remote + "-rclone-copy-" + random.String(8)
-		fs.Debugf(remote, "dst already exists, copying to temp name %v", tempRemote)
-		tempObj, err := f.Copy(ctx, src, tempRemote)
-		if err != nil {
-			return nil, err
-		}
-		fs.Debugf(tempRemote, "moving to real name %v", remote)
-		if err := existingObj.Remove(ctx); err != nil {
-			return nil, fmt.Errorf("couldn't remove existing destination file: %w", err)
-		}
-		return f.Move(ctx, tempObj, remote)
-	case fs.ErrorObjectNotFound:
-		// nothing at the destination, so copy straight onto the name
-	default:
+	dstDir, dstLeaf := dircache.SplitPath(remote)
+	dstName, err := f.encodeName(dstLeaf)
+	if err != nil {
 		return nil, err
 	}
-
-	dstName := f.opt.Enc.FromStandardName(dstLeaf)
-
-	resp, err := f.copyFile(ctx, srcObj.file.ID, dstDirID, dstName)
+	// The server doesn't replace a file with a copy
+	cleanup, err := operations.RemoveExisting(context.WithoutCancel(ctx), f, remote, "server side copy")
 	if err != nil {
-		return nil, fmt.Errorf("couldn't copy file: %w", err)
+		return nil, err
 	}
+	defer cleanup(&err)
 
-	// Servers that predate the name field ignore it and name the copy after
-	// the source, or "Copy of <original>" in the same folder. Rename to the
-	// requested destination name if it differs.
-	if resp.Name != dstName {
-		err = f.renameFile(ctx, resp.FileID, dstName)
+	var resp *api.CopyFileResponse
+	err = f.again(func() error {
+		dstDirID, err := f.makeDir(ctx, dstDir)
 		if err != nil {
-			return nil, fmt.Errorf("couldn't rename copied file: %w", err)
+			return err
 		}
-		resp.Name = dstName
+		defer f.listings.wrote(dstDirID)
+		resp, err = f.copyFile(ctx, srcObj.file.ID, dstDirID, dstName)
+		return err
+	})
+	if hasStatus(err, http.StatusConflict) {
+		// The name was free, so this may be the copy, with the answer lost
+		file, findErr := f.findFile(ctx, remote)
+		if findErr == nil && file.SizeBytes == srcObj.file.SizeBytes && file.ContentHash == srcObj.file.ContentHash && file.UpdatedAt == srcObj.file.UpdatedAt {
+			resp, err = &api.CopyFileResponse{FileID: file.ID, Name: file.Name}, nil
+		}
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	// A server-side copy is byte-identical to the source and the API
@@ -582,7 +894,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	// not the copy's wall-clock time. Reading "now" here made the object
 	// rclone holds in memory disagree with the one read back from the remote
 	// (its Fingerprint check compares the two exactly).
-	return &Object{
+	o := &Object{
 		fs:     f,
 		remote: remote,
 		file: api.FileItem{
@@ -596,28 +908,78 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 			UpdatedAt:   srcObj.file.UpdatedAt,
 			ContentHash: srcObj.file.ContentHash,
 		},
-	}, nil
+	}
+	if _, modified := o.hasTimes(ctx, times); modified {
+		return o, nil
+	}
+	err = o.SetModTime(ctx, times.modified)
+	if err == nil {
+		return o, nil
+	}
+	if removeErr := o.Remove(ctx); removeErr != nil {
+		fs.Debugf(o, "Failed to remove copy: %v", removeErr)
+	}
+	if err == fs.ErrorCantSetModTime {
+		fs.Debugf(srcObj, "Can't copy - can't set metadata")
+		return nil, fs.ErrorCantCopy
+	}
+	return nil, err
 }
 
 // Purge deletes all the files and the container
 func (f *Fs) Purge(ctx context.Context, dir string) error {
-	directoryID, err := f.dirCache.FindDir(ctx, dir, false)
+	return f.removeDir(ctx, dir, false)
+}
+
+// CleanUp empties the trash of the workspace, which has what was deleted with
+// other clients
+func (f *Fs) CleanUp(ctx context.Context) error {
+	// All of it first, as the pages move when files are deleted
+	trash, err := f.listFilesAndFolders(ctx, rootID, true)
 	if err != nil {
 		return err
 	}
-
-	// DELETE /api/folders/:id?permanent=1 recursively deletes all contents
-	err = f.removeFolder(ctx, directoryID, false)
-	if err != nil {
+	var (
+		g    errgroup.Group
+		errs = errcount.New()
+	)
+	g.SetLimit(max(fs.GetConfig(ctx).Checkers, 1))
+	purge := func(name string, remove func() error) {
+		g.Go(func() error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			err := remove()
+			switch {
+			case err == nil:
+			case hasStatus(err, http.StatusNotFound):
+				// gone with the folder it was in
+			case ctx.Err() != nil:
+				return ctx.Err()
+			default:
+				fs.Errorf(f, "Failed to delete %q from the trash: %v", name, err)
+				errs.Add(err)
+			}
+			return nil
+		})
+	}
+	for _, folder := range trash.Folders {
+		purge(folder.Name, func() error { return f.removeFolder(ctx, folder.ID, false) })
+	}
+	for _, file := range trash.Files {
+		purge(file.Name, func() error { return f.deleteFile(ctx, file.ID) })
+	}
+	if err := g.Wait(); err != nil {
 		return err
 	}
-
-	f.dirCache.FlushDir(dir)
-	return nil
+	return errs.Err("couldn't empty the trash")
 }
 
 // PublicLink generates a public link to the remote path
 func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, unlink bool) (string, error) {
+	if unlink {
+		return "", errors.New("can't remove links, use https://app.dosya.dev to do that")
+	}
 	o, err := f.NewObject(ctx, remote)
 	if err != nil {
 		return "", err
@@ -635,7 +997,7 @@ func (f *Fs) PublicLink(ctx context.Context, remote string, expire fs.Duration, 
 // DirCacheFlush resets the directory cache - used in testing as an
 // optional interface
 func (f *Fs) DirCacheFlush() {
-	f.dirCache.ResetRoot()
+	f.flushDir("")
 }
 
 // About gets quota information from the Fs
@@ -658,6 +1020,9 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 
 // String returns a description of the Object
 func (o *Object) String() string {
+	if o == nil {
+		return "<nil>"
+	}
 	return o.remote
 }
 
@@ -689,9 +1054,8 @@ func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
 	if t != hash.SHA256 {
 		return "", hash.ErrUnsupported
 	}
-	// May be "" - a multipart-uploaded object carries no server-side hash,
-	// which rclone treats as "hash unavailable for this object" (as it does
-	// for S3 multipart objects).
+	// This is "" for a file uploaded in parts a moment ago, as the server then
+	// computes it in the background
 	return o.file.ContentHash, nil
 }
 
@@ -700,42 +1064,101 @@ func (o *Object) Storable() bool {
 	return true
 }
 
-// SetModTime sets the metadata on the object to set the modification date
+// SetModTime sets the modification time of the file
 func (o *Object) SetModTime(ctx context.Context, t time.Time) error {
-	return fs.ErrorCantSetModTime
+	err := o.fs.setModified(ctx, o.file.ID, t)
+	if err != nil {
+		return err
+	}
+	o.wrote()
+	o.file.UpdatedAt = float64(t.Unix())
+	return nil
+}
+
+// Metadata returns metadata for an object
+//
+// It should return nil if there is no Metadata
+func (o *Object) Metadata(ctx context.Context) (metadata fs.Metadata, err error) {
+	metadata.Set("mtime", o.ModTime(ctx).Format(time.RFC3339Nano))
+	if o.file.CreatedAt > 0 {
+		// Listings have this if --metadata is set
+		metadata.Set("btime", time.Unix(int64(o.file.CreatedAt), 0).Format(time.RFC3339Nano))
+	}
+	if o.file.MimeType != "" {
+		metadata.Set("content-type", o.file.MimeType)
+	}
+	return metadata, nil
 }
 
 // Open opens the file for read
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
-	fs.FixRangeOption(options, o.file.SizeBytes)
-	return o.fs.downloadFile(ctx, o.file.ID, options)
+	size := o.file.SizeBytes
+	fs.FixRangeOption(options, size)
+	start, end, whole := int64(0), size, true
+	var others []fs.OpenOption
+	for _, option := range options {
+		switch x := option.(type) {
+		case *fs.HashesOption:
+		case *fs.RangeOption:
+			offset, limit := x.Decode(size)
+			start, whole = offset, false
+			if limit >= 0 {
+				end = min(offset+limit, size)
+			}
+		default:
+			others = append(others, option)
+		}
+	}
+	if start >= end {
+		return io.NopCloser(strings.NewReader("")), nil
+	}
+	return o.fs.ahead.newReader(ctx, o, start, end, whole, others)
 }
 
 // Update replaces the file content
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
-	// Find the directory ID for this file
-	_, directoryID, err := o.fs.dirCache.FindPath(ctx, o.remote, false)
+	to, err := o.fs.newTarget(ctx, src, o.remote, options)
 	if err != nil {
 		return err
 	}
+	defer o.fs.listings.wrote(to.dirID)
+	defer o.fs.ahead.changed(o)
+	o.fs.ahead.changed(o)
 
-	// Upload as new version of existing file
-	fileID := o.file.ID
-	modTime := src.ModTime(ctx)
-	resp, err := o.fs.uploadFile(ctx, in, o.remote, src.Size(), modTime, fs.MimeType(ctx, src), directoryID, &fileID)
+	// Upload as new version of existing file, unless that was gone the last
+	// time this was tried
+	if fileID := o.file.ID; fileID != "" {
+		to.fileID = &fileID
+	}
+	resp, err := o.fs.uploadFile(ctx, in, src.Size(), src, to)
 	if err != nil {
-		return err
+		if hasStatus(err, http.StatusNotFound) {
+			o.file.ID = ""
+		}
+		return o.fs.retryIfGone(err)
 	}
 
 	// Update object metadata
-	o.file = fileFromUpload(resp, modTime)
+	o.file = fileFromUpload(resp, to.times)
 
 	return nil
 }
 
 // Remove removes this object
 func (o *Object) Remove(ctx context.Context) error {
+	defer o.wrote()
+	o.fs.ahead.changed(o)
 	return o.fs.deleteFile(ctx, o.file.ID)
+}
+
+// wrote drops the listings the object is in
+func (o *Object) wrote() {
+	dir, _ := dircache.SplitPath(o.remote)
+	if directoryID, ok := o.fs.dirCache.Get(dir); ok {
+		o.fs.listings.wrote(directoryID)
+	} else {
+		o.fs.listings.forget()
+	}
 }
 
 // MimeType of an Object if known, "" otherwise
@@ -758,15 +1181,20 @@ func getRemote(dir, fileName string) string {
 // Check the interfaces are satisfied
 var (
 	_ fs.Fs              = (*Fs)(nil)
+	_ fs.PutStreamer     = (*Fs)(nil)
 	_ fs.Mover           = (*Fs)(nil)
 	_ fs.DirMover        = (*Fs)(nil)
 	_ fs.Copier          = (*Fs)(nil)
 	_ fs.Purger          = (*Fs)(nil)
+	_ fs.CleanUpper      = (*Fs)(nil)
 	_ fs.PublicLinker    = (*Fs)(nil)
 	_ fs.Abouter         = (*Fs)(nil)
 	_ fs.DirCacheFlusher = (*Fs)(nil)
+	_ fs.ListRer         = (*Fs)(nil)
+	_ fs.OpenChunkWriter = (*Fs)(nil)
 	_ dircache.DirCacher = (*Fs)(nil)
 	_ fs.Object          = (*Object)(nil)
 	_ fs.MimeTyper       = (*Object)(nil)
+	_ fs.Metadataer      = (*Object)(nil)
 	_ fs.IDer            = (*Object)(nil)
 )

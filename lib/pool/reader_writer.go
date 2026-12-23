@@ -281,7 +281,11 @@ func (rw *RW) ReadFrom(r io.Reader) (n int64, err error) {
 		nn   int
 		page []byte
 	)
+	limited, _ := r.(*io.LimitedReader)
 	for err == nil {
+		if limited != nil && limited.N <= 0 {
+			break // finding EOF would need another page, which may not be reserved
+		}
 		page, err = rw.writePage()
 		if err != nil {
 			return n, err
