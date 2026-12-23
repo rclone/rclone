@@ -2,7 +2,7 @@ backend: dosya
 name: dosya.dev
 tier: Tier 1
 maintainers: External
-features_score: 5
+features_score: 6
 integration_tests: Passing
 data_integrity: Hash
 performance: Medium
@@ -23,6 +23,7 @@ features:
 - OpenChunkWriter
 - PublicLink
 - Purge
+- PutStream
 - ReadMimeType
 hashes:
 - sha256

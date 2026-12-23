@@ -2,16 +2,20 @@ package dosya
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/lib/multipart"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +28,19 @@ const partRoute = "PUT /api/upload/{id}/part/{part}"
 func copyInChunks(ctx context.Context, f *Fs, remote, content string) error {
 	src := upload(remote, content)
 	_, err := multipart.UploadMultipart(ctx, src, strings.NewReader(content), multipart.UploadMultipartOptions{Open: f})
+	return err
+}
+
+// stream uploads a file without telling its size
+func stream(ctx context.Context, f *Fs, remote, content string) error {
+	if f.opt.UploadCutoff > 0 {
+		f.opt.UploadCutoff = 3
+	}
+	src := object.NewStaticObjectInfo(remote, time.Unix(1650000000, 0), -1, true, nil, nil)
+	o, err := f.PutStream(ctx, strings.NewReader(content), src)
+	if err == nil && o.Size() != int64(len(content)) {
+		err = fmt.Errorf("size is %d", o.Size())
+	}
 	return err
 }
 
@@ -59,6 +76,7 @@ func TestUploadInParts(t *testing.T) {
 			return err
 		},
 		"OpenChunkWriter": func(f *Fs, content string) error { return copyInChunks(ctx, f, "dir/file", content) },
+		"PutStream":       func(f *Fs, content string) error { return stream(ctx, f, "dir/file", content) },
 	} {
 		for _, size := range []int{1, 4, 5, 6, 10, 36} {
 			t.Run(fmt.Sprint(name, size), func(t *testing.T) {
@@ -198,4 +216,23 @@ func TestUploadOtherSpelling(t *testing.T) {
 	require.NoError(t, copyInChunks(ctx, f, "it's", "newer"))
 	require.NoError(t, copyInChunks(ctx, f, "isn't", "another"))
 	assert.Equal(t, map[string]string{"it's": "newer", "isn＇t": "another"}, s.contents())
+}
+
+func TestPutStreamRequests(t *testing.T) {
+	ctx := context.Background()
+	s := newFakeServer(t)
+	f := s.mustFs("")
+	for _, content := range []string{"", "abc"} {
+		require.NoError(t, stream(ctx, f, "file", content))
+		assert.Equal(t, []string{"PUT /api/upload/file"}, s.requests())
+		assert.Equal(t, map[string]string{"file": content}, s.contents())
+	}
+
+	broken := errors.New("broken")
+	src := object.NewStaticObjectInfo("other", time.Now(), -1, true, nil, nil)
+	_, err := f.PutStream(ctx, io.MultiReader(strings.NewReader("0123456789"), iotest.ErrReader(broken)), src)
+	require.ErrorIs(t, err, broken)
+	assert.False(t, slices.Contains(s.requests(), "POST /api/upload/{id}/complete"))
+	assert.Equal(t, map[string]string{"file": "abc"}, s.contents())
+	assert.Empty(t, s.uploads)
 }

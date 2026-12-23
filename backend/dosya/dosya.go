@@ -2,6 +2,7 @@
 package dosya
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/lib/dircache"
 	"github.com/rclone/rclone/lib/encoder"
+	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/rest"
 	"golang.org/x/sync/singleflight"
@@ -83,7 +85,8 @@ Files up to this size are uploaded in a single request, which is quicker
 for small files. They are held in memory while they are uploaded, so that
 the request can be retried.
 
-The maximum is 50 MiB and larger values are treated as that.`,
+The maximum is 50 MiB and larger values are treated as that. For files of
+unknown size it is 10 MiB.`,
 			Default:  defaultUploadCutoff,
 			Advanced: true,
 		}, {
@@ -546,11 +549,39 @@ func (f *Fs) flushDir(dir string) {
 // file. rclone's callers (operations.Copy, sync) have already looked the
 // destination up and call Update themselves when it exists.
 func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
-	return f.put(ctx, in, src, options...)
+	return f.put(ctx, in, src.Size(), src, options...)
 }
 
-// put uploads src as a new file
-func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+// PutStream uploads a new file of unknown size
+//
+// rclone can't try again with it. So if the folder isn't there any more, that
+// is found again before the file is read, or while all of it is in memory.
+func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (o fs.Object, err error) {
+	hold := max(min(f.uploadCutoff(ctx), int64(streamStart)), 0)
+	if fs.GetConfig(ctx).MaxBufferMemory > 0 {
+		hold = 0 // the parts may need all of it
+	}
+	var start bytes.Buffer
+	size, err := io.CopyN(&start, in, hold+1)
+	if err == io.EOF {
+		err = f.again(func() (err error) {
+			o, err = f.put(ctx, bytes.NewReader(start.Bytes()), size, src, options...)
+			return err
+		})
+		return o, err
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to read file: %w", err)
+	}
+	w, err := multipart.UploadMultipart(ctx, src, io.MultiReader(&start, in), multipart.UploadMultipartOptions{Open: opener{f}, OpenOptions: options})
+	if err != nil {
+		return nil, err
+	}
+	chunks := w.(*chunkWriter)
+	return chunks.to.object(chunks.uploaded), nil
+}
+
+// put uploads size bytes of in as a new file, which is src
+func (f *Fs) put(ctx context.Context, in io.Reader, size int64, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
 	to, err := f.newTarget(ctx, src, src.Remote())
 	if err != nil {
 		return nil, err
@@ -559,7 +590,7 @@ func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 	if to.fileID, err = f.otherSpelling(ctx, to); err != nil {
 		return nil, f.retryIfGone(err)
 	}
-	resp, err := f.uploadFile(ctx, in, src, to)
+	resp, err := f.uploadFile(ctx, in, size, src, to)
 	if err != nil {
 		return nil, f.retryIfGone(err)
 	}
@@ -897,7 +928,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	if fileID := o.file.ID; fileID != "" {
 		to.fileID = &fileID
 	}
-	resp, err := o.fs.uploadFile(ctx, in, src, to)
+	resp, err := o.fs.uploadFile(ctx, in, src.Size(), src, to)
 	if err != nil {
 		if hasStatus(err, http.StatusNotFound) {
 			o.file.ID = ""
@@ -947,6 +978,7 @@ func getRemote(dir, fileName string) string {
 // Check the interfaces are satisfied
 var (
 	_ fs.Fs              = (*Fs)(nil)
+	_ fs.PutStreamer     = (*Fs)(nil)
 	_ fs.Mover           = (*Fs)(nil)
 	_ fs.DirMover        = (*Fs)(nil)
 	_ fs.Copier          = (*Fs)(nil)

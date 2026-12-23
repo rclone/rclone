@@ -57,7 +57,7 @@ func newFakeFs(rt http.RoundTripper) *Fs {
 func uploadTo(f *Fs, content string, size int64) (*api.UploadCompleteResponse, error) {
 	src := object.NewStaticObjectInfo("file.txt", time.Time{}, size, true, nil, nil)
 	to := target{f: f, dirID: rootID, remote: "file.txt"}
-	return f.uploadFile(context.Background(), strings.NewReader(content), src, to)
+	return f.uploadFile(context.Background(), strings.NewReader(content), size, src, to)
 }
 
 // fakeUploadServer records what an upload sends and lets a test inject

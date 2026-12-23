@@ -527,13 +527,24 @@ func (f *Fs) downloadFile(ctx context.Context, fileID string, options []fs.OpenO
 	return resp.Body, nil
 }
 
-// uploadPart uploads in as one part of a multipart upload
-func (f *Fs) uploadPart(ctx context.Context, in io.ReadSeeker, size int64, sessionID string, partNumber int) error {
+// totalParts returns the parameters to tell the server the number of parts of
+// a file of unknown size, or none if that is 0
+func totalParts(total int) url.Values {
+	if total == 0 {
+		return nil
+	}
+	return url.Values{"total_parts": {strconv.Itoa(total)}}
+}
+
+// uploadPart uploads in as one part of a multipart upload. total is the number
+// of parts if the server doesn't know it yet and this is the last one.
+func (f *Fs) uploadPart(ctx context.Context, in io.ReadSeeker, size int64, sessionID string, partNumber, total int) error {
 	hasher := md5.New()
 	var hashed *readers.CountingReader
 	opts := rest.Opts{
 		Method:        "PUT",
 		Path:          "/api/upload/" + sessionID + "/part/" + strconv.Itoa(partNumber),
+		Parameters:    totalParts(total),
 		ContentLength: &size,
 		ContentType:   "application/octet-stream",
 	}
@@ -575,11 +586,13 @@ func (f *Fs) uploadPart(ctx context.Context, in io.ReadSeeker, size int64, sessi
 	return nil
 }
 
-// completeUpload finalizes a multipart upload
-func (f *Fs) completeUpload(ctx context.Context, sessionID string, modTime time.Time) (*api.UploadCompleteResponse, error) {
+// completeUpload finalizes a multipart upload. total is the number of parts if
+// the server may not know it yet.
+func (f *Fs) completeUpload(ctx context.Context, sessionID string, total int, modTime time.Time) (*api.UploadCompleteResponse, error) {
 	opts := rest.Opts{
 		Method:       "POST",
 		Path:         "/api/upload/" + sessionID + "/complete",
+		Parameters:   totalParts(total),
 		ExtraHeaders: modTimeHeaders(modTime),
 	}
 
@@ -620,7 +633,8 @@ func (f *Fs) waitForUploadSlot(ctx context.Context, fileName string, call func()
 	}
 }
 
-// initUpload initializes a new upload session in parts
+// initUpload initializes a new upload session in parts. size is -1 if it isn't
+// known.
 func (f *Fs) initUpload(ctx context.Context, size int64, mimeType string, to target) (*api.UploadInitResponse, error) {
 	name, err := to.name()
 	if err != nil {
@@ -629,10 +643,11 @@ func (f *Fs) initUpload(ctx context.Context, size int64, mimeType string, to tar
 	request := api.UploadInitRequest{
 		WorkspaceID:    f.opt.WorkspaceID,
 		FileName:       name,
-		FileSize:       size,
+		FileSize:       max(size, 0),
 		MimeType:       mimeType,
 		FileID:         to.fileID,
 		ForceMultipart: true,
+		SizeUnknown:    size < 0,
 	}
 	if to.dirID != rootID {
 		request.FolderID = &to.dirID
@@ -665,6 +680,10 @@ const (
 	clientSHA256Header  = "x-dosya-sha256"
 	oneShotServerMax    = 50 * 1024 * 1024 // most bytes it takes
 	defaultUploadCutoff = fs.SizeSuffix(oneShotServerMax)
+
+	// How much of a file of unknown size is read to see whether one request is
+	// enough for it
+	streamStart = 10 * fs.Mebi
 )
 
 // uploadCutoff is the configured cutoff, clamped to what the server takes and

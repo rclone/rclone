@@ -227,6 +227,7 @@ func TestListWhatWasWritten(t *testing.T) {
 		"Move":       func(f *Fs, o fs.Object) error { _, err := f.Move(ctx, o, "d/moved"); return err },
 		"Copy":       func(f *Fs, o fs.Object) error { _, err := f.Copy(ctx, o, "d/copied"); return err },
 		"PutInParts": func(f *Fs, o fs.Object) error { return copyInChunks(ctx, f, "c/new", "content") },
+		"PutStream":  func(f *Fs, o fs.Object) error { return stream(ctx, f, "c/new", "content") },
 	} {
 		for when, list := range map[string]func(s *fakeServer, f *Fs, write func()){
 			"AfterTree": func(s *fakeServer, f *Fs, write func()) {
@@ -340,6 +341,14 @@ func TestReplacedFolder(t *testing.T) {
 		"PutInParts": {
 			do:   func(t *testing.T, f *Fs, src fs.Object) error { return copyInChunks(ctx, f, "dir/dst", "content") },
 			want: map[string]string{"src": "source", "root/dir/file": "new", "root/dir/dst": "content"},
+		},
+		"PutStream": {
+			do:   func(t *testing.T, f *Fs, src fs.Object) error { return stream(ctx, f, "dir/dst", "content") },
+			want: map[string]string{"src": "source", "root/dir/file": "new", "root/dir/dst": "content"},
+		},
+		"PutStreamSmall": {
+			do:   func(t *testing.T, f *Fs, src fs.Object) error { return stream(ctx, f, "dir/dst", "x") },
+			want: map[string]string{"src": "source", "root/dir/file": "new", "root/dir/dst": "x"},
 		},
 	} {
 		for _, replaced := range []string{"root/dir", "root"} {

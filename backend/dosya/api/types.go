@@ -130,6 +130,8 @@ type UploadInitRequest struct {
 	FileID      *string `json:"file_id,omitempty"`
 	// Upload in parts even if the file is small
 	ForceMultipart bool `json:"force_multipart,omitempty"`
+	// FileSize isn't known, so the number of parts will be told later
+	SizeUnknown bool `json:"size_unknown,omitempty"`
 }
 
 // UploadInitResponse is the response from POST /api/upload/init
@@ -145,7 +147,7 @@ type UploadInitResponse struct {
 	Region      string `json:"region"`
 	Resumable   *struct {
 		PartSize      int64  `json:"part_size"`
-		TotalParts    int    `json:"total_parts"`
+		TotalParts    int    `json:"total_parts"` // 0 if the size is unknown
 		PartUploadURL string `json:"part_upload_url"`
 		CompleteURL   string `json:"complete_url"`
 		StatusURL     string `json:"status_url"`

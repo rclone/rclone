@@ -548,7 +548,10 @@ func (s *fakeServer) initUpload(r *http.Request) (int, any) {
 	}
 	id := s.newID("upl")
 	s.uploads[id] = upload
-	upload.parts, upload.total = map[int]string{}, int((upload.FileSize+fakePartSize-1)/fakePartSize)
+	upload.parts = map[int]string{}
+	if !upload.SizeUnknown {
+		upload.total = int((upload.FileSize + fakePartSize - 1) / fakePartSize)
+	}
 	return http.StatusCreated, map[string]any{"ok": true, "session_id": id, "resumable": map[string]any{
 		"part_size": fakePartSize, "total_parts": upload.total, "parallel_parts": s.parallel,
 	}}
@@ -568,6 +571,19 @@ func (s *fakeServer) uploadFile(r *http.Request) (int, any) {
 	return s.uploaded(r, q.Get("folder_id"), q.Get("file_name"), fileID, string(content))
 }
 
+// settle takes the number of parts of an upload of unknown size from a request,
+// and returns whether that can be
+func (u *fakeUpload) settle(r *http.Request) bool {
+	total, err := strconv.Atoi(r.URL.Query().Get("total_parts"))
+	if err != nil {
+		return true
+	}
+	if u.total == 0 {
+		u.total = total
+	}
+	return u.total == total
+}
+
 func (s *fakeServer) uploadPart(r *http.Request) (int, any) {
 	upload := s.uploads[r.PathValue("id")]
 	n, _ := strconv.Atoi(r.PathValue("part"))
@@ -575,7 +591,7 @@ func (s *fakeServer) uploadPart(r *http.Request) (int, any) {
 	if upload == nil || err != nil {
 		return refuse(http.StatusNotFound, "Upload session not found")
 	}
-	if n > upload.total || len(content) > fakePartSize || (len(content) < fakePartSize && n != upload.total) {
+	if !upload.settle(r) || (upload.total > 0 && n > upload.total) || len(content) > fakePartSize || (len(content) < fakePartSize && n != upload.total) {
 		return refuse(http.StatusBadRequest, "Wrong size or number")
 	}
 	upload.parts[n] = string(content)
@@ -591,7 +607,7 @@ func (s *fakeServer) completeUpload(r *http.Request) (int, any) {
 	for n := range len(upload.parts) {
 		content += upload.parts[n+1]
 	}
-	if len(upload.parts) != upload.total || int64(len(content)) != upload.FileSize {
+	if !upload.settle(r) || len(upload.parts) != upload.total || (!upload.SizeUnknown && int64(len(content)) != upload.FileSize) {
 		return refuse(http.StatusBadRequest, "Parts are missing")
 	}
 	return s.uploaded(r, idOf(upload.FolderID), upload.FileName, upload.FileID, content)

@@ -279,8 +279,8 @@ Properties:
 
 dosya.dev only supports filenames up to 255 characters in length.
 
-Upload requires knowing the file size in advance, so streaming
-uploads of unknown-size files are not supported.
+A file can be up to 312.5 GiB, or up to 97.6 GiB if its size isn't known when
+the upload starts, as with [rclone rcat](/commands/rclone_rcat/).
 
 Each workspace limits the number of uploads a user can have in flight
 at once (20 by default, configurable in the workspace settings). When
