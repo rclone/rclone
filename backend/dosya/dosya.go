@@ -724,6 +724,13 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (dst fs.Obj
 		resp, err = f.copyFile(ctx, srcObj.file.ID, dstDirID, dstName)
 		return err
 	})
+	if hasStatus(err, http.StatusConflict) {
+		// The name was free, so this may be the copy, with the answer lost
+		file, findErr := f.findFile(ctx, remote)
+		if findErr == nil && file.SizeBytes == srcObj.file.SizeBytes && file.ContentHash == srcObj.file.ContentHash && file.UpdatedAt == srcObj.file.UpdatedAt {
+			resp, err = &api.CopyFileResponse{FileID: file.ID, Name: file.Name}, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

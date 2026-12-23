@@ -279,6 +279,7 @@ func (f *Fs) removeFolder(ctx context.Context, folderID string, ifEmpty bool) er
 		ExtraHeaders: f.byIDHeaders(),
 	}
 
+	tries := 0
 	for pass := 0; ; pass++ {
 		var result api.DeleteFolderResponse
 		var statusCode int
@@ -287,8 +288,12 @@ func (f *Fs) removeFolder(ctx context.Context, folderID string, ifEmpty bool) er
 			if resp != nil {
 				statusCode = resp.StatusCode
 			}
+			tries++
 			return shouldRetry(ctx, resp, err)
 		})
+		if tries > 1 && statusCode == http.StatusNotFound {
+			return nil // an earlier try did it and only the answer was lost
+		}
 		if err != nil {
 			if ifEmpty && statusCode == http.StatusConflict {
 				return fs.ErrorDirectoryNotEmpty
@@ -331,6 +336,9 @@ func (f *Fs) moveFolder(ctx context.Context, folderID string, newParentID string
 		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
 		return shouldRetry(ctx, resp, err)
 	})
+	if isSamePlace(err) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("couldn't move folder: %w", err)
 	}
@@ -338,6 +346,13 @@ func (f *Fs) moveFolder(ctx context.Context, folderID string, newParentID string
 		return fmt.Errorf("API error: %s", result.Error)
 	}
 	return nil
+}
+
+// isSamePlace returns whether err is that what was to be moved is there
+// already, which is what an earlier try did if only the answer to it was lost
+func isSamePlace(err error) bool {
+	var apiErr *api.Error
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == "same_place"
 }
 
 // deleteFile deletes a file
@@ -355,10 +370,15 @@ func (f *Fs) deleteFile(ctx context.Context, fileID string) error {
 	}
 
 	var result api.DeleteFileResponse
+	tries := 0
 	err := f.pacer.Call(func() (bool, error) {
 		resp, err := f.rest.CallJSON(ctx, &opts, nil, &result)
+		tries++
 		return shouldRetry(ctx, resp, err)
 	})
+	if tries > 1 && hasStatus(err, http.StatusNotFound) {
+		return nil // an earlier try did it and only the answer was lost
+	}
 	if err != nil {
 		return fmt.Errorf("couldn't delete file: %w", err)
 	}
@@ -405,6 +425,9 @@ func (f *Fs) moveFile(ctx context.Context, fileID string, folderID string, newNa
 		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
 		return shouldRetry(ctx, resp, err)
 	})
+	if isSamePlace(err) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("couldn't move file: %w", err)
 	}

@@ -329,3 +329,83 @@ func TestCopyFails(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, want, s.contents())
 }
+
+// Something that was done isn't an error if only the answer got lost
+func TestLostAnswers(t *testing.T) {
+	ctx := context.Background()
+	old := map[string]string{"dir/src": "source", "dir/dst": "old"}
+	for name, test := range map[string]struct {
+		route string
+		do    func(f *Fs, src fs.Object) error
+		want  map[string]string
+	}{
+		"Copy": {
+			"POST /api/files/{id}/copy",
+			func(f *Fs, src fs.Object) error { _, err := f.Copy(ctx, src, "new"); return err },
+			map[string]string{"dir/src": "source", "dir/dst": "old", "new": "source"},
+		},
+		"CopyOver": {
+			"POST /api/files/{id}/copy",
+			func(f *Fs, src fs.Object) error { _, err := f.Copy(ctx, src, "dir/dst"); return err },
+			map[string]string{"dir/src": "source", "dir/dst": "source"},
+		},
+		"Move": {
+			"PUT /api/files/{id}/move",
+			func(f *Fs, src fs.Object) error { _, err := f.Move(ctx, src, "new"); return err },
+			map[string]string{"new": "source", "dir/dst": "old"},
+		},
+		"DirMove": {
+			"PUT /api/folders/{id}/move",
+			func(f *Fs, src fs.Object) error { return f.DirMove(ctx, f, "dir", "empty/other") },
+			map[string]string{"empty/other/src": "source", "empty/other/dst": "old"},
+		},
+		"Remove": {
+			"DELETE /api/files/{id}",
+			func(f *Fs, src fs.Object) error { return src.Remove(ctx) },
+			map[string]string{"dir/dst": "old"},
+		},
+		"Purge": {
+			"DELETE /api/folders/{id}",
+			func(f *Fs, src fs.Object) error { return f.Purge(ctx, "dir") },
+			map[string]string{},
+		},
+		"Rmdir": {
+			"DELETE /api/folders/{id}",
+			func(f *Fs, src fs.Object) error { return f.Rmdir(ctx, "empty") },
+			old,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newFakeServer(t)
+			for remote, content := range old {
+				s.write(remote, content)
+			}
+			s.mkdir("empty")
+			f := s.mustFs("")
+			src, err := f.NewObject(ctx, "dir/src")
+			require.NoError(t, err)
+			s.hookOnce(test.route, func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+				serve(httptest.NewRecorder(), r)
+				panic(http.ErrAbortHandler)
+			})
+			assert.NoError(t, test.do(f, src))
+			assert.Equal(t, test.want, s.contents())
+		})
+	}
+}
+
+// but another file that got there first isn't taken for the copy
+func TestCopyTaken(t *testing.T) {
+	ctx := context.Background()
+	s := newFakeServer(t)
+	s.write("src", "source")
+	f := s.mustFs("")
+	src, err := f.NewObject(ctx, "src")
+	require.NoError(t, err)
+	s.hookOnce("POST /api/files/{id}/copy", func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		s.write("dst", "another")
+		serve(w, r)
+	})
+	_, err = f.Copy(ctx, src, "dst")
+	assert.ErrorContains(t, err, "taken")
+}
