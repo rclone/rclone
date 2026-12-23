@@ -974,7 +974,7 @@ func TestMergeDirsSkipsDuplicateIDs(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/files":
 			_, _ = w.Write([]byte(`{"files":[]}`))
-		case r.Method == http.MethodPatch && r.URL.Path == "/files/idB":
+		case r.Method == http.MethodPatch && (r.URL.Path == "/files/idB" || r.URL.Path == "/files/"):
 			_, _ = w.Write([]byte(`{"id":"idB"}`))
 		default:
 			t.Fatalf("unexpected request: %s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery)
@@ -1006,4 +1006,13 @@ func TestMergeDirsSkipsDuplicateIDs(t *testing.T) {
 	for _, req := range requests {
 		assert.NotContains(t, req, "idA")
 	}
+
+	// Distinct directories with empty IDs must both be kept and merged.
+	requests = nil
+	emptyA := fs.NewDir("dup1", time.Time{})
+	emptyB := fs.NewDir("dup2", time.Time{})
+	require.NoError(t, f.MergeDirs(ctx, []fs.Directory{emptyA, emptyB}))
+	require.Len(t, requests, 2)
+	assert.Equal(t, http.MethodGet+" /files?", requests[0][:len(http.MethodGet+" /files?")])
+	assert.Equal(t, http.MethodPatch+" /files/?", requests[1][:len(http.MethodPatch+" /files/?")])
 }

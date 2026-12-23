@@ -2657,7 +2657,7 @@ func (f *Fs) MergeDirs(ctx context.Context, dirs []fs.Directory) error {
 	}
 	dstDir := dirs[0]
 	for _, srcDir := range dirs[1:] {
-		if srcDir.ID() == dstDir.ID() {
+		if id := srcDir.ID(); id != "" && id == dstDir.ID() {
 			continue
 		}
 		// list the objects
