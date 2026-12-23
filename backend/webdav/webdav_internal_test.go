@@ -616,3 +616,247 @@ func TestNextcloudPublicShareHeader(t *testing.T) {
 		})
 	}
 }
+
+// TestMoveRetryAfter500 checks that MOVE does not blindly retry after a 500
+// when the server already moved the file, while still retrying genuine
+// transient failures where the source is intact.
+func TestMoveRetryAfter500(t *testing.T) {
+	modTime := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	propXML := func(href string, size int64, mt time.Time) string {
+		return fmt.Sprintf(
+			`<d:multistatus xmlns:d="DAV:"><d:response><d:href>%s</d:href><d:propstat><d:prop><d:getcontentlength>%d</d:getcontentlength><d:getlastmodified>%s</d:getlastmodified><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+			href, size, mt.UTC().Format(http.TimeFormat),
+		)
+	}
+
+	type fileState struct {
+		size    int64
+		modTime time.Time
+	}
+
+	t.Run("move succeeded despite 500", func(t *testing.T) {
+		var mu sync.Mutex
+		files := map[string]fileState{
+			"/data/file.txt": {size: 12, modTime: modTime},
+		}
+		var moveCalls atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.Method {
+			case "PROPFIND":
+				if f, ok := files[r.URL.Path]; ok {
+					w.WriteHeader(http.StatusMultiStatus)
+					_, _ = io.WriteString(w, propXML(r.URL.Path, f.size, f.modTime))
+					return
+				}
+				if r.URL.Path == "/data/" || r.URL.Path == "/old/" || r.URL.Path == "/" {
+					w.WriteHeader(http.StatusMultiStatus)
+					_, _ = io.WriteString(w, fmt.Sprintf(`<d:multistatus xmlns:d="DAV:"><d:response><d:href>%s</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`, r.URL.Path))
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			case "MKCOL":
+				w.WriteHeader(http.StatusCreated)
+			case "MOVE":
+				n := moveCalls.Add(1)
+				if n == 1 {
+					// Move succeeds on the server, then server answers 500.
+					files["/old/file.txt"] = files["/data/file.txt"]
+					delete(files, "/data/file.txt")
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				// Simulate rclone serve webdav deleting destination on retry before noticing missing source.
+				delete(files, "/old/file.txt")
+				w.WriteHeader(http.StatusForbidden)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		configfile.Install()
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.LowLevelRetries = 3
+		m := configmap.Simple{
+			"type":   "webdav",
+			"url":    ts.URL,
+			"vendor": "other",
+		}
+		srcFs, err := webdav.NewFs(ctx, remoteName, "data", m)
+		require.NoError(t, err)
+		dstFs, err := webdav.NewFs(ctx, remoteName, "old", m)
+		require.NoError(t, err)
+
+		srcObj, err := srcFs.NewObject(ctx, "file.txt")
+		require.NoError(t, err)
+
+		dstObj, err := dstFs.(fs.Mover).Move(ctx, srcObj, "file.txt")
+		require.NoError(t, err)
+		assert.Equal(t, int64(12), dstObj.Size())
+		assert.Equal(t, int32(1), moveCalls.Load())
+		mu.Lock()
+		_, dstExists := files["/old/file.txt"]
+		mu.Unlock()
+		assert.True(t, dstExists, "destination file must not be deleted by a retried MOVE")
+	})
+
+	t.Run("move succeeded despite 500 with modtime precision", func(t *testing.T) {
+		var mu sync.Mutex
+		files := map[string]fileState{
+			"/data/file.txt": {size: 12, modTime: modTime},
+		}
+		var moveCalls atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.Method {
+			case "PROPFIND":
+				if f, ok := files[r.URL.Path]; ok {
+					w.WriteHeader(http.StatusMultiStatus)
+					_, _ = io.WriteString(w, propXML(r.URL.Path, f.size, f.modTime))
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			case "MKCOL":
+				w.WriteHeader(http.StatusCreated)
+			case "MOVE":
+				moveCalls.Add(1)
+				files["/old/file.txt"] = files["/data/file.txt"]
+				delete(files, "/data/file.txt")
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		configfile.Install()
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.LowLevelRetries = 3
+		m := configmap.Simple{
+			"type":   "webdav",
+			"url":    ts.URL,
+			"vendor": "nextcloud",
+		}
+		srcFs, err := webdav.NewFs(ctx, remoteName, "data", m)
+		require.NoError(t, err)
+		dstFs, err := webdav.NewFs(ctx, remoteName, "old", m)
+		require.NoError(t, err)
+
+		srcObj, err := srcFs.NewObject(ctx, "file.txt")
+		require.NoError(t, err)
+
+		dstObj, err := dstFs.(fs.Mover).Move(ctx, srcObj, "file.txt")
+		require.NoError(t, err)
+		assert.Equal(t, int64(12), dstObj.Size())
+		assert.Equal(t, int32(1), moveCalls.Load())
+	})
+
+	t.Run("transient 500 before move still retries", func(t *testing.T) {
+		var mu sync.Mutex
+		files := map[string]fileState{
+			"/data/file.txt": {size: 12, modTime: modTime},
+		}
+		var moveCalls atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.Method {
+			case "PROPFIND":
+				if f, ok := files[r.URL.Path]; ok {
+					w.WriteHeader(http.StatusMultiStatus)
+					_, _ = io.WriteString(w, propXML(r.URL.Path, f.size, f.modTime))
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			case "MKCOL":
+				w.WriteHeader(http.StatusCreated)
+			case "MOVE":
+				if moveCalls.Add(1) == 1 {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				files["/old/file.txt"] = files["/data/file.txt"]
+				delete(files, "/data/file.txt")
+				w.WriteHeader(http.StatusCreated)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		configfile.Install()
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.LowLevelRetries = 3
+		m := configmap.Simple{
+			"type":   "webdav",
+			"url":    ts.URL,
+			"vendor": "other",
+		}
+		srcFs, err := webdav.NewFs(ctx, remoteName, "data", m)
+		require.NoError(t, err)
+		dstFs, err := webdav.NewFs(ctx, remoteName, "old", m)
+		require.NoError(t, err)
+
+		srcObj, err := srcFs.NewObject(ctx, "file.txt")
+		require.NoError(t, err)
+
+		dstObj, err := dstFs.(fs.Mover).Move(ctx, srcObj, "file.txt")
+		require.NoError(t, err)
+		assert.Equal(t, int64(12), dstObj.Size())
+		assert.Equal(t, int32(2), moveCalls.Load())
+	})
+
+	t.Run("source gone with mismatched destination does not retry or succeed", func(t *testing.T) {
+		var mu sync.Mutex
+		files := map[string]fileState{
+			"/data/file.txt": {size: 12, modTime: modTime},
+			"/old/file.txt":  {size: 99, modTime: modTime.Add(-time.Hour)},
+		}
+		var moveCalls atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.Method {
+			case "PROPFIND":
+				if f, ok := files[r.URL.Path]; ok {
+					w.WriteHeader(http.StatusMultiStatus)
+					_, _ = io.WriteString(w, propXML(r.URL.Path, f.size, f.modTime))
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			case "MKCOL":
+				w.WriteHeader(http.StatusCreated)
+			case "MOVE":
+				moveCalls.Add(1)
+				delete(files, "/data/file.txt")
+				w.WriteHeader(http.StatusInternalServerError)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ts.Close()
+
+		configfile.Install()
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.LowLevelRetries = 3
+		m := configmap.Simple{
+			"type":   "webdav",
+			"url":    ts.URL,
+			"vendor": "other",
+		}
+		srcFs, err := webdav.NewFs(ctx, remoteName, "data", m)
+		require.NoError(t, err)
+		dstFs, err := webdav.NewFs(ctx, remoteName, "old", m)
+		require.NoError(t, err)
+
+		srcObj, err := srcFs.NewObject(ctx, "file.txt")
+		require.NoError(t, err)
+
+		_, err = dstFs.(fs.Mover).Move(ctx, srcObj, "file.txt")
+		require.Error(t, err)
+		assert.Equal(t, int32(1), moveCalls.Load())
+	})
+}

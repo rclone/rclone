@@ -1268,29 +1268,78 @@ func (f *Fs) copyOrMove(ctx context.Context, src fs.Object, remote string, metho
 			"Overwrite":   "T",
 		},
 	}
-	if f.useOCMtime {
-		opts.ExtraHeaders["X-OC-Mtime"] = fmt.Sprintf("%d", src.ModTime(ctx).Unix())
+	var srcModTime time.Time
+	hasSrcModTime := f.precision != fs.ModTimeNotSupported && (srcObj.hasMetaData || f.useOCMtime)
+	if f.useOCMtime || hasSrcModTime {
+		srcModTime = src.ModTime(ctx)
 	}
+	if f.useOCMtime {
+		opts.ExtraHeaders["X-OC-Mtime"] = fmt.Sprintf("%d", srcModTime.Unix())
+	}
+	srcSize := src.Size()
+	var movedObj fs.Object
 	// Direct the MOVE/COPY to the source server
 	err = srcFs.pacer.Call(func() (bool, error) {
 		resp, err = srcFs.srv.Call(ctx, &opts)
-		return srcFs.shouldRetry(ctx, resp, err)
+		retry, err := srcFs.shouldRetry(ctx, resp, err)
+		if retry && method == "MOVE" {
+			dstObj, srcGone := f.moveSucceeded(ctx, srcFs, srcObj, srcSize, srcModTime, hasSrcModTime, remote)
+			if dstObj != nil {
+				fs.Debugf(src, "MOVE succeeded despite error (%v); source is gone and destination matches", err)
+				movedObj = dstObj
+				return false, nil
+			}
+			if srcGone {
+				return false, err
+			}
+		}
+		return retry, err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("copy call failed: %w", err)
 	}
-	dstObj, err := f.NewObject(ctx, remote)
-	if err != nil {
-		return nil, fmt.Errorf("copy NewObject failed: %w", err)
+	dstObj := movedObj
+	if dstObj == nil {
+		dstObj, err = f.NewObject(ctx, remote)
+		if err != nil {
+			return nil, fmt.Errorf("copy NewObject failed: %w", err)
+		}
 	}
-	if f.useOCMtime && resp.Header.Get("X-OC-Mtime") != "accepted" && f.propsetMtime && !dstObj.ModTime(ctx).Equal(src.ModTime(ctx)) {
-		fs.Debugf(dstObj, "Setting modtime after copy to %v", src.ModTime(ctx))
-		err = dstObj.SetModTime(ctx, src.ModTime(ctx))
+	if f.useOCMtime && (resp == nil || resp.Header.Get("X-OC-Mtime") != "accepted") && f.propsetMtime && !dstObj.ModTime(ctx).Equal(srcModTime) {
+		fs.Debugf(dstObj, "Setting modtime after copy to %v", srcModTime)
+		err = dstObj.SetModTime(ctx, srcModTime)
 		if err != nil {
 			return nil, fmt.Errorf("failed to set modtime: %w", err)
 		}
 	}
 	return dstObj, nil
+}
+
+// moveSucceeded checks whether a MOVE that returned a retryable error already
+// completed on the server: the source is gone and the destination exists with
+// matching size (and modification time when supported).
+func (f *Fs) moveSucceeded(ctx context.Context, srcFs *Fs, srcObj *Object, srcSize int64, srcModTime time.Time, hasSrcModTime bool, remote string) (dstObj fs.Object, srcGone bool) {
+	_, err := srcFs.NewObject(ctx, srcObj.remote)
+	if !errors.Is(err, fs.ErrorObjectNotFound) {
+		return nil, false
+	}
+	dstObj, err = f.NewObject(ctx, remote)
+	if err != nil {
+		return nil, true
+	}
+	if srcSize >= 0 && dstObj.Size() != srcSize {
+		return nil, true
+	}
+	if hasSrcModTime {
+		dt := dstObj.ModTime(ctx).Sub(srcModTime)
+		if dt < 0 {
+			dt = -dt
+		}
+		if dt >= f.precision {
+			return nil, true
+		}
+	}
+	return dstObj, true
 }
 
 // Copy src to this remote using server-side copy operations.
