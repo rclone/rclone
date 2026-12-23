@@ -157,7 +157,10 @@ func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut strin
 
 // CreateDir makes a directory with pathID as parent and name leaf
 func (f *Fs) CreateDir(ctx context.Context, pathID, leaf string) (newID string, err error) {
-	name := f.opt.Enc.FromStandardName(leaf)
+	name, err := f.encodeName(leaf)
+	if err != nil {
+		return "", err
+	}
 	resp, err := f.createFolder(ctx, name, pathID)
 	if err != nil {
 		return "", err
@@ -434,6 +437,11 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		return nil, err
 	}
 
+	dstName, err := f.encodeName(dstLeaf)
+	if err != nil {
+		return nil, err
+	}
+
 	needsMove := srcDirID != dstDirID
 	needsRename := srcLeaf != dstLeaf
 
@@ -446,7 +454,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if needsMove || needsRename {
 		newName := ""
 		if needsRename {
-			newName = f.opt.Enc.FromStandardName(dstLeaf)
+			newName = dstName
 		}
 		err = f.moveFile(ctx, srcObj.file.ID, dstDirID, newName)
 		if err != nil {
@@ -461,7 +469,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	// second move see srcLeaf == dstLeaf and skip the rename entirely,
 	// silently leaving the object under the wrong name.
 	newFile := srcObj.file
-	newFile.Name = f.opt.Enc.FromStandardName(dstLeaf)
+	newFile.Name = dstName
 	return &Object{
 		fs:     f,
 		remote: remote,
@@ -489,7 +497,10 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	needsRename := srcLeaf != dstLeaf
 	newName := ""
 	if needsRename {
-		newName = f.opt.Enc.FromStandardName(dstLeaf)
+		newName, err = f.encodeName(dstLeaf)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Move folder to new parent only if parent changed. The new name goes
@@ -556,7 +567,10 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		return nil, err
 	}
 
-	dstName := f.opt.Enc.FromStandardName(dstLeaf)
+	dstName, err := f.encodeName(dstLeaf)
+	if err != nil {
+		return nil, err
+	}
 
 	resp, err := f.copyFile(ctx, srcObj.file.ID, dstDirID, dstName)
 	if err != nil {

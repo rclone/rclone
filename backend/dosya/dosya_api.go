@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/rclone/rclone/backend/dosya/api"
 	"github.com/rclone/rclone/fs"
@@ -115,6 +116,24 @@ func errorHandler(resp *http.Response) error {
 		apiErr.Message = strings.TrimSpace(string(body))
 	}
 	return apiErr
+}
+
+// encodeName returns the name to store leaf under. The server removes white
+// space around names, of which the encoding only takes care of the space. It is
+// an error if there is any other, as the file wouldn't be found again.
+func (f *Fs) encodeName(leaf string) (string, error) {
+	name := f.opt.Enc.FromStandardName(leaf)
+	if trimName(name) != name {
+		return "", fserrors.NoRetryError(fmt.Errorf("can't store %+q as the server removes this white space from the start and end of names", leaf))
+	}
+	return name, nil
+}
+
+// trimName does to a name what the server does
+func trimName(name string) string {
+	return strings.TrimFunc(name, func(r rune) bool {
+		return r == 0xFEFF || (r != 0x85 && unicode.IsSpace(r))
+	})
 }
 
 // The workspace caps the number of in-flight uploads per user. The API
@@ -753,7 +772,10 @@ func (f *Fs) uploadFile(ctx context.Context, in io.Reader, remote string, size i
 		return nil, fs.ErrorCantUploadEmptyFiles
 	}
 
-	leaf := f.opt.Enc.FromStandardName(path.Base(remote))
+	leaf, err := f.encodeName(path.Base(remote))
+	if err != nil {
+		return nil, err
+	}
 
 	initResp, err := f.initUpload(ctx, leaf, size, mimeType, folderID, fileID)
 	if err != nil {

@@ -157,6 +157,10 @@ the following characters are also replaced:
 Invalid UTF-8 bytes will also be [replaced](/overview/#invalid-utf8),
 as they can't be used in JSON strings.
 
+The server removes white space from the start and end of names. Rclone replaces
+spaces there, and refuses to upload a file with other white space there, such as
+a no-break space.
+
 ### Public Links
 
 dosya.dev supports `rclone link` to create public share links to

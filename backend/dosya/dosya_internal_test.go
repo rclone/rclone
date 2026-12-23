@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/backend/dosya/api"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -84,6 +85,40 @@ func newTestFs(srv *httptest.Server) *Fs {
 func TestUnlink(t *testing.T) {
 	_, err := (&Fs{}).PublicLink(context.Background(), "file", 0, true)
 	assert.ErrorContains(t, err, "can't remove links")
+}
+
+// The server would store these under another name, so sync would upload them
+// again each time and remove what it uploaded before
+func TestNamesTheServerTrims(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeFs(rtFunc(func(r *http.Request) (*http.Response, error) {
+		assert.Equal(t, "GET", r.Method, "%s: only what is there may be looked for", r.URL.Path)
+		if r.URL.Path != "/api/files" {
+			return jsonResp(http.StatusNotFound, `{"ok":false,"error":"Not found"}`), nil
+		}
+		return jsonResp(http.StatusOK, `{"ok":true}`), nil
+	}))
+	f.dirCache.Put("dir", "fld_1")
+	src := &Object{fs: f, remote: "src", file: api.FileItem{ID: "fil_1", Name: "src", SizeBytes: 1}}
+	for _, name := range []string{"\u00a0name", "name\u3000", "\ufeffname", "\u2003"} {
+		for what, do := range map[string]func() error{
+			"Put": func() error {
+				_, err := f.Put(ctx, strings.NewReader("x"), object.NewStaticObjectInfo(name, time.Now(), 1, true, nil, nil))
+				return err
+			},
+			"Mkdir":   func() error { return f.Mkdir(ctx, name) },
+			"Copy":    func() error { _, err := f.Copy(ctx, src, name); return err },
+			"Move":    func() error { _, err := f.Move(ctx, src, name); return err },
+			"DirMove": func() error { return f.DirMove(ctx, f, "dir", name) },
+		} {
+			assert.ErrorContains(t, do(), "white space", "%s of %+q", what, name)
+		}
+	}
+	for _, test := range [][2]string{{" name ", "␠name␠"}, {"a\u00a0b", "a\u00a0b"}, {"name\u0085", "name\u0085"}} {
+		got, err := f.encodeName(test[0])
+		require.NoError(t, err)
+		assert.Equal(t, test[1], got)
+	}
 }
 
 // limitServer answers the first n init calls with the concurrent upload
