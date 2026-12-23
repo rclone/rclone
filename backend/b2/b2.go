@@ -1420,6 +1420,42 @@ func (f *Fs) deleteByID(ctx context.Context, ID, Name string) error {
 	return nil
 }
 
+// hardDelete removes all completed and hidden versions of bucketPath from bucket.
+func (f *Fs) hardDelete(ctx context.Context, bucket, bucketPath, fallbackID string) error {
+	type fileVersion struct {
+		id   string
+		name string
+	}
+	var versions []fileVersion
+	err := f.list(ctx, bucket, bucketPath, "", false, true, 0, true, true, func(remote string, object *api.File, isDirectory bool) error {
+		if isDirectory || remote != bucketPath {
+			return errEndList
+		}
+		if object.Action == "start" {
+			return nil
+		}
+		versions = append(versions, fileVersion{
+			id:   object.ID,
+			name: object.Name,
+		})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(versions) == 0 && fallbackID != "" {
+		return f.deleteByID(ctx, fallbackID, bucketPath)
+	}
+	// Delete oldest versions first so a partial failure leaves the current version
+	// intact rather than exposing an older version.
+	for i := len(versions) - 1; i >= 0; i-- {
+		if err := f.deleteByID(ctx, versions[i].id, versions[i].name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // purge deletes all the files and directories
 //
 // if oldOnly is true then it deletes only non current files.
@@ -2418,7 +2454,7 @@ func (o *Object) Remove(ctx context.Context) error {
 		return errNotWithVersionAt
 	}
 	if o.fs.opt.HardDelete {
-		return o.fs.deleteByID(ctx, o.id, bucketPath)
+		return o.fs.hardDelete(ctx, bucket, bucketPath, o.id)
 	}
 	return o.fs.hide(ctx, bucket, bucketPath)
 }
