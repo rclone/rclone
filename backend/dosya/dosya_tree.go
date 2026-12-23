@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"path"
 	"slices"
 	"strconv"
 	"sync"
@@ -569,6 +570,29 @@ func (f *Fs) findFile(ctx context.Context, remote string) (file api.FileItem, er
 		}
 	}
 	return file, fs.ErrorObjectNotFound
+}
+
+// otherSpelling returns the ID of the file to upload to if it got its name from
+// something that doesn't replace any characters, and nil if there is none. The
+// server doesn't know that this is the name rclone would give it, so it would
+// make another file instead of a new version of this one.
+func (f *Fs) otherSpelling(ctx context.Context, to target) (fileID *string, err error) {
+	leaf := path.Base(to.remote)
+	if f.opt.Enc.FromStandardName(leaf) == leaf || f.opt.Enc.ToStandardName(leaf) != leaf {
+		return nil, nil
+	}
+	found, err := f.askTree(ctx, to.dirID, []string{leaf}, depthNone, 0)
+	var apiErr *api.Error
+	if errors.Is(err, errNoTree) || (errors.As(err, &apiErr) && apiErr.ErrorCode == "path_not_found") {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if found.Kind != "file" || len(found.Files.ID) != 1 {
+		return nil, nil
+	}
+	return &found.Files.ID[0], nil
 }
 
 // findListing finds the folder dir and lists it

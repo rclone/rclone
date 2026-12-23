@@ -1,14 +1,17 @@
 package dosya
 
 import (
-	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
-	"path"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,11 +20,12 @@ import (
 
 	"github.com/rclone/rclone/backend/dosya/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/readers"
 	"github.com/rclone/rclone/lib/rest"
-	"golang.org/x/sync/errgroup"
 )
 
 // sourceMTimeHeader is the request header the upload endpoints read to set a
@@ -151,9 +155,10 @@ func trimName(name string) string {
 // server marks sessions idle for 10 minutes as failed, so waiting up to
 // that long guarantees progress unless the workspace really is saturated.
 // A 400 is deliberately outside the pacer's retry codes, so the wait
-// lives in initUpload instead of shouldRetry.
+// lives in waitForUploadSlot instead of shouldRetry.
 var (
-	concurrentUploadRetryDelay = 5 * time.Second
+	concurrentUploadRetryDelay = 100 * time.Millisecond // doubled each time
+	concurrentUploadDelayMax   = 5 * time.Second
 	concurrentUploadWaitMax    = 10 * time.Minute
 )
 
@@ -522,38 +527,10 @@ func (f *Fs) downloadFile(ctx context.Context, fileID string, options []fs.OpenO
 	return resp.Body, nil
 }
 
-// uploadSmallFile uploads a file smaller than 10MB in a single request
-func (f *Fs) uploadSmallFile(ctx context.Context, in io.Reader, sessionID string, size int64, modTime time.Time) (*api.UploadCompleteResponse, error) {
-	opts := rest.Opts{
-		Method:        "PUT",
-		Path:          "/api/upload/" + sessionID,
-		Body:          in,
-		ContentLength: &size,
-		ContentType:   "application/octet-stream",
-		ExtraHeaders:  modTimeHeaders(modTime),
-	}
-
-	// The body is a stream which can't be rewound, so a low level retry
-	// would resend whatever is left of it - nothing - and the server
-	// would store that as an empty file. Don't retry here; rclone's high
-	// level retries redo the whole transfer instead.
-	var result api.UploadCompleteResponse
-	err := f.pacer.CallNoRetry(func() (bool, error) {
-		resp, err := f.rest.CallJSON(ctx, &opts, nil, &result)
-		return shouldRetry(ctx, resp, err)
-	})
-	if err != nil {
-		return nil, fmt.Errorf("couldn't upload file: %w", err)
-	}
-	if !result.OK {
-		return nil, fmt.Errorf("API error: %s", result.Error)
-	}
-	return &result, nil
-}
-
-// uploadPart uploads a single part of a multipart upload
-func (f *Fs) uploadPart(ctx context.Context, part []byte, sessionID string, partNumber int) (*api.UploadPartResponse, error) {
-	size := int64(len(part))
+// uploadPart uploads in as one part of a multipart upload
+func (f *Fs) uploadPart(ctx context.Context, in io.ReadSeeker, size int64, sessionID string, partNumber int) error {
+	hasher := md5.New()
+	var hashed *readers.CountingReader
 	opts := rest.Opts{
 		Method:        "PUT",
 		Path:          "/api/upload/" + sessionID + "/part/" + strconv.Itoa(partNumber),
@@ -563,18 +540,39 @@ func (f *Fs) uploadPart(ctx context.Context, part []byte, sessionID string, part
 
 	var result api.UploadPartResponse
 	err := f.pacer.Call(func() (bool, error) {
-		// A fresh reader per attempt so a retry resends the whole part
-		opts.Body = bytes.NewReader(part)
+		if _, err := in.Seek(0, io.SeekStart); err != nil {
+			return false, err
+		}
+		hasher.Reset()
+		hashed = readers.NewCountingReader(io.TeeReader(in, hasher))
+		// With a Close method the call waits until in is no longer in use
+		opts.Body = io.NopCloser(hashed)
 		resp, err := f.rest.CallJSON(ctx, &opts, nil, &result)
 		return shouldRetry(ctx, resp, err)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("couldn't upload part %d: %w", partNumber, err)
+		return fmt.Errorf("couldn't upload part %d: %w", partNumber, err)
 	}
 	if !result.OK {
-		return nil, fmt.Errorf("API error: %s", result.Error)
+		return fmt.Errorf("API error: %s", result.Error)
 	}
-	return &result, nil
+	if len(result.ETag) != 2*md5.Size {
+		return nil
+	}
+	if hashed.BytesRead() != uint64(size) {
+		// The server had the part from an earlier try and didn't read it
+		if _, err := in.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		hasher.Reset()
+		if _, err := io.Copy(hasher, in); err != nil {
+			return err
+		}
+	}
+	if sum := hex.EncodeToString(hasher.Sum(nil)); sum != result.ETag {
+		return fmt.Errorf("part %d corrupted on transfer: MD5 differs, sent %q but server has %q", partNumber, sum, result.ETag)
+	}
+	return nil
 }
 
 // completeUpload finalizes a multipart upload
@@ -599,17 +597,45 @@ func (f *Fs) completeUpload(ctx context.Context, sessionID string, modTime time.
 	return &result, nil
 }
 
-// initUpload initializes a new upload session
-func (f *Fs) initUpload(ctx context.Context, fileName string, fileSize int64, mimeType string, folderID string, fileID *string) (*api.UploadInitResponse, error) {
-	request := api.UploadInitRequest{
-		WorkspaceID: f.opt.WorkspaceID,
-		FileName:    fileName,
-		FileSize:    fileSize,
-		MimeType:    mimeType,
-		FileID:      fileID,
+// waitForUploadSlot runs call, and when the API refuses it because every
+// upload slot is taken, waits and runs it again until it is accepted or
+// concurrentUploadWaitMax has passed with no other upload from here to wait
+// for. Any other error is returned as is.
+func (f *Fs) waitForUploadSlot(ctx context.Context, fileName string, call func() error) error {
+	deadline := time.Now().Add(concurrentUploadWaitMax)
+	for delay := concurrentUploadRetryDelay; ; delay = min(2*delay, concurrentUploadDelayMax) {
+		err := call()
+		if err == nil {
+			return nil
+		}
+		if !isConcurrentUploadLimit(err) || (time.Now().After(deadline) && len(f.parts) == 0) {
+			return err
+		}
+		fs.Debugf(f, "Upload slots in use, waiting %v before retrying %q: %v", delay, fileName, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
 	}
-	if folderID != "" && folderID != rootID {
-		request.FolderID = &folderID
+}
+
+// initUpload initializes a new upload session in parts
+func (f *Fs) initUpload(ctx context.Context, size int64, mimeType string, to target) (*api.UploadInitResponse, error) {
+	name, err := to.name()
+	if err != nil {
+		return nil, err
+	}
+	request := api.UploadInitRequest{
+		WorkspaceID:    f.opt.WorkspaceID,
+		FileName:       name,
+		FileSize:       size,
+		MimeType:       mimeType,
+		FileID:         to.fileID,
+		ForceMultipart: true,
+	}
+	if to.dirID != rootID {
+		request.FolderID = &to.dirID
 	}
 
 	opts := rest.Opts{
@@ -618,25 +644,15 @@ func (f *Fs) initUpload(ctx context.Context, fileName string, fileSize int64, mi
 	}
 
 	var result api.UploadInitResponse
-	deadline := time.Now().Add(concurrentUploadWaitMax)
-	for {
+	err = f.waitForUploadSlot(ctx, name, func() error {
 		result = api.UploadInitResponse{}
-		err := f.pacer.Call(func() (bool, error) {
+		return f.pacer.Call(func() (bool, error) {
 			resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
 			return shouldRetry(ctx, resp, err)
 		})
-		if err == nil {
-			break
-		}
-		if !isConcurrentUploadLimit(err) || time.Now().After(deadline) {
-			return nil, fmt.Errorf("couldn't init upload: %w", err)
-		}
-		fs.Debugf(f, "Upload slots in use, waiting %v before retrying %q: %v", concurrentUploadRetryDelay, fileName, err)
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("couldn't init upload: %w", ctx.Err())
-		case <-time.After(concurrentUploadRetryDelay):
-		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("couldn't init upload: %w", err)
 	}
 	if !result.OK {
 		return nil, fmt.Errorf("API error: %s", result.Error)
@@ -644,88 +660,88 @@ func (f *Fs) initUpload(ctx context.Context, fileName string, fileSize int64, mi
 	return &result, nil
 }
 
-// uploadParts reads the source part by part and uploads the parts.
+const (
+	oneShotPath         = "/api/upload/file"
+	clientSHA256Header  = "x-dosya-sha256"
+	oneShotServerMax    = 50 * 1024 * 1024 // most bytes it takes
+	defaultUploadCutoff = fs.SizeSuffix(oneShotServerMax)
+)
+
+// uploadCutoff is the configured cutoff, clamped to what the server takes and
+// to what there is memory for
+func (f *Fs) uploadCutoff(ctx context.Context) int64 {
+	cutoff := min(int64(f.opt.UploadCutoff), oneShotServerMax)
+	if memory := int64(fs.GetConfig(ctx).MaxBufferMemory); memory > 0 {
+		cutoff = min(cutoff, memory/2)
+	}
+	return cutoff
+}
+
+// uploadOneShot uploads the size bytes of in as a whole file in one request.
 //
-// Part 1 goes on its own: the server creates the R2 multipart upload (and a
-// new file's id and key) when it receives the first part, so parts sent
-// before that has finished would each start an upload of their own. The
-// rest go out opt.UploadConcurrency at a time. A part is only read from the
-// source once a buffer is free, so at most that many parts are held in
-// memory, and a short source is still found by the reader before the part
-// it could not fill is sent.
-func (f *Fs) uploadParts(ctx context.Context, in *readers.CountingReader, sessionID string, size, partSize int64, totalParts int) error {
-	readPart := func(buf []byte, partNum int) ([]byte, error) {
-		currentPartSize := partSize
-		if partNum == totalParts {
-			currentPartSize = size - partSize*int64(totalParts-1)
-		}
-		part := buf[:currentPartSize]
-		if _, err := io.ReadFull(in, part); err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return nil, fmt.Errorf("expected %d bytes in input, but got %d: %w", size, in.BytesRead(), io.ErrUnexpectedEOF)
-			}
-			return nil, fmt.Errorf("failed to read part %d: %w", partNum, err)
-		}
-		return part, nil
-	}
-
-	concurrency := max(f.opt.UploadConcurrency, 1)
-	buffers := make(chan []byte, concurrency)
-	buffers <- make([]byte, partSize)
-	allocated := 1
-
-	first := <-buffers
-	part, err := readPart(first, 1)
+// They are held in memory, so that a retry can send all of them again, and
+// their SHA-256 goes along so the server checks the bytes it stored against
+// the ones that were sent.
+func (f *Fs) uploadOneShot(ctx context.Context, in io.Reader, size int64, mimeType string, to target) (_ *api.UploadCompleteResponse, err error) {
+	name, err := to.name()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := f.uploadPart(ctx, part, sessionID, 1); err != nil {
-		return err
+	// One byte more as it takes another page to find the end of the last one
+	rw := multipart.NewRW().Reserve(size + 1)
+	defer fs.CheckClose(rw, &err)
+	in, wrap := accounting.UnWrap(in) // to account for it when it is sent
+	hasher := sha256.New()
+	n, err := io.CopyN(rw, io.TeeReader(in, hasher), size)
+	if err == io.EOF {
+		return nil, fmt.Errorf("expected %d bytes in input, but got %d: %w", size, n, io.ErrUnexpectedEOF)
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
-	buffers <- first
 
-	// A failed read has to take the parts already in flight down with it,
-	// or they upload to completion while the error waits on Wait.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	g, gCtx := errgroup.WithContext(ctx)
-	var readErr error
-	for partNum := 2; partNum <= totalParts; partNum++ {
-		// Take a free buffer, allocating one while under the limit.
-		var buf []byte
-		select {
-		case buf = <-buffers:
-		default:
-			if allocated < concurrency {
-				buf = make([]byte, partSize)
-				allocated++
-			} else {
-				select {
-				case buf = <-buffers:
-				case <-gCtx.Done():
-				}
+	headers := map[string]string{clientSHA256Header: hex.EncodeToString(hasher.Sum(nil))}
+	maps.Copy(headers, modTimeHeaders(to.modTime))
+	params := url.Values{}
+	params.Set("workspace_id", f.opt.WorkspaceID)
+	params.Set("file_name", name)
+	if mimeType != "" {
+		params.Set("mime_type", mimeType)
+	}
+	if to.dirID != rootID {
+		params.Set("folder_id", to.dirID)
+	}
+	if to.fileID != nil {
+		params.Set("file_id", *to.fileID)
+	}
+	opts := rest.Opts{
+		Method:        "PUT",
+		Path:          oneShotPath,
+		Parameters:    params,
+		ContentLength: &size,
+		ContentType:   "application/octet-stream",
+		ExtraHeaders:  headers,
+	}
+
+	var result api.UploadCompleteResponse
+	err = f.waitForUploadSlot(ctx, name, func() error {
+		return f.pacer.Call(func() (bool, error) {
+			if _, err := rw.Seek(0, io.SeekStart); err != nil {
+				return false, err
 			}
-		}
-		if buf == nil {
-			break // a part failed; its error comes back from Wait
-		}
-		part, err := readPart(buf, partNum)
-		if err != nil {
-			readErr = err
-			cancel()
-			break
-		}
-		g.Go(func() error {
-			defer func() { buffers <- buf }()
-			_, err := f.uploadPart(gCtx, part, sessionID, partNum)
-			return err
+			// With a Close method the call waits until rw is no longer in use
+			opts.Body = io.NopCloser(wrap(rw))
+			result = api.UploadCompleteResponse{}
+			resp, err := f.rest.CallJSON(ctx, &opts, nil, &result)
+			return shouldRetry(ctx, resp, err)
 		})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("couldn't upload file: %w", err)
 	}
-	err = g.Wait()
-	if readErr != nil {
-		return readErr
+	if !result.OK {
+		return nil, fmt.Errorf("API error: %s", result.Error)
 	}
-	return err
+	return &result, nil
 }
 
 // abortUpload retires an upload session the client is giving up on.
@@ -750,73 +766,6 @@ func (f *Fs) abortUpload(ctx context.Context, sessionID string) {
 	if err != nil {
 		fs.Debugf(f, "Couldn't abort upload session %q: %v", sessionID, err)
 	}
-}
-
-// uploadFile handles the full upload flow (small or multipart)
-func (f *Fs) uploadFile(ctx context.Context, in io.Reader, remote string, size int64, modTime time.Time, mimeType string, folderID string, fileID *string) (resp *api.UploadCompleteResponse, err error) {
-	// Both refusals live here so a new file and a new version of an existing
-	// one answer the same way: upload/init needs a byte count up front, and
-	// the server stores no zero-length object.
-	if size < 0 {
-		return nil, errors.New("can't upload files with unknown size")
-	}
-	if size == 0 {
-		return nil, fs.ErrorCantUploadEmptyFiles
-	}
-
-	leaf, err := f.encodeName(path.Base(remote))
-	if err != nil {
-		return nil, err
-	}
-
-	initResp, err := f.initUpload(ctx, leaf, size, mimeType, folderID, fileID)
-	if err != nil {
-		return nil, err
-	}
-	// A session abandoned here holds one of the workspace's upload slots
-	// until the server's sweep retires it ten minutes later, and rclone's
-	// high-level retry opens a fresh session rather than resuming this one -
-	// so without this, a few failed attempts use up every slot.
-	defer func() {
-		if err != nil {
-			f.abortUpload(ctx, initResp.SessionID)
-		}
-	}()
-
-	// Count what the source actually supplies, so a source which ends
-	// early is reported as an error rather than stored as a truncated
-	// file.
-	counter := readers.NewCountingReader(in)
-
-	// Small file upload (single PUT, no resumable)
-	if initResp.Resumable == nil {
-		resp, err = f.uploadSmallFile(ctx, counter, initResp.SessionID, size, modTime)
-		if err != nil {
-			return nil, err
-		}
-		if got := int64(counter.BytesRead()); got != size {
-			return nil, fmt.Errorf("expected %d bytes in input, but got %d: %w", size, got, io.ErrUnexpectedEOF)
-		}
-		return resp, nil
-	}
-
-	// Multipart upload. Each part is read fully into memory before it is
-	// sent, so a short source is caught before the part goes out and a
-	// part which has to be retried is resent with all of its bytes.
-	partSize := initResp.Resumable.PartSize
-	totalParts := initResp.Resumable.TotalParts
-	// Both bounds matter. partSize*(totalParts-1) >= size means a part would
-	// have nothing to carry; size > partSize*totalParts means the last part
-	// is bigger than partSize, and readPart would slice past its buffer and
-	// panic.
-	if partSize <= 0 || totalParts <= 0 || partSize*int64(totalParts-1) >= size || size > partSize*int64(totalParts) {
-		return nil, fmt.Errorf("invalid multipart layout from server: %d parts of %d bytes for %d bytes", totalParts, partSize, size)
-	}
-	if err = f.uploadParts(ctx, counter, initResp.SessionID, size, partSize, totalParts); err != nil {
-		return nil, err
-	}
-
-	return f.completeUpload(ctx, initResp.SessionID, modTime)
 }
 
 // createShareLink creates a public share link for a file

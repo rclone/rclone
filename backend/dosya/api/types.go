@@ -49,9 +49,9 @@ type FileItem struct {
 	UpdatedAt float64 `json:"updated_at"`
 	FolderID  *string `json:"folder_id"`
 	IsSynced  int     `json:"is_synced"`
-	// ContentHash is the lowercase-hex SHA-256 of the file's bytes, or "" when
-	// the server has none (e.g. a file uploaded as an R2 multipart, whose parts
-	// are never re-read to hash the whole object - the same limitation S3 has).
+	// ContentHash is the lowercase-hex SHA-256 of the file's bytes, or "" while
+	// the server hasn't computed it, which takes a moment for a file uploaded
+	// in parts.
 	ContentHash string `json:"content_hash"`
 }
 
@@ -128,6 +128,8 @@ type UploadInitRequest struct {
 	Region      string  `json:"region,omitempty"`
 	FolderID    *string `json:"folder_id"`
 	FileID      *string `json:"file_id,omitempty"`
+	// Upload in parts even if the file is small
+	ForceMultipart bool `json:"force_multipart,omitempty"`
 }
 
 // UploadInitResponse is the response from POST /api/upload/init
@@ -147,6 +149,8 @@ type UploadInitResponse struct {
 		PartUploadURL string `json:"part_upload_url"`
 		CompleteURL   string `json:"complete_url"`
 		StatusURL     string `json:"status_url"`
+		// Set if the first part needn't be there before the others are sent
+		ParallelParts bool `json:"parallel_parts"`
 	} `json:"resumable"`
 }
 
@@ -163,7 +167,7 @@ type UploadCompleteResponse struct {
 		Version   int     `json:"version"`
 		CreatedAt float64 `json:"created_at"`
 		// SHA-256 of the uploaded bytes for a single-shot (small-file) upload;
-		// "" for a multipart upload, which the server does not hash.
+		// "" for a multipart upload, which the server hashes after this.
 		ContentHash string `json:"content_hash"`
 	} `json:"file"`
 }

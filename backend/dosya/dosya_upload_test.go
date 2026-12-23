@@ -10,8 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/backend/dosya/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/rest"
 	"github.com/stretchr/testify/assert"
@@ -51,13 +53,20 @@ func newFakeFs(rt http.RoundTripper) *Fs {
 	return f
 }
 
+// uploadTo uploads content as a file of size bytes
+func uploadTo(f *Fs, content string, size int64) (*api.UploadCompleteResponse, error) {
+	src := object.NewStaticObjectInfo("file.txt", time.Time{}, size, true, nil, nil)
+	to := target{f: f, dirID: rootID, remote: "file.txt"}
+	return f.uploadFile(context.Background(), strings.NewReader(content), src, to)
+}
+
 // fakeUploadServer records what an upload sends and lets a test inject
 // failures per request
 type fakeUploadServer struct {
 	t          *testing.T
 	mu         sync.Mutex
 	resumable  string           // JSON for the init "resumable" field, "" for a single PUT
-	puts       [][]byte         // bodies of PUT /api/upload/<id>
+	puts       [][]byte         // bodies of PUT /api/upload/file
 	parts      map[int][][]byte // bodies of PUT /api/upload/<id>/part/<n>, per part, per attempt
 	completes  int
 	aborts     int             // DELETE /api/upload/<id>
@@ -97,7 +106,7 @@ func (s *fakeUploadServer) roundTrip(r *http.Request) (*http.Response, error) {
 			return jsonResp(http.StatusCreated, `{"ok":true,"session_id":"upl_1","resumable":`+s.resumable+`}`), nil
 		}
 		return jsonResp(http.StatusCreated, `{"ok":true,"session_id":"upl_1"}`), nil
-	case r.Method == "PUT" && path == "/api/upload/upl_1":
+	case r.Method == "PUT" && path == "/api/upload/file":
 		s.puts = append(s.puts, body)
 		if fail {
 			return bad, nil
@@ -128,7 +137,7 @@ func TestUploadSmallSendsWholeBody(t *testing.T) {
 	f := newFakeFs(rtFunc(srv.roundTrip))
 	content := strings.Repeat("a", 100)
 
-	resp, err := f.uploadFile(context.Background(), strings.NewReader(content), "file.txt", 100, time.Time{}, "text/plain; charset=utf-8", "", nil)
+	resp, err := uploadTo(f, content, 100)
 	require.NoError(t, err)
 	assert.Equal(t, "fil_1", resp.File.ID)
 	require.Len(t, srv.puts, 1)
@@ -141,25 +150,46 @@ func TestUploadSmallRejectsShortSource(t *testing.T) {
 	srv := newFakeUploadServer(t, "")
 	f := newFakeFs(rtFunc(srv.roundTrip))
 
-	_, err := f.uploadFile(context.Background(), strings.NewReader(strings.Repeat("a", 60)), "file.txt", 100, time.Time{}, "text/plain; charset=utf-8", "", nil)
+	_, err := uploadTo(f, strings.Repeat("a", 60), 100)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Contains(t, err.Error(), "expected 100 bytes in input, but got 60")
 }
 
-func TestUploadSmallDoesNotResendDrainedBody(t *testing.T) {
-	// A retried PUT would resend an already-consumed reader, i.e. an
-	// empty body, which the server would store as an empty file. The
-	// single PUT therefore must not be retried at the low level.
+func TestUploadSmallResendsWholeBody(t *testing.T) {
 	srv := newFakeUploadServer(t, "")
-	srv.failFirst["/api/upload/upl_1"] = true
+	srv.failFirst["/api/upload/file"] = true
 	f := newFakeFs(rtFunc(srv.roundTrip))
-
 	content := strings.Repeat("a", 100)
-	_, err := f.uploadFile(context.Background(), strings.NewReader(content), "file.txt", 100, time.Time{}, "text/plain; charset=utf-8", "", nil)
-	require.Error(t, err)
-	require.Len(t, srv.puts, 1, "the PUT must not be retried with a drained body")
+
+	_, err := uploadTo(f, content, 100)
+	require.NoError(t, err)
+	require.Len(t, srv.puts, 2)
 	assert.Equal(t, content, string(srv.puts[0]))
+	assert.Equal(t, content, string(srv.puts[1]))
+}
+
+func TestUploadCutoff(t *testing.T) {
+	for _, test := range []struct{ option, memory, want fs.SizeSuffix }{
+		{10 * fs.Mebi, -1, 10 * fs.Mebi},
+		{fs.Gibi, -1, oneShotServerMax},
+		{10 * fs.Mebi, 8 * fs.Mebi, 4 * fs.Mebi},
+	} {
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.MaxBufferMemory = test.memory
+		f := &Fs{opt: Options{UploadCutoff: test.option}}
+		assert.Equal(t, int64(test.want), f.uploadCutoff(ctx))
+	}
+}
+
+func TestUploadEmptyFile(t *testing.T) {
+	srv := newFakeUploadServer(t, "")
+	f := newFakeFs(rtFunc(srv.roundTrip))
+	f.opt.UploadCutoff = 0
+
+	_, err := uploadTo(f, "", 0)
+	require.NoError(t, err)
+	assert.Len(t, srv.puts, 1, "an upload in parts can't be empty")
 }
 
 const threeParts = `{"part_size":4,"total_parts":3}`
@@ -167,9 +197,10 @@ const threeParts = `{"part_size":4,"total_parts":3}`
 func TestUploadMultipartAssemblesAllBytes(t *testing.T) {
 	srv := newFakeUploadServer(t, threeParts)
 	f := newFakeFs(rtFunc(srv.roundTrip))
+	f.opt.UploadCutoff = 0
 	content := "0123456789"
 
-	resp, err := f.uploadFile(context.Background(), strings.NewReader(content), "file.txt", 10, time.Time{}, "text/plain; charset=utf-8", "", nil)
+	resp, err := uploadTo(f, content, 10)
 	require.NoError(t, err)
 	assert.Equal(t, "fil_1", resp.File.ID)
 	assert.Equal(t, 1, srv.completes)
@@ -184,8 +215,9 @@ func TestUploadMultipartRejectsShortSource(t *testing.T) {
 	// and the upload must not be completed.
 	srv := newFakeUploadServer(t, threeParts)
 	f := newFakeFs(rtFunc(srv.roundTrip))
+	f.opt.UploadCutoff = 0
 
-	_, err := f.uploadFile(context.Background(), strings.NewReader("01234567"), "file.txt", 10, time.Time{}, "text/plain; charset=utf-8", "", nil)
+	_, err := uploadTo(f, "01234567", 10)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Contains(t, err.Error(), "expected 10 bytes in input, but got 8")
@@ -199,8 +231,9 @@ func TestUploadMultipartRetriesPartWithFullBody(t *testing.T) {
 	srv := newFakeUploadServer(t, threeParts)
 	srv.failFirst["/api/upload/upl_1/part/2"] = true
 	f := newFakeFs(rtFunc(srv.roundTrip))
+	f.opt.UploadCutoff = 0
 
-	_, err := f.uploadFile(context.Background(), strings.NewReader("0123456789"), "file.txt", 10, time.Time{}, "text/plain; charset=utf-8", "", nil)
+	_, err := uploadTo(f, "0123456789", 10)
 	require.NoError(t, err)
 	require.Len(t, srv.parts[2], 2, "part 2 should have been sent twice")
 	assert.Equal(t, "4567", string(srv.parts[2][0]))
@@ -219,15 +252,14 @@ func TestUploadAbortsTheSessionOnFailure(t *testing.T) {
 		content   string
 		size      int64
 	}{
-		{"small file short source", "", "0123", 10},
 		{"multipart short source", `{"part_size":5,"total_parts":4}`, "aabbccddeeffggh", 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := newFakeUploadServer(t, tc.resumable)
 			f := newFakeFs(rtFunc(srv.roundTrip))
+			f.opt.UploadCutoff = 0
 
-			_, err := f.uploadFile(context.Background(), strings.NewReader(tc.content),
-				"file.txt", tc.size, time.Time{}, "text/plain; charset=utf-8", "", nil)
+			_, err := uploadTo(f, tc.content, tc.size)
 
 			require.Error(t, err)
 			assert.Equal(t, 1, srv.aborts)
@@ -237,11 +269,11 @@ func TestUploadAbortsTheSessionOnFailure(t *testing.T) {
 
 // A successful upload must not abort anything
 func TestUploadDoesNotAbortOnSuccess(t *testing.T) {
-	srv := newFakeUploadServer(t, "")
+	srv := newFakeUploadServer(t, threeParts)
 	f := newFakeFs(rtFunc(srv.roundTrip))
+	f.opt.UploadCutoff = 0
 
-	_, err := f.uploadFile(context.Background(), strings.NewReader(strings.Repeat("a", 10)),
-		"file.txt", 10, time.Time{}, "text/plain; charset=utf-8", "", nil)
+	_, err := uploadTo(f, strings.Repeat("a", 10), 10)
 
 	require.NoError(t, err)
 	assert.Equal(t, 0, srv.aborts)

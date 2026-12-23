@@ -11,6 +11,7 @@ import (
 
 	"github.com/rclone/rclone/backend/dosya/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/stretchr/testify/assert"
@@ -223,8 +224,9 @@ func TestListWhatWasWritten(t *testing.T) {
 			_, err := f.Put(ctx, strings.NewReader("x"), upload("c/new", "x"))
 			return err
 		},
-		"Move": func(f *Fs, o fs.Object) error { _, err := f.Move(ctx, o, "d/moved"); return err },
-		"Copy": func(f *Fs, o fs.Object) error { _, err := f.Copy(ctx, o, "d/copied"); return err },
+		"Move":       func(f *Fs, o fs.Object) error { _, err := f.Move(ctx, o, "d/moved"); return err },
+		"Copy":       func(f *Fs, o fs.Object) error { _, err := f.Copy(ctx, o, "d/copied"); return err },
+		"PutInParts": func(f *Fs, o fs.Object) error { return copyInChunks(ctx, f, "c/new", "content") },
 	} {
 		for when, list := range map[string]func(s *fakeServer, f *Fs, write func()){
 			"AfterTree": func(s *fakeServer, f *Fs, write func()) {
@@ -325,6 +327,19 @@ func TestReplacedFolder(t *testing.T) {
 				return src.Fs().(*Fs).DirMove(ctx, f, "dir", "other")
 			},
 			want: map[string]string{"src": "source", "other/file": "new"},
+		},
+		"Put": {
+			do: func(t *testing.T, f *Fs, src fs.Object) error {
+				_, err := f.Put(ctx, strings.NewReader("x"), upload("dir/dst", "x"))
+				assert.True(t, fserrors.IsRetryError(err), "rclone has to send it again")
+				_, err = f.Put(ctx, strings.NewReader("x"), upload("dir/dst", "x"))
+				return err
+			},
+			want: map[string]string{"src": "source", "root/dir/file": "new", "root/dir/dst": "x"},
+		},
+		"PutInParts": {
+			do:   func(t *testing.T, f *Fs, src fs.Object) error { return copyInChunks(ctx, f, "dir/dst", "content") },
+			want: map[string]string{"src": "source", "root/dir/file": "new", "root/dir/dst": "content"},
 		},
 	} {
 		for _, replaced := range []string{"root/dir", "root"} {

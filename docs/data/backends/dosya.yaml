@@ -14,11 +14,13 @@ remote: 'TestDosya:'
 features:
 - About
 - CanHaveEmptyDirectories
+- ChunkWriterDoesntSeek
 - Copy
 - DirCacheFlush
 - DirMove
 - ListR
 - Move
+- OpenChunkWriter
 - PublicLink
 - Purge
 - ReadMimeType

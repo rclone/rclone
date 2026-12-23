@@ -3,6 +3,7 @@ package dosya
 import (
 	"cmp"
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -39,6 +40,7 @@ type fakeServer struct {
 
 	noTree   bool // the server is from before GET /api/sync/tree
 	maxFiles int  // most files in an answer to that
+	parallel bool // parts can be sent before the first one is there
 }
 
 type fakeFolder struct {
@@ -54,7 +56,11 @@ type fakeFile struct {
 
 type fakeUpload struct {
 	api.UploadInitRequest
+	total int            // number of parts, 0 if it isn't known
+	parts map[int]string // by number
 }
+
+const fakePartSize = 5
 
 // fakeHook gets a request instead of serve, which answers it
 type fakeHook func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc)
@@ -70,16 +76,19 @@ func newFakeServer(t testing.TB) *fakeServer {
 	}
 	mux := http.NewServeMux()
 	for route, answer := range map[string]func(r *http.Request) (status int, out any){
-		"GET /api/files":             s.list,
-		"GET /api/sync/tree":         s.tree,
-		"POST /api/folders":          s.createFolder,
-		"DELETE /api/folders/{id}":   s.deleteFolder,
-		"PUT /api/folders/{id}/move": s.moveFolder,
-		"DELETE /api/files/{id}":     s.deleteFile,
-		"PUT /api/files/{id}/move":   s.moveFile,
-		"POST /api/files/{id}/copy":  s.copyFile,
-		"POST /api/upload/init":      s.initUpload,
-		"PUT /api/upload/{id}":       s.uploadFile,
+		"GET /api/files":                   s.list,
+		"GET /api/sync/tree":               s.tree,
+		"POST /api/folders":                s.createFolder,
+		"DELETE /api/folders/{id}":         s.deleteFolder,
+		"PUT /api/folders/{id}/move":       s.moveFolder,
+		"DELETE /api/files/{id}":           s.deleteFile,
+		"PUT /api/files/{id}/move":         s.moveFile,
+		"POST /api/files/{id}/copy":        s.copyFile,
+		"POST /api/upload/init":            s.initUpload,
+		"PUT /api/upload/file":             s.uploadFile,
+		"PUT /api/upload/{id}/part/{part}": s.uploadPart,
+		"POST /api/upload/{id}/complete":   s.completeUpload,
+		"DELETE /api/upload/{id}":          s.abortUpload,
 	} {
 		s.handle(mux, route, func(w http.ResponseWriter, r *http.Request) {
 			s.mu.Lock()
@@ -539,16 +548,58 @@ func (s *fakeServer) initUpload(r *http.Request) (int, any) {
 	}
 	id := s.newID("upl")
 	s.uploads[id] = upload
-	return http.StatusCreated, api.UploadInitResponse{Response: api.Response{OK: true}, SessionID: id}
+	upload.parts, upload.total = map[int]string{}, int((upload.FileSize+fakePartSize-1)/fakePartSize)
+	return http.StatusCreated, map[string]any{"ok": true, "session_id": id, "resumable": map[string]any{
+		"part_size": fakePartSize, "total_parts": upload.total, "parallel_parts": s.parallel,
+	}}
 }
 
 func (s *fakeServer) uploadFile(r *http.Request) (int, any) {
+	q := r.URL.Query()
+	content, err := io.ReadAll(r.Body)
+	if sum := sha256.Sum256(content); err != nil || r.Header.Get(clientSHA256Header) != hex.EncodeToString(sum[:]) {
+		return refuse(http.StatusBadRequest, "SHA-256 differs")
+	}
+	var fileID *string
+	if q.Has("file_id") {
+		id := q.Get("file_id")
+		fileID = &id
+	}
+	return s.uploaded(r, q.Get("folder_id"), q.Get("file_name"), fileID, string(content))
+}
+
+func (s *fakeServer) uploadPart(r *http.Request) (int, any) {
 	upload := s.uploads[r.PathValue("id")]
+	n, _ := strconv.Atoi(r.PathValue("part"))
 	content, err := io.ReadAll(r.Body)
 	if upload == nil || err != nil {
 		return refuse(http.StatusNotFound, "Upload session not found")
 	}
-	return s.uploaded(r, idOf(upload.FolderID), upload.FileName, upload.FileID, string(content))
+	if n > upload.total || len(content) > fakePartSize || (len(content) < fakePartSize && n != upload.total) {
+		return refuse(http.StatusBadRequest, "Wrong size or number")
+	}
+	upload.parts[n] = string(content)
+	return http.StatusOK, map[string]any{"ok": true, "part_number": n, "etag": fmt.Sprintf("%x", md5.Sum(content))}
+}
+
+func (s *fakeServer) completeUpload(r *http.Request) (int, any) {
+	upload := s.uploads[r.PathValue("id")]
+	if upload == nil {
+		return refuse(http.StatusNotFound, "Upload session not found")
+	}
+	content := ""
+	for n := range len(upload.parts) {
+		content += upload.parts[n+1]
+	}
+	if len(upload.parts) != upload.total || int64(len(content)) != upload.FileSize {
+		return refuse(http.StatusBadRequest, "Parts are missing")
+	}
+	return s.uploaded(r, idOf(upload.FolderID), upload.FileName, upload.FileID, content)
+}
+
+func (s *fakeServer) abortUpload(r *http.Request) (int, any) {
+	delete(s.uploads, r.PathValue("id"))
+	return http.StatusOK, api.Response{OK: true}
 }
 
 // uploaded stores a file that has been uploaded

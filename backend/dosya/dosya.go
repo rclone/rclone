@@ -16,6 +16,7 @@ import (
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
@@ -61,16 +62,29 @@ from.`,
 			Help: `Concurrency for multipart uploads.
 
 This is the number of parts of the same file that are uploaded
-concurrently. The first part is always uploaded on its own, because
-the server creates the upload when it receives it.
+concurrently. They are held in memory for that, so this takes up to
+` + "`--transfers`" + ` times this many parts. The server decides on their size,
+which is 10 MiB for files up to 100 GB.
 
-Each part in flight is held in memory, so memory use grows with
-this value times the part size the server chooses.
+Files of at least ` + "`--multi-thread-cutoff`" + ` are not held in memory. Of
+those ` + "`--transfers`" + ` times this many parts are uploaded concurrently
+even if there is only one file.
 
-If you are uploading large files over high-speed links and these
-uploads do not fully utilize your bandwidth, then increasing this
-may help to speed up the transfers.`,
+If you are uploading small numbers of large files over high-speed links
+and these uploads do not fully utilize your bandwidth, then increasing
+this may help to speed up the transfers.`,
 			Default:  4,
+			Advanced: true,
+		}, {
+			Name: "upload_cutoff",
+			Help: `Cutoff for switching to multipart upload.
+
+Files up to this size are uploaded in a single request, which is quicker
+for small files. They are held in memory while they are uploaded, so that
+the request can be retried.
+
+The maximum is 50 MiB and larger values are treated as that.`,
+			Default:  defaultUploadCutoff,
 			Advanced: true,
 		}, {
 			Name:     config.ConfigEncoding,
@@ -95,6 +109,7 @@ type Options struct {
 	WorkspaceID       string               `config:"workspace_id"`
 	APIURL            string               `config:"api_url"`
 	UploadConcurrency int                  `config:"upload_concurrency"`
+	UploadCutoff      fs.SizeSuffix        `config:"upload_cutoff"`
 	Enc               encoder.MultiEncoder `config:"encoding"`
 }
 
@@ -115,6 +130,8 @@ type Fs struct {
 	listings *listings
 	// Folders being made, so files going to the same one wait for it
 	making *singleflight.Group
+	// Takes one for each part being uploaded
+	parts chan struct{}
 }
 
 // Object represents a dosya.dev file
@@ -326,8 +343,7 @@ func (f *Fs) Precision() time.Duration {
 
 // Hashes returns the supported hash types of the filesystem
 func (f *Fs) Hashes() hash.Set {
-	// The server computes and stores the SHA-256 of a single-shot upload's
-	// bytes; multipart uploads have none (see Object.Hash).
+	// The server computes this for every file (see Object.Hash)
 	return hash.NewHashSet(hash.SHA256)
 }
 
@@ -354,6 +370,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		listings: newListings(),
 		rootMu:   new(sync.RWMutex),
 		making:   new(singleflight.Group),
+		parts:    make(chan struct{}, max(opt.UploadConcurrency, 1)*max(fs.GetConfig(ctx).Transfers, 1)),
 	}
 
 	// No DuplicateFiles: an upload that names no existing file but whose
@@ -364,6 +381,7 @@ func NewFs(ctx context.Context, name string, root string, config configmap.Mappe
 		CaseInsensitive:         false,
 		CanHaveEmptyDirectories: true,
 		ReadMimeType:            true,
+		ChunkWriterDoesntSeek:   true,
 	}).Fill(ctx, f)
 
 	client := fshttp.NewClient(ctx)
@@ -520,47 +538,50 @@ func (f *Fs) flushDir(dir string) {
 }
 
 // Put uploads a new file
+//
+// No existence check first: the server makes an upload whose
+// (workspace, folder, name) is already taken a new VERSION of that file
+// and answers with the same file id (see NewFs), so uploading straight away
+// behaves exactly as Update would, without listing the folder for every
+// file. rclone's callers (operations.Copy, sync) have already looked the
+// destination up and call Update themselves when it exists.
 func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
-	existingObj, err := f.NewObject(ctx, src.Remote())
-	switch err {
-	case nil:
-		return existingObj, existingObj.Update(ctx, in, src, options...)
-	case fs.ErrorObjectNotFound:
-		return f.put(ctx, in, src, options...)
-	default:
-		return nil, err
-	}
+	return f.put(ctx, in, src, options...)
 }
 
 // put uploads src as a new file
 func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
-	remote := src.Remote()
-
-	dir, _ := dircache.SplitPath(remote)
-	directoryID, err := f.ensureDir(ctx, dir)
+	to, err := f.newTarget(ctx, src, src.Remote())
 	if err != nil {
 		return nil, err
 	}
-	defer f.listings.wrote(directoryID)
-
-	modTime := src.ModTime(ctx)
-	resp, err := f.uploadFile(ctx, in, remote, src.Size(), modTime, fs.MimeType(ctx, src), directoryID, nil)
-	if err != nil {
-		return nil, err
+	defer f.listings.wrote(to.dirID)
+	if to.fileID, err = f.otherSpelling(ctx, to); err != nil {
+		return nil, f.retryIfGone(err)
 	}
+	resp, err := f.uploadFile(ctx, in, src, to)
+	if err != nil {
+		return nil, f.retryIfGone(err)
+	}
+	return to.object(resp), nil
+}
 
-	return &Object{
-		fs:     f,
-		remote: remote,
-		file:   fileFromUpload(resp, modTime),
-	}, nil
+// retryIfGone has the upload that failed with err tried again if the folder, or
+// the file to replace, isn't there any more
+func (f *Fs) retryIfGone(err error) error {
+	if hasStatus(err, http.StatusNotFound) {
+		f.flushDir("")
+		return fserrors.RetryError(err)
+	}
+	return err
 }
 
 // fileFromUpload builds the FileItem for the object an upload just created.
 // The single-shot upload response omits updated_at, so the modification time
 // is taken from what was sent (modTime) rather than defaulting to the create
 // time - it is the time the server stored via the source-mtime header. The
-// SHA-256 comes straight from the response (empty for a multipart upload).
+// SHA-256 comes straight from the response (empty for a multipart upload, see
+// Object.Hash).
 func fileFromUpload(resp *api.UploadCompleteResponse, modTime time.Time) api.FileItem {
 	updatedAt := resp.File.CreatedAt
 	if !modTime.IsZero() {
@@ -842,9 +863,8 @@ func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
 	if t != hash.SHA256 {
 		return "", hash.ErrUnsupported
 	}
-	// May be "" - a multipart-uploaded object carries no server-side hash,
-	// which rclone treats as "hash unavailable for this object" (as it does
-	// for S3 multipart objects).
+	// This is "" for a file uploaded in parts a moment ago, as the server then
+	// computes it in the background
 	return o.file.ContentHash, nil
 }
 
@@ -866,23 +886,27 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 
 // Update replaces the file content
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
-	// Find the directory ID for this file
-	_, directoryID, err := o.fs.dirCache.FindPath(ctx, o.remote, false)
+	to, err := o.fs.newTarget(ctx, src, o.remote)
 	if err != nil {
 		return err
 	}
-	defer o.fs.listings.wrote(directoryID)
+	defer o.fs.listings.wrote(to.dirID)
 
-	// Upload as new version of existing file
-	fileID := o.file.ID
-	modTime := src.ModTime(ctx)
-	resp, err := o.fs.uploadFile(ctx, in, o.remote, src.Size(), modTime, fs.MimeType(ctx, src), directoryID, &fileID)
+	// Upload as new version of existing file, unless that was gone the last
+	// time this was tried
+	if fileID := o.file.ID; fileID != "" {
+		to.fileID = &fileID
+	}
+	resp, err := o.fs.uploadFile(ctx, in, src, to)
 	if err != nil {
-		return err
+		if hasStatus(err, http.StatusNotFound) {
+			o.file.ID = ""
+		}
+		return o.fs.retryIfGone(err)
 	}
 
 	// Update object metadata
-	o.file = fileFromUpload(resp, modTime)
+	o.file = fileFromUpload(resp, to.modTime)
 
 	return nil
 }
@@ -931,6 +955,7 @@ var (
 	_ fs.Abouter         = (*Fs)(nil)
 	_ fs.DirCacheFlusher = (*Fs)(nil)
 	_ fs.ListRer         = (*Fs)(nil)
+	_ fs.OpenChunkWriter = (*Fs)(nil)
 	_ dircache.DirCacher = (*Fs)(nil)
 	_ fs.Object          = (*Object)(nil)
 	_ fs.MimeTyper       = (*Object)(nil)

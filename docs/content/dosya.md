@@ -134,12 +134,11 @@ modification time is sent with the upload, so a copied or synced file keeps
 its original timestamp. Modification times cannot be changed after upload
 without re-uploading the file.
 
-dosya.dev supports SHA-256 checksums. The server computes the hash of a
-single-shot (small file) upload from the bytes it receives, so `rclone check`
-and hash-based sync work without downloading. Large files uploaded in multiple
-parts have no server-side hash (the parts are never re-read to hash the whole
-object), the same limitation the S3 backend has for multipart objects; those
-objects report an empty hash.
+dosya.dev supports SHA-256 checksums. The server computes them from the bytes
+it receives, so `rclone check` and hash-based sync work without downloading.
+Files that are uploaded in parts are verified part by part. They get their
+SHA-256 checksum later, when the server has read them again, which takes longer
+for larger files. Until then `rclone check` can only compare their size.
 
 ### Listing directories
 
@@ -280,16 +279,13 @@ Properties:
 
 dosya.dev only supports filenames up to 255 characters in length.
 
-Empty files (0 bytes) cannot be uploaded to dosya.dev.
-
 Upload requires knowing the file size in advance, so streaming
 uploads of unknown-size files are not supported.
 
 Each workspace limits the number of uploads a user can have in flight
-at once (5 by default, configurable in the workspace settings). When
+at once (20 by default, configurable in the workspace settings). When
 `--transfers` is set higher than that limit, rclone waits for a free
-upload slot rather than failing the transfer, retrying every 5 seconds
-for up to 10 minutes.
+upload slot rather than failing the transfer.
 
 ### Deleting files and directories
 

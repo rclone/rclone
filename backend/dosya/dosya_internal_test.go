@@ -148,7 +148,7 @@ func TestInitUploadWaitsForFreeSlot(t *testing.T) {
 	defer srv.Close()
 	f := newTestFs(srv)
 
-	resp, err := f.initUpload(context.Background(), "file.txt", 10, "text/plain", "", nil)
+	resp, err := f.initUpload(context.Background(), 10, "text/plain", target{f: f, dirID: rootID, remote: "file.txt"})
 	require.NoError(t, err)
 	assert.True(t, resp.OK)
 	assert.Equal(t, int32(3), calls.Load())
@@ -161,7 +161,7 @@ func TestInitUploadGivesUpWhenSlotsStayFull(t *testing.T) {
 	defer srv.Close()
 	f := newTestFs(srv)
 
-	_, err := f.initUpload(context.Background(), "file.txt", 10, "text/plain", "", nil)
+	_, err := f.initUpload(context.Background(), 10, "text/plain", target{f: f, dirID: rootID, remote: "file.txt"})
 	require.Error(t, err)
 	var apiErr *api.Error
 	require.ErrorAs(t, err, &apiErr)
@@ -180,7 +180,7 @@ func TestInitUploadStopsWaitingWhenContextCancelled(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	_, err := f.initUpload(ctx, "file.txt", 10, "text/plain", "", nil)
+	_, err := f.initUpload(ctx, 10, "text/plain", target{f: f, dirID: rootID, remote: "file.txt"})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 5*time.Second)
@@ -373,6 +373,23 @@ func TestLostAnswers(t *testing.T) {
 			"DELETE /api/folders/{id}",
 			func(f *Fs, src fs.Object) error { return f.Rmdir(ctx, "empty") },
 			old,
+		},
+		"Put": {
+			"PUT /api/upload/file",
+			func(f *Fs, src fs.Object) error {
+				_, err := f.Put(ctx, strings.NewReader("x"), upload("new", "x"))
+				return err
+			},
+			map[string]string{"dir/src": "source", "dir/dst": "old", "new": "x"},
+		},
+		"PutInParts": {
+			"POST /api/upload/{id}/complete",
+			func(f *Fs, src fs.Object) error {
+				f.opt.UploadCutoff = 0
+				_, err := f.Put(ctx, strings.NewReader("content"), upload("new", "content"))
+				return err
+			},
+			map[string]string{"dir/src": "source", "dir/dst": "old", "new": "content"},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
