@@ -792,3 +792,51 @@ func TestRWCacheUpdate(t *testing.T) {
 		fstest.AssertTimeEqualWithPrecision(t, filename, modTime, fi.ModTime(), r.Fremote.Precision())
 	}
 }
+
+// Test --vfs-cache-max-file-size only caches files up to the limit
+func TestRWCacheMaxFileSize(t *testing.T) {
+	for _, test := range []struct {
+		limit    fs.SizeSuffix
+		wantRW   bool
+		testName string
+	}{
+		{limit: -1, wantRW: true, testName: "off"},
+		{limit: 100, wantRW: true, testName: "larger"},
+		{limit: 16, wantRW: true, testName: "equal"},
+		{limit: 15, wantRW: false, testName: "smaller"},
+		{limit: 0, wantRW: false, testName: "zero"},
+	} {
+		t.Run(test.testName, func(t *testing.T) {
+			opt := vfscommon.Opt
+			opt.CacheMode = vfscommon.CacheModeFull
+			opt.CacheMaxFileSize = test.limit
+			opt.WriteBack = writeBackDelay
+			r, vfs := newTestVFSOpt(t, &opt)
+
+			file1 := r.WriteObject(context.Background(), "file1", "0123456789abcdef", t1)
+			r.CheckRemoteItems(t, file1)
+
+			h, err := vfs.OpenFile("file1", os.O_RDONLY, 0)
+			require.NoError(t, err)
+			defer func() {
+				require.NoError(t, h.Close())
+			}()
+
+			_, isRW := h.(*RWFileHandle)
+			_, isRead := h.(*ReadFileHandle)
+			assert.Equal(t, test.wantRW, isRW)
+			assert.Equal(t, !test.wantRW, isRead)
+
+			// Whatever the handle, the contents must read back
+			buf := make([]byte, 16)
+			n, err := h.ReadAt(buf, 0)
+			if err != nil {
+				require.Equal(t, io.EOF, err)
+			}
+			assert.Equal(t, "0123456789abcdef", string(buf[:n]))
+
+			// Only cached files should be in the disk cache
+			assert.Equal(t, test.wantRW, vfs.cache.Exists("file1"))
+		})
+	}
+}
