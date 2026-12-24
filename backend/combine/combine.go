@@ -728,6 +728,40 @@ func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 	}
 }
 
+// addAboutUsage adds src into dst, clearing dst fields that are unset in src.
+func addAboutUsage(dst, src *fs.Usage) {
+	if src.Total != nil && dst.Total != nil {
+		*dst.Total += *src.Total
+	} else {
+		dst.Total = nil
+	}
+	if src.Used != nil && dst.Used != nil {
+		*dst.Used += *src.Used
+	} else {
+		dst.Used = nil
+	}
+	if src.Trashed != nil && dst.Trashed != nil {
+		*dst.Trashed += *src.Trashed
+	} else {
+		dst.Trashed = nil
+	}
+	if src.Other != nil && dst.Other != nil {
+		*dst.Other += *src.Other
+	} else {
+		dst.Other = nil
+	}
+	if src.Free != nil && dst.Free != nil {
+		*dst.Free += *src.Free
+	} else {
+		dst.Free = nil
+	}
+	if src.Objects != nil && dst.Objects != nil {
+		*dst.Objects += *src.Objects
+	} else {
+		dst.Objects = nil
+	}
+}
+
 // About gets quota information from the Fs
 func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 	usage := &fs.Usage{
@@ -738,11 +772,17 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 		Free:    new(int64),
 		Objects: new(int64),
 	}
+	seenVolumes := make(map[string]struct{})
 	for _, u := range f.upstreams {
 		doAbout := u.f.Features().About
 		if doAbout == nil {
 			continue
 		}
+		volumeGroup := fs.AboutVolumeGroup(u.f)
+		if _, found := seenVolumes[volumeGroup]; found {
+			continue
+		}
+		seenVolumes[volumeGroup] = struct{}{}
 		usg, err := doAbout(ctx)
 		if errors.Is(err, fs.ErrorDirNotFound) {
 			continue
@@ -750,36 +790,7 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 		if err != nil {
 			return nil, err
 		}
-		if usg.Total != nil && usage.Total != nil {
-			*usage.Total += *usg.Total
-		} else {
-			usage.Total = nil
-		}
-		if usg.Used != nil && usage.Used != nil {
-			*usage.Used += *usg.Used
-		} else {
-			usage.Used = nil
-		}
-		if usg.Trashed != nil && usage.Trashed != nil {
-			*usage.Trashed += *usg.Trashed
-		} else {
-			usage.Trashed = nil
-		}
-		if usg.Other != nil && usage.Other != nil {
-			*usage.Other += *usg.Other
-		} else {
-			usage.Other = nil
-		}
-		if usg.Free != nil && usage.Free != nil {
-			*usage.Free += *usg.Free
-		} else {
-			usage.Free = nil
-		}
-		if usg.Objects != nil && usage.Objects != nil {
-			*usage.Objects += *usg.Objects
-		} else {
-			usage.Objects = nil
-		}
+		addAboutUsage(usage, usg)
 	}
 	return usage, nil
 }
