@@ -58,6 +58,8 @@ const (
 	defaultChunkSize            = 10 * fs.Mebi
 	chunkSizeMultiple           = 320 * fs.Kibi
 	defaultTenantAPIVersion     = "v2.0"
+	rootPath                    = "/root"            // path of the root of the drive
+	appFolderPath               = "/special/approot" // path of the app folder on the drive
 	// maxSinglePartSize is the size at which Graph stops accepting an upload in a
 	// single request (PUT /items/{id}/content). Microsoft documents this as
 	// "250 MB", see
@@ -84,6 +86,7 @@ var (
 
 	scopeAccess             = fs.SpaceSepList{"Files.Read", "Files.ReadWrite", "Files.Read.All", "Files.ReadWrite.All", "Sites.Read.All", "offline_access"}
 	scopeAccessWithoutSites = fs.SpaceSepList{"Files.Read", "Files.ReadWrite", "Files.Read.All", "Files.ReadWrite.All", "offline_access"}
+	scopeAccessAppFolder    = fs.SpaceSepList{"Files.ReadWrite.AppFolder", "offline_access"}
 
 	// When using client credential OAuth flow, scope of .default is required in order
 	// to use the permissions configured for the application within the tenant
@@ -261,6 +264,24 @@ request on their own.`,
 			Default:  false,
 			Advanced: true,
 			Hide:     fs.OptionHideBoth,
+		}, {
+			Name: "app_folder",
+			Help: `Use the application folder as the root.
+
+If set rclone will only request permission to access its own
+application folder (Files.ReadWrite.AppFolder) instead of the whole of
+your OneDrive, and will use that folder as the root of the remote.
+This overrides access_scopes and can't be used with root_folder_id or
+client_credentials.
+
+The folder is called "Apps/NAME" where NAME is the name of the
+application the client_id belongs to. OneDrive creates it when it is
+first used.
+
+If you change this option on an existing remote you will need to
+reconnect it with "rclone config reconnect remote:".`,
+			Default:  false,
+			Advanced: true,
 		}, {
 			Name: "expose_onenote_files",
 			Help: `Set to make OneNote files show up in directory listings.
@@ -623,6 +644,12 @@ func makeOauthConfig(ctx context.Context, opt *Options) (*oauthutil.Config, erro
 	if opt.DisableSitePermission {
 		oauthConfig.Scopes = scopeAccessWithoutSites
 	}
+	if opt.AppFolder {
+		if opt.ClientCredentials {
+			return nil, fmt.Errorf("app_folder can't be used with %s as its permissions are set in the application", config.ConfigClientCredentials)
+		}
+		oauthConfig.Scopes = scopeAccessAppFolder
+	}
 
 	// Construct the auth URLs
 	prefix := commonPathPrefix
@@ -674,6 +701,9 @@ func Config(ctx context.Context, name string, m configmap.Mapper, conf fs.Config
 
 	switch conf.State {
 	case "choose_type":
+		if opt.AppFolder {
+			return fs.ConfigGoto("app_folder")
+		}
 		return fs.ConfigChooseExclusiveFixed("choose_type_done", "config_type", "Type of connection", []fs.OptionExample{{
 			Value: "onedrive",
 			Help:  "OneDrive Personal or Business",
@@ -699,6 +729,26 @@ func Config(ctx context.Context, name string, m configmap.Mapper, conf fs.Config
 	case "choose_type_done":
 		// Jump to next state according to config chosen
 		return fs.ConfigGoto(conf.Result)
+	case "app_folder":
+		// An account can have more than one drive, so read which one the
+		// app folder is on.
+		opts := rest.Opts{
+			Method:  "GET",
+			RootURL: graphURL,
+			Path:    "/me/drive" + appFolderPath,
+		}
+		var item api.Item
+		_, err = srv.CallJSON(ctx, &opts, nil, &item)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query app folder: %w", err)
+		}
+		parent := item.GetParentReference()
+		if parent == nil || parent.DriveID == "" {
+			return nil, errors.New("failed to query app folder: drive ID not returned")
+		}
+		m.Set(configDriveID, parent.DriveID)
+		m.Set(configDriveType, parent.DriveType)
+		return nil, nil
 	case "onedrive":
 		return chooseDrive(ctx, name, m, srv, chooseDriveOpt{
 			opts: rest.Opts{
@@ -825,6 +875,7 @@ type Options struct {
 	DriveType               string               `config:"drive_type"`
 	RootFolderID            string               `config:"root_folder_id"`
 	DisableSitePermission   bool                 `config:"disable_site_permission"`
+	AppFolder               bool                 `config:"app_folder"`
 	ClientCredentials       bool                 `config:"client_credentials"`
 	AccessScopes            fs.SpaceSepList      `config:"access_scopes"`
 	Tenant                  string               `config:"tenant"`
@@ -1281,6 +1332,10 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	err = checkUploadCutoff(opt.UploadCutoff)
 	if err != nil {
 		return nil, fmt.Errorf("onedrive: upload cutoff: %w", err)
+	}
+
+	if opt.AppFolder && opt.RootFolderID != "" {
+		return nil, errors.New("app_folder and root_folder_id can't be used together")
 	}
 
 	if opt.DriveID == "" || opt.DriveType == "" {
@@ -1755,9 +1810,18 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) (
 	err = listDelta(f.newOptsCall(directoryID, "GET", "/delta"))
 	// Some drives only support delta listings at the root of the
 	// drive, in which case list the whole drive and filter out the
-	// items outside dir.
+	// items outside dir. The app folder isn't at the root of the
+	// drive so list it conventionally.
 	var apiErr *api.Error
 	if err != nil && len(seen) == 0 && errors.As(err, &apiErr) {
+		if f.opt.AppFolder {
+			fs.Debugf(f, "Delta listing of directory failed, listing conventionally instead: %v", err)
+			err = listFolder(dir)
+			if err != nil {
+				return err
+			}
+			return list.Flush()
+		}
 		fs.Debugf(f, "Delta listing of directory failed, listing from the root of the drive instead: %v", err)
 		err = listDelta(rest.Opts{
 			Method: "GET",
@@ -3206,6 +3270,15 @@ func (f *Fs) newOptsCall(normalizedID string, method string, route string) (opts
 	}
 }
 
+// driveRoot returns the path on the drive of the folder which paths are
+// relative to, which is the root of the drive or the app folder.
+func (f *Fs) driveRoot() string {
+	if f.opt.AppFolder {
+		return appFolderPath
+	}
+	return rootPath
+}
+
 func escapeSingleQuote(str string) string {
 	return strings.ReplaceAll(str, "'", "''")
 }
@@ -3255,9 +3328,9 @@ func (f *Fs) newOptsCallWithIDPath(normalizedID string, leaf string, isPath bool
 // or https://{Endpoint}/drives/{driveID}/root/children('@a1')/{route}?@a1=URLEncode({path})
 func (f *Fs) newOptsCallWithRootPath(path string, method string, route string) (opts rest.Opts) {
 	path = strings.TrimSuffix(path, "/")
-	newURL := "/root:/" + withTrailingColon(rest.URLPathEscape(f.opt.Enc.FromStandardPath(path))) + route
+	newURL := f.driveRoot() + ":/" + withTrailingColon(rest.URLPathEscape(f.opt.Enc.FromStandardPath(path))) + route
 	if f.opt.Region == regionCN {
-		newURL = "/root/children('@a1')" + route + "?@a1=" + url.QueryEscape("'"+escapeSingleQuote(f.opt.Enc.FromStandardPath(path))+"'")
+		newURL = f.driveRoot() + "/children('@a1')" + route + "?@a1=" + url.QueryEscape("'"+escapeSingleQuote(f.opt.Enc.FromStandardPath(path))+"'")
 	}
 	return rest.Opts{
 		Method: method,
@@ -3270,7 +3343,7 @@ func (f *Fs) newOptsCallWithRootPath(path string, method string, route string) (
 // If present in cache, then use ID + Path variant, else fallback into RootPath variant
 func (f *Fs) newOptsCallWithPath(ctx context.Context, path string, method string, route string) (opts rest.Opts) {
 	if path == "" {
-		url := "/root" + route
+		url := f.driveRoot() + route
 		return rest.Opts{
 			Method: method,
 			Path:   url,
@@ -3410,7 +3483,7 @@ func (f *Fs) buildDriveDeltaOpts(token, nextLink string) rest.Opts {
 	return rest.Opts{
 		Method:     "GET",
 		RootURL:    rootURL,
-		Path:       "/" + f.driveID + "/root/delta",
+		Path:       "/" + f.driveID + f.driveRoot() + "/delta",
 		Parameters: map[string][]string{"token": {token}},
 	}
 }
@@ -3429,23 +3502,28 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
 			return "", err
 		}
 
+		if f.opt.AppFolder {
+			// Paths in the directory cache are only relative to f.root
+			// once it has been found, and it may have just been created.
+			err = f.dirCache.FindRoot(ctx, false)
+			if errors.Is(err, fs.ErrorDirNotFound) {
+				delta.Value = nil
+			} else if err != nil {
+				return "", err
+			}
+		}
+
 		for _, item := range delta.Value {
 			isDriveRootFolder := item.GetParentReference().ID == ""
 			if isDriveRootFolder {
 				continue
 			}
 
-			fullPath, err := getItemFullPath(&item)
+			relName, insideRoot, err := f.changeNotifyPath(&item)
 			if err != nil {
 				fs.Errorf(f, "Could not get item full path: %s", err)
 				continue
 			}
-
-			if fullPath == f.root {
-				continue
-			}
-
-			relName, insideRoot := getRelativePathInsideBase(f.root, fullPath)
 			if !insideRoot {
 				continue
 			}
@@ -3467,6 +3545,27 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
 		}
 		nextLink = delta.NextLink
 	}
+}
+
+// changeNotifyPath returns the path of item relative to f.root and whether
+// it is inside it.
+func (f *Fs) changeNotifyPath(item *api.Item) (relName string, insideRoot bool, err error) {
+	if f.opt.AppFolder {
+		// The API returns paths from the root of the drive and the app
+		// folder can be renamed, so find the parent by ID. If it isn't
+		// in the cache then nothing has listed it.
+		parent, ok := f.dirCache.GetInv(item.GetParentReference().GetID())
+		if !ok {
+			return "", false, nil
+		}
+		return path.Join(parent, f.opt.Enc.ToStandardName(item.GetName())), true, nil
+	}
+	fullPath, err := getItemFullPath(item)
+	if err != nil || fullPath == f.root {
+		return "", false, err
+	}
+	relName, insideRoot = getRelativePathInsideBase(f.root, fullPath)
+	return relName, insideRoot, nil
 }
 
 func getItemFullPath(item *api.Item) (fullPath string, err error) {

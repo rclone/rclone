@@ -291,6 +291,50 @@ Since the exact expiry time cannot be determined from web traffic,
 set the expiry to a future date. Note that the token will eventually
 expire and you will need to repeat the process to obtain a new one.
 
+### Application folder
+
+By default rclone asks for permission to access all the files in your
+OneDrive. If you set the `app_folder` option to `true` then rclone
+will only ask for the `Files.ReadWrite.AppFolder` permission, which
+gives it access to its own application folder and nothing else. This is
+useful if you are running rclone on a machine you don't want to trust
+with all your files, for example to upload backups.
+
+The application folder is used as the root of the remote, so
+`remote:backup` is the directory `backup` in the application folder.
+You can see it in the OneDrive web interface as `Apps/NAME`, where
+`NAME` is the name of the application the `client_id` belongs to. For
+rclone's default Client ID this is `Apps/rclone`. OneDrive creates the
+folder when it is first used.
+
+To make a remote which uses the application folder run:
+
+```console
+rclone config create remote onedrive app_folder true
+```
+
+If you set `app_folder` on an existing remote then you need to run
+`rclone config reconnect remote:` to get a token with the new
+permission.
+
+**Warning**: if you have ever given the same Client ID wider access to a
+personal Microsoft account, then Microsoft adds the permissions you
+granted before to the new token, even though rclone didn't ask for
+them. The token can then access all your files, although rclone will
+only use the application folder. This applies to rclone's default
+Client ID if you have used it for another OneDrive remote. To be sure
+the token is restricted, [make your own Client ID](#getting-your-own-client-id-and-key)
+and only use it with `app_folder`.
+
+Note that:
+
+- The application folder belongs to the Client ID, so if you change
+  `client_id` rclone will use a different folder.
+- If you use your own Client ID then add the
+  `Files.ReadWrite.AppFolder` and `offline_access` permissions to it.
+- This has been tested with OneDrive Personal but not with OneDrive for
+  Business.
+
 ### Modification times and hashes
 
 OneDrive allows modification times to be set on objects accurate to 1
