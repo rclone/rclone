@@ -20,6 +20,7 @@ import (
 	"strconv"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/readers"
@@ -117,7 +118,7 @@ func (f *Fs) Upload(ctx context.Context, in io.Reader, size int64, contentType, 
 // to an io.Closer and close it after each attempt — the chunk buffer is
 // pool-backed, so an early close would free its pages and a retry would then
 // read a dead buffer. The upload loop owns the buffer's lifetime.
-func (rx *resumableUpload) makeRequest(ctx context.Context, start int64, body io.ReadSeeker, reqSize int64) *http.Request {
+func (rx *resumableUpload) makeRequest(ctx context.Context, start int64, body io.Reader, reqSize int64) *http.Request {
 	req, _ := http.NewRequestWithContext(ctx, "POST", rx.URI, readers.NoCloser(body))
 	req.ContentLength = reqSize
 	totalSize := "*"
@@ -134,9 +135,9 @@ func (rx *resumableUpload) makeRequest(ctx context.Context, start int64, body io
 }
 
 // Transfer a chunk - caller must call googleapi.CloseBody(res) if err == nil || res != nil
-func (rx *resumableUpload) transferChunk(ctx context.Context, start int64, chunk io.ReadSeeker, chunkSize int64) (int, error) {
+func (rx *resumableUpload) transferChunk(ctx context.Context, start int64, chunk io.ReadSeeker, wrap accounting.WrapFn, chunkSize int64) (int, error) {
 	_, _ = chunk.Seek(0, io.SeekStart)
-	req := rx.makeRequest(ctx, start, chunk, chunkSize)
+	req := rx.makeRequest(ctx, start, wrap(chunk), chunkSize)
 	res, err := rx.f.client.Do(req)
 	if err != nil {
 		return 599, err
@@ -170,6 +171,10 @@ func (rx *resumableUpload) transferChunk(ctx context.Context, start int64, chunk
 // Upload uploads the chunks from the input
 // It retries each chunk using the pacer and --low-level-retries
 func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
+	// Account at the request body because chunks are buffered before sending.
+	var wrap accounting.WrapFn
+	rx.Media, wrap = accounting.UnWrap(rx.Media)
+
 	start := int64(0)
 	var StatusCode int
 	var err error
@@ -206,7 +211,7 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
 		// Transfer the chunk
 		err = rx.f.pacer.Call(func() (bool, error) {
 			fs.Debugf(rx.remote, "Sending chunk %d length %d", start, reqSize)
-			StatusCode, err = rx.transferChunk(ctx, start, rw, reqSize)
+			StatusCode, err = rx.transferChunk(ctx, start, rw, wrap, reqSize)
 			again, err := rx.f.shouldRetry(ctx, err)
 			if StatusCode == statusResumeIncomplete || StatusCode == http.StatusCreated || StatusCode == http.StatusOK {
 				again = false
