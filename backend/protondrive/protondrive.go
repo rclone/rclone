@@ -45,9 +45,8 @@ var (
 	errCanNotPurgeRootDirectory    = errors.New("can't purge root directory")
 	protonDriveInvalidVersionChars = regexp.MustCompile(`[^0-9A-Za-z.+-]+`)
 
-	// These are replaced in tests
+	// newTransport is replaced in tests
 	newTransport = func(ctx context.Context) http.RoundTripper { return fshttp.NewTransport(ctx) }
-	maxTimer     time.Duration
 )
 
 // Register with Fs
@@ -389,7 +388,6 @@ func connect(ctx context.Context, opt *Options, m configmap.Mapper) (*sdk.Client
 		AppVersion:      appVersion,
 		Transport:       newTransport(ctx),
 		NoCache:         !opt.EnableCaching,
-		MaxTimer:        maxTimer,
 		LoadCredentials: func() sdk.Credentials { return getCredentials(m) },
 		SaveCredentials: func(creds sdk.Credentials) { setCredentials(m, creds) },
 	})
@@ -403,34 +401,48 @@ var (
 )
 
 type sharedDrive struct {
+	refs int // protected by drivesMu
+
+	mu     sync.Mutex // held while connecting
 	client *sdk.Client
-	refs   int
 }
 
 // getDrive returns the connection for key, using connect if there is none yet.
 // It must be released with releaseDrive.
 func getDrive(key string, connect func() (*sdk.Client, error)) (*sdk.Client, error) {
 	drivesMu.Lock()
-	defer drivesMu.Unlock()
-	if d := drives[key]; d != nil {
-		d.refs++
-		return d.client, nil
+	d := drives[key]
+	if d == nil {
+		d = &sharedDrive{}
+		drives[key] = d
 	}
-	client, err := connect()
-	if err != nil {
-		return nil, err
+	d.refs++
+	drivesMu.Unlock()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.client == nil {
+		client, err := connect()
+		if err != nil {
+			releaseDrive(key)
+			return nil, err
+		}
+		d.client = client
 	}
-	drives[key] = &sharedDrive{client: client, refs: 1}
-	return client, nil
+	return d.client, nil
 }
 
 // releaseDrive closes the connection for key if this was its last use
 func releaseDrive(key string) {
 	drivesMu.Lock()
-	defer drivesMu.Unlock()
 	d := drives[key]
-	if d.refs--; d.refs == 0 {
+	d.refs--
+	last := d.refs == 0
+	if last {
 		delete(drives, key)
+	}
+	drivesMu.Unlock()
+	if last && d.client != nil {
 		d.client.Close()
 	}
 }
@@ -497,8 +509,7 @@ func (f *Fs) findRoot(ctx context.Context) error {
 		return fmt.Errorf("couldn't find the root directory: %w", err)
 	}
 	parent, leaf := dircache.SplitPath(f.sanitizePath(f.root))
-	parentCache := dircache.New(parent, f.drive.Root().UID, f)
-	parentID, err := parentCache.RootID(ctx, false)
+	parentID, err := f.dirCache.RootParentID(ctx, false)
 	if err == fs.ErrorDirNotFound {
 		return nil
 	} else if err != nil {
@@ -511,7 +522,7 @@ func (f *Fs) findRoot(ctx context.Context) error {
 	if node == nil || node.Type != sdk.TypeFile {
 		return nil
 	}
-	f.dirCache = parentCache
+	f.dirCache = dircache.New(parent, f.drive.Root().UID, f)
 	f.root = f.opt.Enc.ToStandardPath(parent)
 	return fs.ErrorIsFile
 }
@@ -672,7 +683,6 @@ func (f *Fs) upload(ctx context.Context, in io.Reader, src fs.ObjectInfo, direct
 		Name:      leaf,
 		Type:      sdk.TypeFile,
 		MediaType: fs.MimeType(ctx, src),
-		Created:   time.Now(),
 		Modified:  src.ModTime(ctx).Truncate(time.Second),
 	}
 	upload := sdk.Upload{
@@ -685,7 +695,6 @@ func (f *Fs) upload(ctx context.Context, in io.Reader, src fs.ObjectInfo, direct
 		upload.ParentUID, upload.Name = directoryID, leaf
 	} else {
 		upload.UID = existing.UID
-		node.Created = existing.Created
 		node.MediaType = existing.MediaType // a new revision keeps it
 	}
 	var err error
@@ -969,65 +978,6 @@ func (f *Fs) Disconnect(ctx context.Context) error {
 	return f.drive.Logout(ctx)
 }
 
-// errExists is returned by relocate if there is something at the destination
-var errExists = errors.New("destination exists")
-
-// relocate moves a node to parentUID and gives it the name name
-//
-// This takes two requests if both change. If the second fails it undoes the
-// first.
-func (f *Fs) relocate(ctx context.Context, uid, parentUID, name string) (*sdk.Node, error) {
-	old, err := f.drive.Get(ctx, uid)
-	if err != nil {
-		return nil, err
-	}
-	rename := func(ctx context.Context, name string) error { return f.drive.Rename(ctx, uid, name) }
-	move := func(ctx context.Context, parentUID string) error { return f.drive.Move(ctx, uid, parentUID) }
-	type step struct {
-		do, undo func(ctx context.Context) error
-	}
-	var steps []step
-	if old.Name != name {
-		steps = append(steps, step{
-			do:   func(ctx context.Context) error { return rename(ctx, name) },
-			undo: func(ctx context.Context) error { return rename(ctx, old.Name) },
-		})
-	}
-	if old.ParentUID != parentUID {
-		steps = append(steps, step{
-			do:   func(ctx context.Context) error { return move(ctx, parentUID) },
-			undo: func(ctx context.Context) error { return move(ctx, old.ParentUID) },
-		})
-	}
-	if len(steps) > 0 {
-		err = steps[0].do(ctx)
-	}
-	if len(steps) > 1 {
-		if sdk.IsAlreadyExists(err) {
-			// The old folder has something called name but the new
-			// folder may not have anything with the old name
-			slices.Reverse(steps)
-			err = steps[0].do(ctx)
-		}
-		if err == nil {
-			if err = steps[1].do(ctx); err != nil {
-				if undoErr := steps[0].undo(context.WithoutCancel(ctx)); undoErr != nil {
-					fs.Errorf(f, "Failed to undo move of %q: %v", old.Name, undoErr)
-				}
-			}
-		}
-	}
-	if err != nil {
-		if sdk.IsAlreadyExists(err) {
-			return nil, errExists
-		}
-		return nil, err
-	}
-	node := *old
-	node.ParentUID, node.Name = parentUID, name
-	return &node, nil
-}
-
 // Move src to this remote using server-side move operations.
 //
 // This is stored with the remote path given.
@@ -1047,8 +997,8 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if err != nil {
 		return nil, err
 	}
-	node, err := f.relocate(ctx, srcObj.node.UID, directoryID, leaf)
-	if err == errExists {
+	node, err := f.drive.Move(ctx, srcObj.node.UID, directoryID, leaf)
+	if sdk.IsAlreadyExists(err) {
 		fs.Debugf(src, "Can't move - %q exists", remote)
 		return nil, fs.ErrorCantMove
 	} else if err != nil {
@@ -1107,8 +1057,8 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	if err != nil {
 		return err
 	}
-	_, err = f.relocate(ctx, srcID, dstDirectoryID, dstLeaf)
-	if err == errExists {
+	_, err = f.drive.Move(ctx, srcID, dstDirectoryID, dstLeaf)
+	if sdk.IsAlreadyExists(err) {
 		return fs.ErrorCantDirMove
 	} else if err != nil {
 		return err

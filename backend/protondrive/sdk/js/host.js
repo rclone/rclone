@@ -9,7 +9,7 @@ import { ReadableStream, TransformStream, WritableStream } from "web-streams-pol
 
 export const callSync = (op, ...args) => __host(op, ...args);
 
-export function encode(value) {
+function encode(value) {
     const buffers = [];
     const json = JSON.stringify(value, (_, v) =>
         v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? { $bytes: buffers.push(v) - 1 } : v,
@@ -17,7 +17,7 @@ export function encode(value) {
     return [json ?? "null", ...buffers];
 }
 
-export function decode(json, buffers) {
+function decode(json, buffers) {
     if (buffers.length === 0) {
         return JSON.parse(json);
     }
@@ -86,17 +86,12 @@ const abortError = () => Object.assign(new Error("The operation was aborted"), {
 class AbortSignal {
     aborted = false;
     reason = undefined;
-    #listeners = new Map();
-    addEventListener(_type, listener, options) {
-        this.#listeners.set(listener, options);
+    #listeners = new Set();
+    addEventListener(_type, listener) {
+        this.#listeners.add(listener);
     }
     removeEventListener(_type, listener) {
         this.#listeners.delete(listener);
-    }
-    throwIfAborted() {
-        if (this.aborted) {
-            throw this.reason;
-        }
     }
     _abort(reason) {
         if (this.aborted) {
@@ -104,7 +99,7 @@ class AbortSignal {
         }
         this.aborted = true;
         this.reason = reason;
-        const listeners = [...this.#listeners.keys()];
+        const listeners = [...this.#listeners];
         this.#listeners.clear();
         for (const listener of listeners) {
             listener({ type: "abort", target: this });
@@ -122,27 +117,18 @@ class AbortController {
 class Headers {
     #values = new Map();
     constructor(init = {}) {
-        for (const [name, value] of Symbol.iterator in init ? init : Object.entries(init)) {
+        for (const [name, value] of Object.entries(init)) {
             this.set(name, value);
         }
     }
     get(name) {
         return this.#values.get(name.toLowerCase()) ?? null;
     }
-    has(name) {
-        return this.#values.has(name.toLowerCase());
-    }
     set(name, value) {
         this.#values.set(name.toLowerCase(), String(value));
     }
-    delete(name) {
-        this.#values.delete(name.toLowerCase());
-    }
-    entries() {
-        return this.#values.entries();
-    }
     [Symbol.iterator]() {
-        return this.entries();
+        return this.#values.entries();
     }
 }
 

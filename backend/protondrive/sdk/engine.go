@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -75,13 +76,12 @@ type engine struct {
 
 	// These are only used in the goroutine of loop
 	calls   map[string]chan reply
-	lastID  int
 	cancels map[string]context.CancelFunc
 	timers  map[string]*time.Timer
 	sha1s   map[string]hash.Hash
 
-	freeKey  func(id int)
-	maxTimer time.Duration // if not 0
+	lastID  atomic.Int64 // for calls and sha1s
+	freeKey func(id int)
 }
 
 // reply is the result of calling JavaScript
@@ -153,6 +153,10 @@ func (e *engine) close() {
 	<-e.stopped
 }
 
+func (e *engine) newID() string {
+	return strconv.FormatInt(e.lastID.Add(1), 10)
+}
+
 // post runs task in the goroutine that owns the VM. It returns false if the
 // engine is closed.
 func (e *engine) post(task func()) bool {
@@ -179,18 +183,13 @@ func (e *engine) call(ctx context.Context, method string, args, result any) erro
 		return err
 	}
 	replies := make(chan reply, 1)
-	var id string
-	started := make(chan struct{})
+	id := e.newID()
 	if !e.post(func() {
-		e.lastID++
-		id = strconv.Itoa(e.lastID)
-		close(started)
 		e.calls[id] = replies
 		e.callJS("__call", id, method, string(request))
 	}) {
 		return errClosed
 	}
-	<-started
 
 	var res reply
 	select {
@@ -252,11 +251,7 @@ func (e *engine) host(args []any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		delay := time.Duration(ms) * time.Millisecond
-		if e.maxTimer != 0 {
-			delay = min(delay, e.maxTimer)
-		}
-		e.timers[id] = time.AfterFunc(delay, func() {
+		e.timers[id] = time.AfterFunc(time.Duration(ms)*time.Millisecond, func() {
 			e.post(func() {
 				delete(e.timers, id)
 				e.callJS("__timer", id)
@@ -286,8 +281,7 @@ func (e *engine) host(args []any) (any, error) {
 		}
 		return s, nil
 	case "sha1New":
-		e.lastID++
-		id := strconv.Itoa(e.lastID)
+		id := e.newID()
 		e.sha1s[id] = sha1.New()
 		return id, nil
 	case "sha1Update":
@@ -356,12 +350,12 @@ func logJS(level, message string) {
 // encodeError converts err to what __deliver takes
 func encodeError(err error) string {
 	name := "Error"
-	var named interface{ jsName() string }
+	var netErr networkError
 	switch {
-	case errors.As(err, &named):
-		name = named.jsName()
 	case errors.Is(err, context.Canceled):
 		name = "AbortError"
+	case errors.As(err, &netErr):
+		name = "NetworkError"
 	case errors.Is(err, context.DeadlineExceeded):
 		name = "TimeoutError"
 	}

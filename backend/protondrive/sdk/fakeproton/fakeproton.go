@@ -203,13 +203,6 @@ func (s *Server) Logins() int {
 	return s.logins
 }
 
-// Sessions returns the number of open sessions.
-func (s *Server) Sessions() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.sessions)
-}
-
 // Requests returns the number of requests with the method and path, which has
 // * in the place of IDs, since the last call to ResetRequests.
 func (s *Server) Requests(methodAndPath string) int {
@@ -470,8 +463,6 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 			route += " " + part
 		}
 	}
-	id := func(i int) string { return path[i] }
-
 	switch route {
 	case "GET shares":
 		if s.volume == nil {
@@ -488,8 +479,6 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 			},
 			"Link": s.view(s.links[s.root]),
 		}
-	case "GET volumes":
-		return object{"Volume": object{"Share": object{"ShareID": s.volume["ShareID"]}}}
 	case "POST volumes":
 		s.root = randomID()
 		s.volume = object{
@@ -515,10 +504,10 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 		}
 		return object{"Links": links}
 	case "GET folders * children":
-		s.folder(id(1))
+		s.folder(path[1])
 		var ids []string
 		for _, l := range s.links {
-			if l.parent == id(1) && l.trashed == 0 && (l.folder != nil || l.active != nil) {
+			if l.parent == path[1] && l.trashed == 0 && (l.folder != nil || l.active != nil) {
 				ids = append(ids, l.id)
 			}
 		}
@@ -537,7 +526,7 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 	case "POST links * checkAvailableHashes":
 		available := []any{}
 		for _, hash := range in["Hashes"].([]any) {
-			if !s.nameTaken(id(1), hash.(string)) {
+			if !s.nameTaken(path[1], hash.(string)) {
 				available = append(available, hash)
 			}
 		}
@@ -548,7 +537,7 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 		s.addEvent(1, l)
 		return object{"Folder": object{"ID": l.id}}
 	case "PUT links * rename":
-		l := s.link(id(1))
+		l := s.link(path[1])
 		if in["OriginalHash"] != l.hash {
 			fail(422, codeOutOfSync, "Out of sync")
 		}
@@ -557,7 +546,7 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 		s.addEvent(3, l)
 		return nil
 	case "PUT links * move":
-		l := s.link(id(1))
+		l := s.link(path[1])
 		if in["OriginalHash"] != l.hash {
 			fail(422, codeOutOfSync, "Out of sync")
 		}
@@ -569,7 +558,7 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 		s.addEvent(3, l)
 		return nil
 	case "POST links * copy":
-		src := s.link(id(1))
+		src := s.link(path[1])
 		if src.active == nil {
 			fail(422, 2001, "Can only copy files")
 		}
@@ -591,8 +580,6 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 			l.trashed = time.Now().Unix()
 			s.addEvent(3, l)
 		})
-	case "GET trash":
-		return object{"Trash": []object{}}
 	case "DELETE trash":
 		for _, l := range s.links {
 			if l.trashed != 0 {
@@ -632,7 +619,7 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 		}
 		return object{"File": object{"ID": l.id, "RevisionID": r.id}}
 	case "POST files * revisions", "POST files * revisions small":
-		l := s.link(id(1))
+		l := s.link(path[1])
 		if l.active == nil || in["CurrentRevisionID"] != l.active.id {
 			fail(422, codeOutOfSync, "Out of sync")
 		}
@@ -650,8 +637,8 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 		}
 		return object{"Revision": object{"ID": r.id}}
 	case "GET links * revisions * verification":
-		l := s.link(id(1))
-		return object{"VerificationCode": base64.StdEncoding.EncodeToString(l.draft(id(3)).code), "ContentKeyPacket": l.file["ContentKeyPacket"]}
+		l := s.link(path[1])
+		return object{"VerificationCode": base64.StdEncoding.EncodeToString(l.draft(path[3]).code), "ContentKeyPacket": l.file["ContentKeyPacket"]}
 	case "POST blocks":
 		l := s.link(in["LinkID"].(string))
 		r := l.draft(in["RevisionID"].(string))
@@ -664,22 +651,22 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 		}
 		return object{"UploadLinks": uploads, "ThumbnailLinks": []object{}}
 	case "PUT files * revisions *":
-		l := s.link(id(1))
+		l := s.link(path[1])
 		event := 1
 		if l.active != nil {
 			event = 2
 		}
-		s.commit(l, l.draft(id(3)), in)
+		s.commit(l, l.draft(path[3]), in)
 		s.addEvent(event, l)
 		return nil
 	case "DELETE files * revisions *":
-		l := s.link(id(1))
-		l.draft(id(3))
-		delete(l.drafts, id(3))
+		l := s.link(path[1])
+		l.draft(path[3])
+		delete(l.drafts, path[3])
 		return nil
 	case "GET files * revisions *":
-		l := s.link(id(1))
-		if l.active == nil || l.active.id != id(3) {
+		l := s.link(path[1])
+		if l.active == nil || l.active.id != path[3] {
 			fail(422, codeNotExists, "Unknown revision")
 		}
 		from, _ := strconv.Atoi(req.URL.Query().Get("FromBlockIndex"))
@@ -700,7 +687,7 @@ func (s *Server) serveDrive(req *http.Request, path []string, in object, form fu
 	case "GET events latest":
 		return object{"EventID": strconv.Itoa(len(s.events) - 1)}
 	case "GET events *":
-		from, err := strconv.Atoi(id(1))
+		from, err := strconv.Atoi(path[1])
 		if err != nil {
 			fail(422, codeNotExists, "Unknown event")
 		}
@@ -753,7 +740,6 @@ func (s *Server) folder(id string) {
 	}
 }
 
-// checkName fails if another link than id has the name
 func (s *Server) nameTaken(parent, hash string) bool {
 	for _, l := range s.links {
 		if l.parent == parent && l.hash == hash && l.trashed == 0 {
@@ -763,6 +749,7 @@ func (s *Server) nameTaken(parent, hash string) bool {
 	return false
 }
 
+// checkName fails if another link than id has the name
 func (s *Server) checkName(parent, hash, id string) {
 	for _, l := range s.links {
 		if l.parent != parent || l.hash != hash || l.trashed != 0 || l.id == id {

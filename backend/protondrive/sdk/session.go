@@ -4,16 +4,14 @@ package sdk
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"mime"
 	"mime/multipart"
 	"net/http"
-	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -25,6 +23,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/lib/pacer"
+	"github.com/rclone/rclone/lib/rest"
 )
 
 const (
@@ -107,8 +106,12 @@ func (s *session) credentials() Credentials {
 
 func (s *session) setCredentials(creds Credentials) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.creds = creds
-	s.mu.Unlock()
+}
+
+func (s *session) saveCredentials(creds Credentials) {
+	s.setCredentials(creds)
 	s.opt.SaveCredentials(creds)
 }
 
@@ -147,12 +150,12 @@ func (s *session) send(ctx context.Context, req *request) (*response, error) {
 	}
 	httpRes, err := s.client.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, networkError{err}
 	}
 	defer func() { _ = httpRes.Body.Close() }()
 	body, err := readBody(httpRes)
 	if err != nil {
-		return nil, err
+		return nil, networkError{err}
 	}
 	if t, err := http.ParseTime(httpRes.Header.Get("Date")); err == nil && s.onServerTime != nil {
 		s.onServerTime(t)
@@ -239,9 +242,7 @@ func (s *session) renew(ctx context.Context, accessToken string) error {
 	// A refresh token works once, so another rclone may have used it
 	if saved := s.opt.LoadCredentials(); saved.complete() && saved.RefreshToken != creds.RefreshToken {
 		fs.Debugf(nil, "Using the Proton session renewed by another process")
-		s.mu.Lock()
-		s.creds = saved
-		s.mu.Unlock()
+		s.setCredentials(saved)
 		return nil
 	}
 	fs.Debugf(nil, "Proton session can't be refreshed, logging in again: %v", err)
@@ -269,7 +270,7 @@ func (s *session) refresh(ctx context.Context, creds Credentials) error {
 		creds.RefreshToken = auth.RefreshToken
 	}
 	creds.AccessToken = auth.AccessToken
-	s.setCredentials(creds)
+	s.saveCredentials(creds)
 	return nil
 }
 
@@ -292,9 +293,7 @@ func (s *session) tryLogin(ctx context.Context) error {
 	if opt.Username == "" || opt.Password == "" {
 		return ErrNoPassword
 	}
-	s.mu.Lock()
-	s.creds = Credentials{}
-	s.mu.Unlock()
+	s.setCredentials(Credentials{})
 
 	var info struct {
 		Version         int
@@ -339,9 +338,7 @@ func (s *session) tryLogin(ctx context.Context) error {
 		return errors.New("server failed to prove that it knows the password")
 	}
 	creds := Credentials{UID: auth.UID, AccessToken: auth.AccessToken, RefreshToken: auth.RefreshToken}
-	s.mu.Lock()
-	s.creds = creds
-	s.mu.Unlock()
+	s.setCredentials(creds)
 
 	if auth.TwoFactor.Enabled != 0 {
 		if auth.TwoFactor.Enabled&twoFactorTOTP == 0 {
@@ -372,7 +369,7 @@ func (s *session) tryLogin(ctx context.Context) error {
 		return err
 	}
 	creds.SaltedKeyPass = base64.StdEncoding.EncodeToString(saltedKeyPass)
-	s.setCredentials(creds)
+	s.saveCredentials(creds)
 	return nil
 }
 
@@ -411,7 +408,7 @@ func (s *session) saltKeyPassword(ctx context.Context, password string) ([]byte,
 // logout ends the session
 func (s *session) logout(ctx context.Context) error {
 	err := s.api(ctx, s.do, "DELETE", "/auth/v4", nil, nil)
-	s.setCredentials(Credentials{})
+	s.saveCredentials(Credentials{})
 	return err
 }
 
@@ -457,7 +454,6 @@ func (s *session) publicKeys(ctx context.Context, email string) ([]string, error
 // networkError makes the SDK retry the request
 type networkError struct{ error }
 
-func (networkError) jsName() string  { return "NetworkError" }
 func (e networkError) Unwrap() error { return e.error }
 
 // fetchOp makes a request for the SDK
@@ -483,19 +479,7 @@ func (s *session) fetchOp(ctx context.Context, args []byte, in buffers, out *buf
 		var body bytes.Buffer
 		form := multipart.NewWriter(&body)
 		for _, field := range fetch.Form {
-			disposition := map[string]string{"name": field.Name}
-			if field.FileName != "" {
-				disposition["filename"] = field.FileName
-			}
-			header := textproto.MIMEHeader{}
-			header.Set("Content-Disposition", mime.FormatMediaType("form-data", disposition))
-			if field.FileName != "" {
-				header.Set("Content-Type", "application/octet-stream")
-			}
-			if field.Type != "" {
-				header.Set("Content-Type", field.Type)
-			}
-			part, err := form.CreatePart(header)
+			part, err := rest.CreateFormFile(form, field.Name, field.FileName, cmp.Or(field.Type, "application/octet-stream"))
 			if err != nil {
 				return nil, err
 			}
@@ -515,10 +499,6 @@ func (s *session) fetchOp(ctx context.Context, args []byte, in buffers, out *buf
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
-		}
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, networkError{err}
 		}
 		return nil, err
 	}

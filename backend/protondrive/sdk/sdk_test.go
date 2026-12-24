@@ -8,12 +8,15 @@ import (
 	"encoding/json"
 	"io"
 	"math/rand"
+	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/backend/protondrive/sdk/fakeproton"
+	"github.com/rclone/rclone/lib/readers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -144,18 +147,18 @@ func TestRenameMoveCopy(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, empty)
 
-	assert.True(t, IsAlreadyExists(c.Rename(ctx, a, "b")))
+	_, err = c.Move(ctx, a, root, "b")
+	assert.True(t, IsAlreadyExists(err))
 	_, err = c.CreateFolder(ctx, root, "folder")
 	assert.True(t, IsAlreadyExists(err))
 	_, err = c.Upload(ctx, bytes.NewReader(nil), Upload{ParentUID: root, Name: "a", Modified: time.Now()})
 	var e *Error
 	require.ErrorAs(t, err, &e)
-	assert.Equal(t, a, e.ExistingUID)
 	assert.False(t, e.IsDraft)
 	assert.False(t, e.Retry())
 
-	require.NoError(t, c.Rename(ctx, a, "c é"))
-	require.NoError(t, c.Move(ctx, a, folder.UID))
+	_, err = c.Move(ctx, a, folder.UID, "c é")
+	require.NoError(t, err)
 	copied, err := c.Copy(ctx, a, root, "copy")
 	require.NoError(t, err)
 	read, err := io.ReadAll(c.Download(ctx, copied, 0, -1))
@@ -264,15 +267,36 @@ func TestCancelUpload(t *testing.T) {
 	// Read errors are passed on and clean up too
 	for _, readErr := range []error{io.ErrClosedPipe, io.ErrUnexpectedEOF} {
 		for _, size := range []int64{-1, 1 << 30} {
-			in := io.MultiReader(bytes.NewReader(make([]byte, 5<<20)), readerFunc(func(p []byte) (int, error) {
-				return 0, readErr
-			}))
+			in := io.MultiReader(bytes.NewReader(make([]byte, 5<<20)), readers.ErrorReader{Err: readErr})
 			_, err = c.Upload(context.Background(), in, Upload{ParentUID: c.Root().UID, Name: "a", Size: size, Modified: time.Now()})
 			assert.ErrorIs(t, err, readErr)
 			assert.Zero(t, server.Drafts())
 		}
 	}
 	upload(t, c, "a", randomData(1<<20))
+}
+
+// Cancelling between the two requests of a move must not leave it half done
+func TestCancelMove(t *testing.T) {
+	server := fakeproton.New()
+	c := newTestClient(t, testOptions(server))
+	uid := upload(t, c, "old", []byte("a"))
+	folder, err := c.CreateFolder(context.Background(), c.Root().UID, "folder")
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	server.Intercept = func(req *http.Request) *http.Response {
+		if strings.HasSuffix(req.URL.Path, "/rename") {
+			cancel()
+		}
+		return nil
+	}
+	_, err = c.Move(ctx, uid, folder.UID, "new")
+	server.Intercept = nil
+	assert.ErrorIs(t, err, context.Canceled)
+	node, err := c.Get(context.Background(), uid)
+	require.NoError(t, err)
+	assert.Equal(t, "new", node.Name)
+	assert.Equal(t, folder.UID, node.ParentUID)
 }
 
 func TestCorruption(t *testing.T) {
@@ -297,7 +321,8 @@ func TestChangesByOthers(t *testing.T) {
 	a, b := newTestClient(t, opt), newTestClient(t, opt)
 	uid := upload(t, a, "old", []byte("a"))
 	for _, name := range []string{"old", "new"} {
-		require.NoError(t, a.Rename(ctx, uid, name))
+		_, err := a.Move(ctx, uid, a.Root().UID, name)
+		require.NoError(t, err)
 		node, err := b.Get(ctx, uid)
 		require.NoError(t, err)
 		assert.Equal(t, name, node.Name)
@@ -313,9 +338,7 @@ func TestFailedRevision(t *testing.T) {
 	server := fakeproton.New()
 	c := newTestClient(t, testOptions(server))
 	uid := upload(t, c, "a", []byte("old"))
-	in := io.MultiReader(bytes.NewReader(make([]byte, 5<<20)), readerFunc(func([]byte) (int, error) {
-		return 0, io.ErrClosedPipe
-	}))
+	in := io.MultiReader(bytes.NewReader(make([]byte, 5<<20)), readers.ErrorReader{Err: io.ErrClosedPipe})
 	_, err := c.Upload(context.Background(), in, Upload{UID: uid, Size: 1 << 30, Modified: time.Now()})
 	assert.ErrorIs(t, err, io.ErrClosedPipe)
 	assert.Zero(t, server.Drafts())

@@ -2215,17 +2215,12 @@ SOFTWARE.
   var AbortSignal = class {
     aborted = false;
     reason = void 0;
-    #listeners = /* @__PURE__ */ new Map();
-    addEventListener(_type, listener, options) {
-      this.#listeners.set(listener, options);
+    #listeners = /* @__PURE__ */ new Set();
+    addEventListener(_type, listener) {
+      this.#listeners.add(listener);
     }
     removeEventListener(_type, listener) {
       this.#listeners.delete(listener);
-    }
-    throwIfAborted() {
-      if (this.aborted) {
-        throw this.reason;
-      }
     }
     _abort(reason) {
       if (this.aborted) {
@@ -2233,7 +2228,7 @@ SOFTWARE.
       }
       this.aborted = true;
       this.reason = reason;
-      const listeners = [...this.#listeners.keys()];
+      const listeners = [...this.#listeners];
       this.#listeners.clear();
       for (const listener of listeners) {
         listener({ type: "abort", target: this });
@@ -2249,27 +2244,18 @@ SOFTWARE.
   var Headers2 = class {
     #values = /* @__PURE__ */ new Map();
     constructor(init = {}) {
-      for (const [name, value] of Symbol.iterator in init ? init : Object.entries(init)) {
+      for (const [name, value] of Object.entries(init)) {
         this.set(name, value);
       }
     }
     get(name) {
       return this.#values.get(name.toLowerCase()) ?? null;
     }
-    has(name) {
-      return this.#values.has(name.toLowerCase());
-    }
     set(name, value) {
       this.#values.set(name.toLowerCase(), String(value));
     }
-    delete(name) {
-      this.#values.delete(name.toLowerCase());
-    }
-    entries() {
-      return this.#values.entries();
-    }
     [Symbol.iterator]() {
-      return this.entries();
+      return this.#values.entries();
     }
   };
   var Response2 = class {
@@ -15990,6 +15976,7 @@ Error: ${log.error}`;
   var NODE_CACHE_SIZE = 1e5;
   var KEY_CACHE_SIZE = 5e3;
   var READ_SIZE = 4 * 1024 * 1024;
+  var CODE_ALREADY_EXISTS = 2500;
   var client;
   var nodeCache;
   var debug = false;
@@ -16028,14 +16015,15 @@ Error: ${log.error}`;
     keys: address.keys.map(({ id, key }) => ({ id, key: new Key(key) }))
   });
   var account = {
-    getOwnPrimaryAddress: async () => convertAddress((await call("addresses"))[0]),
+    getOwnPrimaryAddress: async () => (await account.getOwnAddresses())[0],
     getOwnAddresses: async () => (await call("addresses")).map(convertAddress),
     getOwnAddress: async (emailOrID) => {
-      const address = (await call("addresses")).find((a3) => a3.email === emailOrID || a3.addressId === emailOrID);
+      const addresses = await account.getOwnAddresses();
+      const address = addresses.find((a3) => a3.email === emailOrID || a3.addressId === emailOrID);
       if (!address) {
         throw new Error(`Address ${emailOrID} not found`);
       }
-      return convertAddress(address);
+      return address;
     },
     hasProtonAccount: async (email) => (await account.getPublicKeys(email)).length > 0,
     getPublicKeys: async (email, refresh = false) => (await call("publicKeys", { email, refresh })).map((id) => new Key(id))
@@ -16049,7 +16037,6 @@ Error: ${log.error}`;
       error: node.name.ok || node.name.error.error ? void 0 : node.name.error.message,
       type: node.type,
       mediaType: node.mediaType,
-      created: node.creationTime,
       modified: revision?.claimedModificationTime ?? node.folder?.claimedModificationTime ?? node.modificationTime,
       size: revision?.claimedSize,
       storageSize: revision?.storageSize ?? node.totalStorageSize,
@@ -16125,7 +16112,6 @@ Error: ${log.error}`;
         featureFlagProvider: { isEnabled: async (flag) => flag === "DriveSmallFileUpload" },
         latestEventIdProvider: { getLatestEventId: async () => null }
       });
-      return VERSION;
     },
     root: async () => describe(await client.getMyFilesRootFolder()),
     // subscribe makes the SDK keep its cache up to date.
@@ -16153,11 +16139,44 @@ Error: ${log.error}`;
     },
     isNameAvailable: async ({ parentUid, name }) => await client.getAvailableName(parentUid, name, "folder") === name,
     createFolder: async ({ parentUid, name }) => describe(await client.createFolder(parentUid, name)),
-    rename: async ({ uid, name }) => void await client.renameNode(uid, name),
-    move: async ({ uid, parentUid }) => void await single(client.moveNodes([uid], parentUid)),
     copy: async ({ uid, parentUid, name }) => (await single(client.copyNodes([{ uid, name }], parentUid))).newUid,
     trash: async ({ uid }) => void await single(client.trashNodes([uid])),
     emptyTrash: () => client.emptyTrash(),
+    // move gives a node another folder and name. This takes two requests if
+    // both change. If the second fails it undoes the first.
+    async move({ uid, parentUid, name }) {
+      await forget(uid);
+      const old = describe(await client.getNode(uid));
+      const rename = (to2) => client.renameNode(uid, to2);
+      const moveTo = (to2) => single(client.moveNodes([uid], to2));
+      const steps = [];
+      if (old.name !== name) {
+        steps.push({ run: () => rename(name), undo: () => rename(old.name) });
+      }
+      if (old.parentUid !== parentUid) {
+        steps.push({ run: () => moveTo(parentUid), undo: () => moveTo(old.parentUid) });
+      }
+      try {
+        await steps[0]?.run();
+      } catch (error) {
+        if (steps.length < 2 || error.code !== CODE_ALREADY_EXISTS) {
+          throw error;
+        }
+        steps.reverse();
+        await steps[0].run();
+      }
+      try {
+        await steps[1]?.run();
+      } catch (error) {
+        try {
+          await steps[0].undo();
+        } catch (undoError) {
+          callSync("log", "notice", `Failed to undo move of "${old.name}"${errorText(undoError)}`);
+        }
+        throw error;
+      }
+      return { ...old, parentUid, name };
+    },
     // download writes the content from offset to the Go stream. length is
     // negative to read to the end.
     async download({ uid, stream, offset, length }, callSignal) {
@@ -16214,20 +16233,18 @@ Error: ${log.error}`;
     return {
       name: error?.name,
       message: messages.join(": "),
-      stack: error?.stack,
       code: typeof error?.code === "number" ? error.code : void 0,
       statusCode: error?.statusCode,
-      existingUid: error?.existingNodeUid,
       isDraft: error?.isUnfinishedUpload
     };
   }
   var controllers = /* @__PURE__ */ new Map();
-  globalThis.__call = async (id, method, json, ...buffers) => {
+  globalThis.__call = async (id, method, json) => {
     const controller = new AbortController();
     controllers.set(id, controller);
     try {
-      const result = await methods[method](decode(json, buffers), controller.signal);
-      callSync("reply", id, "", ...encode(result));
+      const result = await methods[method](JSON.parse(json), controller.signal);
+      callSync("reply", id, "", JSON.stringify(result) ?? "null");
     } catch (error) {
       callSync("reply", id, JSON.stringify(describeError(error)), "null");
     } finally {

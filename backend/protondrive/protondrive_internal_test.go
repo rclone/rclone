@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rclone/rclone/backend/protondrive/sdk/fakeproton"
@@ -76,12 +77,22 @@ func TestProtonDriveAppVersionFromRcloneVersion(t *testing.T) {
 	}
 }
 
+// withFakeTime runs test without really waiting for timers
+func withFakeTime(t *testing.T, test func(t *testing.T)) {
+	synctest.Test(t, func(t *testing.T) {
+		// The time starts in 2000, before the signature of the modulus used
+		// for logging in was made
+		time.Sleep(30 * 365 * 24 * time.Hour)
+		test(t)
+	})
+}
+
 // newFakeServer makes the backend use a new fake server
 func newFakeServer(t *testing.T) *fakeproton.Server {
 	server := fakeproton.New()
 	oldTransport := newTransport
 	newTransport = func(context.Context) http.RoundTripper { return server }
-	t.Cleanup(func() { newTransport, maxTimer = oldTransport, 0 })
+	t.Cleanup(func() { newTransport = oldTransport })
 	return server
 }
 
@@ -184,10 +195,11 @@ func TestCaching(t *testing.T) {
 	}
 }
 
-func TestChangesByOthers(t *testing.T) {
+func TestChangesByOthers(t *testing.T) { withFakeTime(t, testChangesByOthers) }
+
+func testChangesByOthers(t *testing.T) {
 	ctx := context.Background()
 	newFakeServer(t)
-	maxTimer = 100 * time.Millisecond
 	other := newFakeFs(t, "other", "", nil)
 	put(t, other, "dir/changed", "1")
 	renamed := put(t, other, "dir/renamed", "1")
@@ -214,7 +226,7 @@ func TestChangesByOthers(t *testing.T) {
 	}
 	want := map[string]int64{"dir/changed": 7, "dir/new name": 1, "dir/created": 1}
 	assert.Equal(t, want, sizes(uncached))
-	assert.Eventually(t, func() bool { return maps.Equal(want, sizes(cached)) }, 10*time.Second, 50*time.Millisecond)
+	assert.Eventually(t, func() bool { return maps.Equal(want, sizes(cached)) }, 10*time.Minute, time.Second)
 }
 
 // The cache doesn't know about the changes yet here
@@ -328,7 +340,9 @@ type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
-func TestServerErrors(t *testing.T) {
+func TestServerErrors(t *testing.T) { withFakeTime(t, testServerErrors) }
+
+func testServerErrors(t *testing.T) {
 	ctx := context.Background()
 	server := newFakeServer(t)
 	f := newFakeFs(t, "f", "", nil)

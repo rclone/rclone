@@ -1,13 +1,14 @@
 // The API of the SDK as rclone uses it. Go calls the functions in methods
 // through __call and gets the result through the host operation reply.
-import { call, callSync, decode, encode } from "./host.js";
-import { NullCache, OpenPGPCryptoWithCryptoProxy, ProtonDriveClient, VERSION } from "@protontech/drive-sdk";
+import { call, callSync } from "./host.js";
+import { NullCache, OpenPGPCryptoWithCryptoProxy, ProtonDriveClient } from "@protontech/drive-sdk";
 import { Cache } from "./cache.js";
 import { cryptoProxy, Key } from "./crypto.js";
 
 const NODE_CACHE_SIZE = 100_000;
 const KEY_CACHE_SIZE = 5_000;
 const READ_SIZE = 4 * 1024 * 1024;
+const CODE_ALREADY_EXISTS = 2500;
 
 let client;
 let nodeCache;
@@ -52,14 +53,15 @@ const convertAddress = (address) => ({
 });
 
 const account = {
-    getOwnPrimaryAddress: async () => convertAddress((await call("addresses"))[0]),
+    getOwnPrimaryAddress: async () => (await account.getOwnAddresses())[0],
     getOwnAddresses: async () => (await call("addresses")).map(convertAddress),
     getOwnAddress: async (emailOrID) => {
-        const address = (await call("addresses")).find((a) => a.email === emailOrID || a.addressId === emailOrID);
+        const addresses = await account.getOwnAddresses();
+        const address = addresses.find((a) => a.email === emailOrID || a.addressId === emailOrID);
         if (!address) {
             throw new Error(`Address ${emailOrID} not found`);
         }
-        return convertAddress(address);
+        return address;
     },
     hasProtonAccount: async (email) => (await account.getPublicKeys(email)).length > 0,
     getPublicKeys: async (email, refresh = false) =>
@@ -75,7 +77,6 @@ function describe(node) {
         error: node.name.ok || node.name.error.error ? undefined : node.name.error.message,
         type: node.type,
         mediaType: node.mediaType,
-        created: node.creationTime,
         modified: revision?.claimedModificationTime ?? node.folder?.claimedModificationTime ?? node.modificationTime,
         size: revision?.claimedSize,
         storageSize: revision?.storageSize ?? node.totalStorageSize,
@@ -161,7 +162,6 @@ const methods = {
             featureFlagProvider: { isEnabled: async (flag) => flag === "DriveSmallFileUpload" },
             latestEventIdProvider: { getLatestEventId: async () => null },
         });
-        return VERSION;
     },
 
     root: async () => describe(await client.getMyFilesRootFolder()),
@@ -196,11 +196,47 @@ const methods = {
         (await client.getAvailableName(parentUid, name, "folder")) === name,
 
     createFolder: async ({ parentUid, name }) => describe(await client.createFolder(parentUid, name)),
-    rename: async ({ uid, name }) => void (await client.renameNode(uid, name)),
-    move: async ({ uid, parentUid }) => void (await single(client.moveNodes([uid], parentUid))),
     copy: async ({ uid, parentUid, name }) => (await single(client.copyNodes([{ uid, name }], parentUid))).newUid,
     trash: async ({ uid }) => void (await single(client.trashNodes([uid]))),
     emptyTrash: () => client.emptyTrash(),
+
+    // move gives a node another folder and name. This takes two requests if
+    // both change. If the second fails it undoes the first.
+    async move({ uid, parentUid, name }) {
+        await forget(uid);
+        const old = describe(await client.getNode(uid));
+        const rename = (to) => client.renameNode(uid, to);
+        const moveTo = (to) => single(client.moveNodes([uid], to));
+        const steps = [];
+        if (old.name !== name) {
+            steps.push({ run: () => rename(name), undo: () => rename(old.name) });
+        }
+        if (old.parentUid !== parentUid) {
+            steps.push({ run: () => moveTo(parentUid), undo: () => moveTo(old.parentUid) });
+        }
+        try {
+            await steps[0]?.run();
+        } catch (error) {
+            if (steps.length < 2 || error.code !== CODE_ALREADY_EXISTS) {
+                throw error;
+            }
+            // The old folder has something called name but the new folder
+            // may not have anything with the old name
+            steps.reverse();
+            await steps[0].run();
+        }
+        try {
+            await steps[1]?.run();
+        } catch (error) {
+            try {
+                await steps[0].undo();
+            } catch (undoError) {
+                callSync("log", "notice", `Failed to undo move of "${old.name}"${errorText(undoError)}`);
+            }
+            throw error;
+        }
+        return { ...old, parentUid, name };
+    },
 
     // download writes the content from offset to the Go stream. length is
     // negative to read to the end.
@@ -265,22 +301,20 @@ function describeError(error) {
     return {
         name: error?.name,
         message: messages.join(": "),
-        stack: error?.stack,
         code: typeof error?.code === "number" ? error.code : undefined,
         statusCode: error?.statusCode,
-        existingUid: error?.existingNodeUid,
         isDraft: error?.isUnfinishedUpload,
     };
 }
 
 const controllers = new Map();
 
-globalThis.__call = async (id, method, json, ...buffers) => {
+globalThis.__call = async (id, method, json) => {
     const controller = new AbortController();
     controllers.set(id, controller);
     try {
-        const result = await methods[method](decode(json, buffers), controller.signal);
-        callSync("reply", id, "", ...encode(result));
+        const result = await methods[method](JSON.parse(json), controller.signal);
+        callSync("reply", id, "", JSON.stringify(result) ?? "null");
     } catch (error) {
         callSync("reply", id, JSON.stringify(describeError(error)), "null");
     } finally {

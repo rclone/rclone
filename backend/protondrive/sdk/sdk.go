@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/lib/readers"
 )
 
 // Version is the version of the bundled SDK.
@@ -44,8 +45,7 @@ type Options struct {
 	TwoFactorCode   func() (string, error) // returns "" if there is none
 	AppVersion      string
 	Transport       http.RoundTripper
-	NoCache         bool          // get the metadata of nodes from the server every time
-	MaxTimer        time.Duration // limits the delays of the SDK if set, for tests
+	NoCache         bool // get the metadata of nodes from the server every time
 
 	// LoadCredentials returns the saved credentials. It is called again
 	// when they expire, in case another process renewed them.
@@ -63,7 +63,6 @@ type Node struct {
 	Error       string    `json:"error"` // why Name can't be decrypted
 	Type        string    `json:"type"`
 	MediaType   string    `json:"mediaType"`
-	Created     time.Time `json:"created"`
 	Modified    time.Time `json:"modified"`
 	Size        *int64    `json:"size"` // nil if unknown
 	StorageSize int64     `json:"storageSize"`
@@ -74,13 +73,9 @@ type Node struct {
 type Error struct {
 	Name       string `json:"name"`
 	Message    string `json:"message"`
-	Stack      string `json:"stack"`
 	Code       int    `json:"code"`       // from the API if not 0
 	StatusCode int    `json:"statusCode"` // from HTTP if not 0
-	// ExistingUID is the node which has the name that was asked for
-	ExistingUID string `json:"existingUid"`
-	// IsDraft is set if ExistingUID is an unfinished upload
-	IsDraft bool `json:"isDraft"`
+	IsDraft    bool   `json:"isDraft"`    // the name is in use by an unfinished upload
 }
 
 func newError(encoded string) error {
@@ -145,7 +140,6 @@ func New(ctx context.Context, opt Options) (*Client, error) {
 	e := newEngine(ctx)
 	c.engine = e
 	e.freeKey = pgp.keys.remove
-	e.maxTimer = opt.MaxTimer
 	for _, ops := range []map[string]asyncOp{pgp.ops(), account.ops(), {
 		"fetch": c.session.fetchOp,
 		"read":  c.readOp,
@@ -263,14 +257,11 @@ func (c *Client) CreateFolder(ctx context.Context, parentUID, name string) (node
 	return node, err
 }
 
-// Rename changes the name of a node.
-func (c *Client) Rename(ctx context.Context, uid, name string) error {
-	return c.engine.call(ctx, "rename", uidArgs{UID: uid, Name: name}, nil)
-}
-
-// Move moves a node to the folder parentUID.
-func (c *Client) Move(ctx context.Context, uid, parentUID string) error {
-	return c.engine.call(ctx, "move", uidArgs{UID: uid, ParentUID: parentUID}, nil)
+// Move moves a node to name in the folder parentUID. If that fails the node
+// stays as it was.
+func (c *Client) Move(ctx context.Context, uid, parentUID, name string) (node *Node, err error) {
+	err = c.engine.call(ctx, "move", uidArgs{UID: uid, ParentUID: parentUID, Name: name}, &node)
+	return node, err
 }
 
 // Copy copies a node to name in the folder parentUID and returns the UID of
@@ -386,19 +377,12 @@ func (s *stream) read(size int) ([]byte, error) {
 		return nil, errStreamClosed
 	}
 	buf := make([]byte, size)
-	n := 0
 	// Not io.ReadFull, as its io.ErrUnexpectedEOF can also be the error of
 	// a source that was cut short
-	for n < size {
-		read, err := s.in.Read(buf[n:])
-		n += read
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			s.err = err
-			return nil, err
-		}
+	n, err := readers.ReadFill(s.in, buf)
+	if err != nil && err != io.EOF {
+		s.err = err
+		return nil, err
 	}
 	return buf[:n], nil
 }

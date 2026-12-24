@@ -27,7 +27,6 @@ const maxStackSlots = 5000
 // Error is an exception thrown by JavaScript.
 type Error struct {
 	Message string
-	Stack   string
 }
 
 // Error satisfies the error interface
@@ -200,12 +199,7 @@ func (vm *VM) takeException() error {
 	if err != nil {
 		message = "unknown JavaScript exception"
 	}
-	name := vm.cString("stack")
-	defer libc.Xfree(vm.tls, name)
-	stackValue := lib.XJS_GetPropertyStr(vm.tls, vm.ctx, e, name)
-	defer vm.free(stackValue)
-	stack, _ := vm.string(stackValue)
-	return &Error{Message: message, Stack: stack}
+	return &Error{Message: message}
 }
 
 // string converts v to a string
