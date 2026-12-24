@@ -1,5 +1,3 @@
-//go:build (linux && (386 || amd64 || arm || arm64 || loong64 || ppc64le || riscv64 || s390x)) || (windows && (386 || amd64 || arm64)) || (darwin && (amd64 || arm64)) || (freebsd && (386 || amd64 || arm || arm64)) || ((netbsd || openbsd) && amd64)
-
 package sdk
 
 import (
@@ -21,7 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/rclone/rclone/backend/protondrive/quickjs"
+	"github.com/dop251/goja"
 	"github.com/rclone/rclone/fs"
 )
 
@@ -36,31 +34,38 @@ const abortTimeout = 10 * time.Second
 
 var errClosed = errors.New("proton drive client is closed")
 
-// ref takes the place of binary data in JSON
+// ref takes the place of a value which can't be in JSON
 type ref struct {
-	Index int `json:"$bytes"`
+	Index int `json:"$ref"`
 }
 
-// buffers holds the binary data referred to by a JSON message
-type buffers [][]byte
+// refs holds the values referred to by a JSON message. These are []byte for
+// binary data, or a pointer which JavaScript can only hold on to.
+type refs []any
 
-// get returns the data r refers to, or nil if r is nil
-func (b buffers) get(r *ref) []byte {
-	if r == nil || r.Index < 0 || r.Index >= len(b) {
+// get returns the value r refers to, or nil if there is none
+func (v refs) get(r *ref) any {
+	if r == nil || r.Index < 0 || r.Index >= len(v) {
 		return nil
 	}
-	return b[r.Index]
+	return v[r.Index]
 }
 
-// add stores data and returns the reference to it
-func (b *buffers) add(data []byte) *ref {
-	*b = append(*b, data)
-	return &ref{Index: len(*b) - 1}
+// bytes returns the binary data r refers to, or nil if there is none
+func (v refs) bytes(r *ref) []byte {
+	b, _ := v.get(r).([]byte)
+	return b
+}
+
+// add stores value and returns the reference to it
+func (v *refs) add(value any) *ref {
+	*v = append(*v, value)
+	return &ref{Index: len(*v) - 1}
 }
 
 // asyncOp is an operation JavaScript can wait for. It decodes its arguments
-// from request and in, and puts binary data for the result in out.
-type asyncOp func(ctx context.Context, request []byte, in buffers, out *buffers) (any, error)
+// from request and in, and puts what the result refers to in out.
+type asyncOp func(ctx context.Context, request []byte, in refs, out *refs) (any, error)
 
 // engine runs the JavaScript bundle.
 //
@@ -69,7 +74,7 @@ type asyncOp func(ctx context.Context, request []byte, in buffers, out *buffers)
 type engine struct {
 	ctx     context.Context // for the operations started by JavaScript
 	cancel  context.CancelFunc
-	vm      *quickjs.VM
+	js      *goja.Runtime
 	ops     map[string]asyncOp
 	tasks   chan func()
 	stopped chan struct{}
@@ -78,10 +83,8 @@ type engine struct {
 	calls   map[string]chan reply
 	cancels map[string]context.CancelFunc
 	timers  map[string]*time.Timer
-	sha1s   map[string]hash.Hash
 
-	lastID  atomic.Int64 // for calls and sha1s
-	freeKey func(id int)
+	lastID atomic.Int64 // for calls
 }
 
 // reply is the result of calling JavaScript
@@ -97,8 +100,8 @@ func newEngine(ctx context.Context) *engine {
 		stopped: make(chan struct{}),
 		calls:   map[string]chan reply{},
 		cancels: map[string]context.CancelFunc{},
+		js:      goja.New(),
 		timers:  map[string]*time.Timer{},
-		sha1s:   map[string]hash.Hash{},
 	}
 	e.ctx, e.cancel = context.WithCancel(context.WithoutCancel(ctx))
 	e.ops["sha256"] = sha256Op
@@ -108,22 +111,16 @@ func newEngine(ctx context.Context) *engine {
 
 // start loads the bundle. The operations must be set up by now.
 func (e *engine) start() error {
-	vm, err := quickjs.New("__host", e.host)
-	if err != nil {
+	if err := e.js.Set("__host", e.hostCall); err != nil {
 		return err
 	}
-	e.vm = vm
 	ready := make(chan error)
 	go func() {
-		err := vm.Eval("bundle.js", bundle)
-		if err == nil {
-			err = vm.RunJobs()
-		}
+		_, err := e.js.RunScript("bundle.js", bundle)
 		ready <- err
 		if err == nil {
 			e.loop()
 		}
-		vm.Close()
 		close(e.stopped)
 	}()
 	return <-ready
@@ -140,9 +137,6 @@ func (e *engine) loop() {
 			return
 		case task := <-e.tasks:
 			task()
-			if err := e.vm.RunJobs(); err != nil {
-				fs.Errorf(nil, "Proton Drive SDK: %v", err)
-			}
 		}
 	}
 }
@@ -153,11 +147,7 @@ func (e *engine) close() {
 	<-e.stopped
 }
 
-func (e *engine) newID() string {
-	return strconv.FormatInt(e.lastID.Add(1), 10)
-}
-
-// post runs task in the goroutine that owns the VM. It returns false if the
+// post runs task in the goroutine that runs JavaScript. It returns false if the
 // engine is closed.
 func (e *engine) post(task func()) bool {
 	select {
@@ -170,9 +160,46 @@ func (e *engine) post(task func()) bool {
 
 // callJS calls a global function, which must handle its errors
 func (e *engine) callJS(name string, args ...any) {
-	if err := e.vm.Call(name, args...); err != nil {
+	fn, ok := goja.AssertFunction(e.js.Get(name))
+	if !ok {
+		fs.Errorf(nil, "Proton Drive SDK: %s is missing", name)
+		return
+	}
+	values := make([]goja.Value, len(args))
+	for i, arg := range args {
+		values[i] = e.toJS(arg)
+	}
+	if _, err := fn(goja.Undefined(), values...); err != nil {
 		fs.Errorf(nil, "Proton Drive SDK: %s: %v", name, err)
 	}
+}
+
+// toJS converts x, which becomes an ArrayBuffer if it is a []byte. That uses
+// the memory of x.
+func (e *engine) toJS(x any) goja.Value {
+	switch x := x.(type) {
+	case nil:
+		return goja.Undefined()
+	case []byte:
+		return e.js.ToValue(e.js.NewArrayBuffer(x))
+	}
+	return e.js.ToValue(x)
+}
+
+// hostCall is the function __host in JavaScript
+func (e *engine) hostCall(call goja.FunctionCall) goja.Value {
+	args := make([]any, len(call.Arguments))
+	for i, arg := range call.Arguments {
+		args[i] = arg.Export()
+		if buffer, ok := args[i].(goja.ArrayBuffer); ok {
+			args[i] = buffer.Bytes()
+		}
+	}
+	result, err := e.host(args)
+	if err != nil {
+		panic(e.js.NewGoError(err)) // throws it
+	}
+	return e.toJS(result)
 }
 
 // call runs a method of the bridge and decodes its result into result unless
@@ -183,7 +210,7 @@ func (e *engine) call(ctx context.Context, method string, args, result any) erro
 		return err
 	}
 	replies := make(chan reply, 1)
-	id := e.newID()
+	id := strconv.FormatInt(e.lastID.Add(1), 10)
 	if !e.post(func() {
 		e.calls[id] = replies
 		e.callJS("__call", id, method, string(request))
@@ -218,7 +245,8 @@ func (e *engine) call(ctx context.Context, method string, args, result any) erro
 	return nil
 }
 
-// host implements the function JavaScript uses to call Go
+// host implements the operations for hostCall. []byte arguments share their
+// memory with JavaScript.
 func (e *engine) host(args []any) (any, error) {
 	str := func(i int) string {
 		s, _ := args[i].(string)
@@ -230,9 +258,11 @@ func (e *engine) host(args []any) (any, error) {
 	}
 	switch op := str(0); op {
 	case "async":
-		in := make(buffers, 0, len(args)-4)
-		for i := 4; i < len(args); i++ {
-			in = append(in, slices.Clone(data(i)))
+		in := refs(args[4:])
+		for i, value := range in {
+			if b, ok := value.([]byte); ok {
+				in[i] = slices.Clone(b)
+			}
 		}
 		return nil, e.startOp(str(1), str(2), str(3), in)
 	case "cancel":
@@ -279,23 +309,13 @@ func (e *engine) host(args []any) (any, error) {
 		if str(2) == "fatal" && !utf8.ValidString(s) {
 			return nil, errors.New("invalid UTF-8")
 		}
-		return s, nil
+		return strings.ToValidUTF8(s, "\uFFFD"), nil
 	case "sha1New":
-		id := e.newID()
-		e.sha1s[id] = sha1.New()
-		return id, nil
+		return sha1.New(), nil
 	case "sha1Update":
-		_, _ = e.sha1s[str(1)].Write(data(2))
+		_, _ = args[1].(hash.Hash).Write(data(2))
 	case "sha1Sum":
-		return e.sha1s[str(1)].Sum(nil), nil
-	case "sha1Free":
-		delete(e.sha1s, str(1))
-	case "keyFree":
-		id, err := strconv.Atoi(str(1))
-		if err != nil {
-			return nil, err
-		}
-		e.freeKey(id)
+		return args[1].(hash.Hash).Sum(nil), nil
 	default:
 		return nil, fmt.Errorf("unknown host operation %q", op)
 	}
@@ -304,7 +324,7 @@ func (e *engine) host(args []any) (any, error) {
 
 // startOp runs the asynchronous operation op in the background and delivers
 // its result to JavaScript.
-func (e *engine) startOp(op, id, request string, in buffers) error {
+func (e *engine) startOp(op, id, request string, in refs) error {
 	run := e.ops[op]
 	if run == nil {
 		return fmt.Errorf("unknown asynchronous host operation %q", op)
@@ -312,7 +332,7 @@ func (e *engine) startOp(op, id, request string, in buffers) error {
 	ctx, cancel := context.WithCancel(e.ctx)
 	e.cancels[id] = cancel
 	go func() {
-		var out buffers
+		var out refs
 		var response []byte
 		result, err := run(ctx, []byte(request), in, &out)
 		if err == nil {
@@ -323,9 +343,7 @@ func (e *engine) startOp(op, id, request string, in buffers) error {
 			args[1] = encodeError(err)
 			out = nil
 		}
-		for _, b := range out {
-			args = append(args, b)
-		}
+		args = append(args, out...)
 		e.post(func() {
 			cancel()
 			delete(e.cancels, id)
@@ -363,22 +381,22 @@ func encodeError(err error) string {
 	return string(b)
 }
 
-func sha256Op(_ context.Context, request []byte, in buffers, out *buffers) (any, error) {
+func sha256Op(_ context.Context, request []byte, in refs, out *refs) (any, error) {
 	var req struct{ Data *ref }
 	if err := json.Unmarshal(request, &req); err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(in.get(req.Data))
+	sum := sha256.Sum256(in.bytes(req.Data))
 	return out.add(sum[:]), nil
 }
 
-func hmacSHA256Op(_ context.Context, request []byte, in buffers, out *buffers) (any, error) {
+func hmacSHA256Op(_ context.Context, request []byte, in refs, out *refs) (any, error) {
 	var req struct{ Key, Data *ref }
 	if err := json.Unmarshal(request, &req); err != nil {
 		return nil, err
 	}
-	mac := hmac.New(sha256.New, in.get(req.Key))
-	_, _ = mac.Write(in.get(req.Data))
+	mac := hmac.New(sha256.New, in.bytes(req.Key))
+	_, _ = mac.Write(in.bytes(req.Data))
 	return out.add(mac.Sum(nil)), nil
 }
 

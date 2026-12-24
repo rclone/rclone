@@ -1,5 +1,3 @@
-//go:build (linux && (386 || amd64 || arm || arm64 || loong64 || ppc64le || riscv64 || s390x)) || (windows && (386 || amd64 || arm64)) || (darwin && (amd64 || arm64)) || (freebsd && (386 || amd64 || arm || arm64)) || ((netbsd || openbsd) && amd64)
-
 // Package sdk runs the official Proton Drive JavaScript SDK.
 //
 // The SDK is bundled with the code in js and runs in an embedded JavaScript
@@ -139,7 +137,6 @@ func New(ctx context.Context, opt Options) (*Client, error) {
 
 	e := newEngine(ctx)
 	c.engine = e
-	e.freeKey = pgp.keys.remove
 	for _, ops := range []map[string]asyncOp{pgp.ops(), account.ops(), {
 		"fetch": c.session.fetchOp,
 		"read":  c.readOp,
@@ -401,7 +398,7 @@ func (s *stream) close() {
 }
 
 // readOp returns the next size bytes of a stream, or less at the end
-func (c *Client) readOp(_ context.Context, request []byte, _ buffers, out *buffers) (any, error) {
+func (c *Client) readOp(_ context.Context, request []byte, _ refs, out *refs) (any, error) {
 	var req struct{ Stream, Size int }
 	if err := json.Unmarshal(request, &req); err != nil {
 		return nil, err
@@ -418,7 +415,7 @@ func (c *Client) readOp(_ context.Context, request []byte, _ buffers, out *buffe
 }
 
 // writeOp writes data to a stream and returns when it is read
-func (c *Client) writeOp(_ context.Context, request []byte, in buffers, _ *buffers) (any, error) {
+func (c *Client) writeOp(_ context.Context, request []byte, in refs, _ *refs) (any, error) {
 	var req struct {
 		Stream int
 		Data   *ref
@@ -430,6 +427,6 @@ func (c *Client) writeOp(_ context.Context, request []byte, in buffers, _ *buffe
 	if err != nil {
 		return nil, err
 	}
-	_, err = s.out.Write(in.get(req.Data))
+	_, err = s.out.Write(in.bytes(req.Data))
 	return nil, err
 }

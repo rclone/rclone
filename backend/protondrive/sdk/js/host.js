@@ -1,27 +1,43 @@
 // The interface to Go, and the parts of the web platform which the SDK needs
-// but QuickJS doesn't have.
+// but goja doesn't have.
 //
 // Go provides the function __host(op, ...args). Asynchronous operations take
 // an ID and are completed by Go calling __deliver with the same ID. Values
-// are passed as JSON, in which binary data is replaced by a reference to one
-// of the ArrayBuffers that follow it.
+// are passed as JSON, in which binary data and values of Go are replaced by a
+// reference to one of the arguments that follow it.
 import { ReadableStream, TransformStream, WritableStream } from "web-streams-polyfill";
 
 export const callSync = (op, ...args) => __host(op, ...args);
 
-function encode(value) {
-    const buffers = [];
-    const json = JSON.stringify(value, (_, v) =>
-        v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? { $bytes: buffers.push(v) - 1 } : v,
-    );
-    return [json ?? "null", ...buffers];
+// GoValue holds a value which only Go can use, such as a key.
+class GoValue {
+    constructor(value) {
+        this.value = value;
+    }
 }
 
-function decode(json, buffers) {
-    if (buffers.length === 0) {
+function encode(value) {
+    const refs = [];
+    const json = JSON.stringify(value, (_, v) => {
+        if (v instanceof GoValue) {
+            return { $ref: refs.push(v.value) - 1 };
+        }
+        return v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? { $ref: refs.push(v) - 1 } : v;
+    });
+    return [json ?? "null", ...refs];
+}
+
+function decode(json, refs) {
+    if (refs.length === 0) {
         return JSON.parse(json);
     }
-    return JSON.parse(json, (_, v) => (v?.$bytes !== undefined ? new Uint8Array(buffers[v.$bytes]) : v));
+    return JSON.parse(json, (_, v) => {
+        if (v?.$ref === undefined) {
+            return v;
+        }
+        const value = refs[v.$ref];
+        return value instanceof ArrayBuffer ? new Uint8Array(value) : new GoValue(value);
+    });
 }
 
 const pending = new Map();
@@ -32,9 +48,8 @@ export function call(op, args, signal) {
     return new Promise((resolve, reject) => {
         const id = String(++lastID);
         const abort = () => callSync("cancel", id);
-        // Holding on to args keeps the keys in it from being released
         const done = () => signal?.removeEventListener("abort", abort);
-        pending.set(id, { resolve, reject, done, args });
+        pending.set(id, { resolve, reject, done });
         try {
             callSync("async", op, id, ...encode(args));
         } catch (error) {
@@ -48,7 +63,7 @@ export function call(op, args, signal) {
     });
 }
 
-globalThis.__deliver = (id, error, json, ...buffers) => {
+globalThis.__deliver = (id, error, json, ...refs) => {
     const { resolve, reject, done } = pending.get(id);
     pending.delete(id);
     done();
@@ -56,7 +71,7 @@ globalThis.__deliver = (id, error, json, ...buffers) => {
         const { name, message } = JSON.parse(error);
         reject(Object.assign(new Error(message), { name }));
     } else {
-        resolve(decode(json, buffers));
+        resolve(decode(json, refs));
     }
 };
 
@@ -257,7 +272,7 @@ Object.assign(globalThis, {
     },
 });
 
-globalThis.console ??= {};
+globalThis.console = {};
 for (const level of ["debug", "info", "log", "warn", "error"]) {
     console[level] = (...args) => callSync("log", level === "log" ? "info" : level, args.join(" "));
 }

@@ -1,21 +1,7 @@
 // Implements the part of the CryptoProxy of @protontech/crypto that the SDK
 // uses with OpenPGP in Go.
-//
-// Keys stay in Go and are represented by a Key, which holds a reference that
-// is released when the Key is garbage collected.
-import { call, callSync } from "./host.js";
-
-const release = new FinalizationRegistry((id) => callSync("keyFree", id));
-
-export class Key {
-    constructor(id) {
-        this.id = id;
-        release.register(this, id);
-    }
-    toJSON() {
-        return this.id;
-    }
-}
+// Keys are values of Go.
+import { call } from "./host.js";
 
 const list = (value) => (value === undefined ? [] : Array.isArray(value) ? value : [value]);
 
@@ -40,9 +26,9 @@ export const cryptoProxy = {
         run("generateSessionKey", { encryptionKeys: recipientKeys, config }),
     encryptSessionKey: (options) => run("encryptSessionKey", options),
     decryptSessionKey: (options) => run("decryptSessionKey", options),
-    generateKey: async ({ userIDs, config }) => new Key(await call("generateKey", { name: userIDs[0].name, config })),
+    generateKey: ({ userIDs, config }) => call("generateKey", { name: userIDs[0].name, config }),
     exportPrivateKey: ({ privateKey, passphrase }) => call("exportPrivateKey", { key: privateKey, passphrase }),
-    importPrivateKey: async (options) => new Key(await call("importPrivateKey", options)),
+    importPrivateKey: (options) => call("importPrivateKey", options),
     encryptMessage: (options) => run("encryptMessage", options),
     decryptMessage: (options) => verified("decryptMessage", options),
     signMessage: (options) => run("signMessage", options),

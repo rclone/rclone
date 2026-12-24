@@ -79,6 +79,55 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 (() => {
+  var __knownSymbol = (name, symbol) => (symbol = Symbol[name]) ? symbol : /* @__PURE__ */ Symbol.for("Symbol." + name);
+  var __typeError = (msg) => {
+    throw TypeError(msg);
+  };
+  var __await = function(promise, isYieldStar) {
+    this[0] = promise;
+    this[1] = isYieldStar;
+  };
+  var __asyncGenerator = (__this, __arguments, generator) => {
+    var resume = (k2, v3, yes, no2) => {
+      try {
+        var x2 = generator[k2](v3), isAwait = (v3 = x2.value) instanceof __await, done = x2.done;
+        Promise.resolve(isAwait ? v3[0] : v3).then((y2) => isAwait ? resume(k2 === "return" ? k2 : "next", v3[1] ? { done: y2.done, value: y2.value } : y2, yes, no2) : yes({ value: y2, done })).catch((e3) => resume("throw", e3, yes, no2));
+      } catch (e3) {
+        no2(e3);
+      }
+    }, method = (k2, call2, wait2, clear) => it2[k2] = (x2) => (call2 = new Promise((yes, no2, run2) => (run2 = () => resume(k2, x2, yes, no2), q2 ? q2.then(run2) : run2())), clear = () => q2 === wait2 && (q2 = 0), q2 = wait2 = call2.then(clear, clear), call2), q2, it2 = {};
+    return generator = generator.apply(__this, __arguments), it2[__knownSymbol("asyncIterator")] = () => it2, method("next"), method("throw"), method("return"), it2;
+  };
+  var __yieldStar = (value) => {
+    var obj = value[__knownSymbol("asyncIterator")], isAwait = false, method, it2 = {};
+    if (obj == null) {
+      obj = value[__knownSymbol("iterator")]();
+      method = (k2) => it2[k2] = (x2) => obj[k2](x2);
+    } else {
+      obj = obj.call(value);
+      method = (k2) => it2[k2] = (v3) => {
+        if (isAwait) {
+          isAwait = false;
+          if (k2 === "throw") throw v3;
+          return v3;
+        }
+        isAwait = true;
+        return {
+          done: false,
+          value: new __await(new Promise((resolve) => {
+            var x2 = obj[k2](v3);
+            if (!(x2 instanceof Object)) __typeError("Object expected");
+            resolve(x2);
+          }), 1)
+        };
+      };
+    }
+    return it2[__knownSymbol("iterator")] = () => it2, method("next"), "throw" in obj ? method("throw") : it2.throw = (x2) => {
+      throw x2;
+    }, "return" in obj && method("return"), it2;
+  };
+  var __forAwait = (obj, it2, method) => (it2 = obj[__knownSymbol("asyncIterator")]) ? it2.call(obj) : (obj = obj[__knownSymbol("iterator")](), it2 = {}, method = (key, fn) => (fn = obj[key]) && (it2[key] = (arg) => new Promise((yes, no2, done) => (arg = fn.call(obj, arg), done = arg.done, Promise.resolve(arg.value).then((value) => yes({ value, done }), no2)))), method("next"), method("return"), it2);
+
   // node_modules/web-streams-polyfill/dist/ponyfill.mjs
   function e() {
   }
@@ -2149,19 +2198,32 @@ SOFTWARE.
 
   // host.js
   var callSync = (op, ...args) => __host(op, ...args);
+  var GoValue = class {
+    constructor(value) {
+      this.value = value;
+    }
+  };
   function encode(value) {
-    const buffers = [];
-    const json = JSON.stringify(
-      value,
-      (_2, v3) => v3 instanceof ArrayBuffer || ArrayBuffer.isView(v3) ? { $bytes: buffers.push(v3) - 1 } : v3
-    );
-    return [json ?? "null", ...buffers];
+    const refs = [];
+    const json = JSON.stringify(value, (_2, v3) => {
+      if (v3 instanceof GoValue) {
+        return { $ref: refs.push(v3.value) - 1 };
+      }
+      return v3 instanceof ArrayBuffer || ArrayBuffer.isView(v3) ? { $ref: refs.push(v3) - 1 } : v3;
+    });
+    return [json ?? "null", ...refs];
   }
-  function decode(json, buffers) {
-    if (buffers.length === 0) {
+  function decode(json, refs) {
+    if (refs.length === 0) {
       return JSON.parse(json);
     }
-    return JSON.parse(json, (_2, v3) => v3?.$bytes !== void 0 ? new Uint8Array(buffers[v3.$bytes]) : v3);
+    return JSON.parse(json, (_2, v3) => {
+      if (v3?.$ref === void 0) {
+        return v3;
+      }
+      const value = refs[v3.$ref];
+      return value instanceof ArrayBuffer ? new Uint8Array(value) : new GoValue(value);
+    });
   }
   var pending = /* @__PURE__ */ new Map();
   var lastID = 0;
@@ -2170,7 +2232,7 @@ SOFTWARE.
       const id = String(++lastID);
       const abort = () => callSync("cancel", id);
       const done = () => signal?.removeEventListener("abort", abort);
-      pending.set(id, { resolve, reject, done, args });
+      pending.set(id, { resolve, reject, done });
       try {
         callSync("async", op, id, ...encode(args));
       } catch (error) {
@@ -2183,7 +2245,7 @@ SOFTWARE.
       signal?.addEventListener("abort", abort);
     });
   }
-  globalThis.__deliver = (id, error, json, ...buffers) => {
+  globalThis.__deliver = (id, error, json, ...refs) => {
     const { resolve, reject, done } = pending.get(id);
     pending.delete(id);
     done();
@@ -2191,7 +2253,7 @@ SOFTWARE.
       const { name, message } = JSON.parse(error);
       reject(Object.assign(new Error(message), { name }));
     } else {
-      resolve(decode(json, buffers));
+      resolve(decode(json, refs));
     }
   };
   var timers = /* @__PURE__ */ new Map();
@@ -2374,7 +2436,7 @@ SOFTWARE.
       }
     }
   });
-  globalThis.console ??= {};
+  globalThis.console = {};
   for (const level of ["debug", "info", "log", "warn", "error"]) {
     console[level] = (...args) => callSync("log", level === "log" ? "info" : level, args.join(" "));
   }
@@ -2502,32 +2564,36 @@ SOFTWARE.
       }
       return value;
     }
-    async *iterateEntities(keys) {
-      for (const key of keys) {
-        try {
-          const value = await this.getEntity(key);
-          yield {
-            key,
-            ok: true,
-            value
-          };
-        } catch (error) {
-          yield {
-            key,
-            ok: false,
-            error: `${error}`
-          };
+    iterateEntities(keys) {
+      return __asyncGenerator(this, null, function* () {
+        for (const key of keys) {
+          try {
+            const value = yield new __await(this.getEntity(key));
+            yield {
+              key,
+              ok: true,
+              value
+            };
+          } catch (error) {
+            yield {
+              key,
+              ok: false,
+              error: `${error}`
+            };
+          }
         }
-      }
+      });
     }
-    async *iterateEntitiesByTag(tag) {
-      const keys = this.entitiesByTag[tag];
-      if (!keys) {
-        return;
-      }
-      yield* this.iterateEntities([
-        ...keys
-      ]);
+    iterateEntitiesByTag(tag) {
+      return __asyncGenerator(this, null, function* () {
+        const keys = this.entitiesByTag[tag];
+        if (!keys) {
+          return;
+        }
+        yield* __yieldStar(this.iterateEntities([
+          ...keys
+        ]));
+      });
     }
     async removeEntities(keys) {
       for (const key of keys) {
@@ -2553,17 +2619,21 @@ SOFTWARE.
     async getEntity(key) {
       throw Error("Entity not found");
     }
-    async *iterateEntities(keys) {
-      for (const key of keys) {
-        yield {
-          key,
-          ok: false,
-          error: "Entity not found"
-        };
-      }
+    iterateEntities(keys) {
+      return __asyncGenerator(this, null, function* () {
+        for (const key of keys) {
+          yield {
+            key,
+            ok: false,
+            error: "Entity not found"
+          };
+        }
+      });
     }
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    async *iterateEntitiesByTag(tag) {
+    iterateEntitiesByTag(tag) {
+      return __asyncGenerator(this, null, function* () {
+      });
     }
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     async removeEntities(keys) {
@@ -4882,24 +4952,38 @@ SOFTWARE.
         name: node.name
       };
     }
-    async *iterateDevices(signal) {
-      const devices = await this.apiService.getDevices(signal);
-      const nodeUidToDevice = /* @__PURE__ */ new Map();
-      for (const device of devices) {
-        nodeUidToDevice.set(device.rootFolderUid, device);
-      }
-      for await (const node of this.nodesService.iterateNodes(Array.from(nodeUidToDevice.keys()), signal)) {
-        if ("missingUid" in node) {
-          continue;
+    iterateDevices(signal) {
+      return __asyncGenerator(this, null, function* () {
+        const devices = yield new __await(this.apiService.getDevices(signal));
+        const nodeUidToDevice = /* @__PURE__ */ new Map();
+        for (const device of devices) {
+          nodeUidToDevice.set(device.rootFolderUid, device);
         }
-        const device = nodeUidToDevice.get(node.uid);
-        if (device) {
-          yield {
-            ...device,
-            name: node.name
-          };
+        try {
+          for (var iter = __forAwait(this.nodesService.iterateNodes(Array.from(nodeUidToDevice.keys()), signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const node = temp.value;
+            if ("missingUid" in node) {
+              continue;
+            }
+            const device = nodeUidToDevice.get(node.uid);
+            if (device) {
+              yield {
+                ...device,
+                name: node.name
+              };
+            }
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-      }
+      });
     }
     async createDevice(name, deviceType) {
       const { volumeId } = await this.sharesService.getRootIDs();
@@ -5013,39 +5097,41 @@ SOFTWARE.
       this.apiService = apiService;
       this.apiService = apiService;
     }
-    async *iterateRevisionBlocks(nodeRevisionUid, signal) {
-      let fromBlockIndex = arguments.length > 2 && arguments[2] !== void 0 ? arguments[2] : 1;
-      const { volumeId, nodeId, revisionId } = splitNodeRevisionUid(nodeRevisionUid);
-      while (true) {
-        if (signal?.aborted) {
-          break;
-        }
-        const result = await this.apiService.get(`drive/v2/volumes/${volumeId}/files/${nodeId}/revisions/${revisionId}?PageSize=${BLOCKS_PAGE_SIZE}&FromBlockIndex=${fromBlockIndex}`, signal);
-        if (fromBlockIndex === 1) {
-          yield {
-            type: "manifestSignature",
-            armoredManifestSignature: result.Revision.ManifestSignature || void 0
-          };
-          if (result.Revision.Thumbnails.length > 0) {
-            for (const block of result.Revision.Thumbnails) {
-              yield {
-                type: "thumbnail",
-                base64sha256Hash: block.Hash
-              };
+    iterateRevisionBlocks(_0, _1) {
+      return __asyncGenerator(this, arguments, function* (nodeRevisionUid, signal) {
+        let fromBlockIndex = arguments.length > 2 && arguments[2] !== void 0 ? arguments[2] : 1;
+        const { volumeId, nodeId, revisionId } = splitNodeRevisionUid(nodeRevisionUid);
+        while (true) {
+          if (signal?.aborted) {
+            break;
+          }
+          const result = yield new __await(this.apiService.get(`drive/v2/volumes/${volumeId}/files/${nodeId}/revisions/${revisionId}?PageSize=${BLOCKS_PAGE_SIZE}&FromBlockIndex=${fromBlockIndex}`, signal));
+          if (fromBlockIndex === 1) {
+            yield {
+              type: "manifestSignature",
+              armoredManifestSignature: result.Revision.ManifestSignature || void 0
+            };
+            if (result.Revision.Thumbnails.length > 0) {
+              for (const block of result.Revision.Thumbnails) {
+                yield {
+                  type: "thumbnail",
+                  base64sha256Hash: block.Hash
+                };
+              }
             }
           }
+          if (result.Revision.Blocks.length === 0) {
+            break;
+          }
+          for (const block of result.Revision.Blocks) {
+            yield {
+              type: "block",
+              ...transformBlock(block)
+            };
+            fromBlockIndex = block.Index + 1;
+          }
         }
-        if (result.Revision.Blocks.length === 0) {
-          break;
-        }
-        for (const block of result.Revision.Blocks) {
-          yield {
-            type: "block",
-            ...transformBlock(block)
-          };
-          fromBlockIndex = block.Index + 1;
-        }
-      }
+      });
     }
     async getRevisionBlockToken(nodeRevisionUid, blockIndex, signal) {
       const { volumeId, nodeId, revisionId } = splitNodeRevisionUid(nodeRevisionUid);
@@ -5062,58 +5148,60 @@ SOFTWARE.
       const encryptedBlock = readStreamToUint8Array(blockStream);
       return encryptedBlock;
     }
-    async *iterateThumbnails(thumbnailUids, signal) {
-      const splitedThumbnailsIds = thumbnailUids.map(splitNodeThumbnailUid);
-      const thumbnailIdsByVolumeId = /* @__PURE__ */ new Map();
-      for (const { volumeId, thumbnailId, nodeId } of splitedThumbnailsIds) {
-        if (!thumbnailIdsByVolumeId.has(volumeId)) {
-          thumbnailIdsByVolumeId.set(volumeId, []);
-        }
-        thumbnailIdsByVolumeId.get(volumeId)?.push({
-          volumeId,
-          thumbnailId,
-          nodeId
-        });
-      }
-      for (const [volumeId, thumbnailIds] of thumbnailIdsByVolumeId.entries()) {
-        for (const thumbnailIdBatch of batch(thumbnailIds, MAX_THUMBNAIL_IDS_PER_REQUEST)) {
-          const result = await this.apiService.post(`drive/volumes/${volumeId}/thumbnails`, {
-            ThumbnailIDs: thumbnailIdBatch.map((param) => {
-              let { thumbnailId } = param;
-              return thumbnailId;
-            })
-          }, signal);
-          for (const thumbnail of result.Thumbnails) {
-            const id = thumbnailIdBatch.find((param) => {
-              let { thumbnailId } = param;
-              return thumbnailId === thumbnail.ThumbnailID;
-            });
-            if (!id) {
-              continue;
-            }
-            yield {
-              uid: makeNodeThumbnailUid(id.volumeId, id.nodeId, thumbnail.ThumbnailID),
-              ok: true,
-              bareUrl: thumbnail.BareURL,
-              token: thumbnail.Token
-            };
+    iterateThumbnails(thumbnailUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const splitedThumbnailsIds = thumbnailUids.map(splitNodeThumbnailUid);
+        const thumbnailIdsByVolumeId = /* @__PURE__ */ new Map();
+        for (const { volumeId, thumbnailId, nodeId } of splitedThumbnailsIds) {
+          if (!thumbnailIdsByVolumeId.has(volumeId)) {
+            thumbnailIdsByVolumeId.set(volumeId, []);
           }
-          for (const error of result.Errors) {
-            const id = thumbnailIdBatch.find((param) => {
-              let { thumbnailId } = param;
-              return thumbnailId === error.ThumbnailID;
-            });
-            if (!id) {
-              continue;
+          thumbnailIdsByVolumeId.get(volumeId)?.push({
+            volumeId,
+            thumbnailId,
+            nodeId
+          });
+        }
+        for (const [volumeId, thumbnailIds] of thumbnailIdsByVolumeId.entries()) {
+          for (const thumbnailIdBatch of batch(thumbnailIds, MAX_THUMBNAIL_IDS_PER_REQUEST)) {
+            const result = yield new __await(this.apiService.post(`drive/volumes/${volumeId}/thumbnails`, {
+              ThumbnailIDs: thumbnailIdBatch.map((param) => {
+                let { thumbnailId } = param;
+                return thumbnailId;
+              })
+            }, signal));
+            for (const thumbnail of result.Thumbnails) {
+              const id = thumbnailIdBatch.find((param) => {
+                let { thumbnailId } = param;
+                return thumbnailId === thumbnail.ThumbnailID;
+              });
+              if (!id) {
+                continue;
+              }
+              yield {
+                uid: makeNodeThumbnailUid(id.volumeId, id.nodeId, thumbnail.ThumbnailID),
+                ok: true,
+                bareUrl: thumbnail.BareURL,
+                token: thumbnail.Token
+              };
             }
-            yield {
-              uid: makeNodeThumbnailUid(id.volumeId, id.nodeId, error.ThumbnailID),
-              ok: false,
-              error: error.Error
-            };
+            for (const error of result.Errors) {
+              const id = thumbnailIdBatch.find((param) => {
+                let { thumbnailId } = param;
+                return thumbnailId === error.ThumbnailID;
+              });
+              if (!id) {
+                continue;
+              }
+              yield {
+                uid: makeNodeThumbnailUid(id.volumeId, id.nodeId, error.ThumbnailID),
+                ok: false,
+                error: error.Error
+              };
+            }
           }
         }
-      }
+      });
     }
   };
   function transformBlock(block) {
@@ -6015,60 +6103,88 @@ Error: ${log.error}`;
       this.apiService = apiService;
       this.cryptoService = cryptoService;
     }
-    async *iterateThumbnails(nodeUids) {
-      let thumbnailType = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : ThumbnailType.Type1, signal = arguments.length > 2 ? arguments[2] : void 0;
-      if (nodeUids.length === 0) {
-        return;
-      }
-      for await (const result of this.iterateThumbnailUids(nodeUids, thumbnailType, signal)) {
-        if (!result.ok) {
-          yield result;
-          continue;
+    iterateThumbnails(_0) {
+      return __asyncGenerator(this, arguments, function* (nodeUids) {
+        let thumbnailType = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : ThumbnailType.Type1, signal = arguments.length > 2 ? arguments[2] : void 0;
+        if (nodeUids.length === 0) {
+          return;
         }
-        this.batchThumbnailToNodeUids.set(result.thumbnailUid, result.nodeUid);
-        if (this.batchThumbnailToNodeUids.size >= MAX_DOWNLOAD_THUMBNAILS) {
-          await this.requestBatchedThumbnailDownloads(signal);
+        try {
+          for (var iter = __forAwait(this.iterateThumbnailUids(nodeUids, thumbnailType, signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const result = temp.value;
+            if (!result.ok) {
+              yield result;
+              continue;
+            }
+            this.batchThumbnailToNodeUids.set(result.thumbnailUid, result.nodeUid);
+            if (this.batchThumbnailToNodeUids.size >= MAX_DOWNLOAD_THUMBNAILS) {
+              yield new __await(this.requestBatchedThumbnailDownloads(signal));
+            }
+            while (this.ongoingDownloads.size >= MAX_DOWNLOAD_THUMBNAILS) {
+              yield new __await(Promise.race(this.ongoingDownloads.values()));
+              yield* __yieldStar(this.bufferedThumbnails);
+              this.bufferedThumbnails = [];
+            }
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-        while (this.ongoingDownloads.size >= MAX_DOWNLOAD_THUMBNAILS) {
-          await Promise.race(this.ongoingDownloads.values());
-          yield* this.bufferedThumbnails;
+        yield new __await(this.requestBatchedThumbnailDownloads(signal));
+        while (this.ongoingDownloads.size > 0) {
+          yield new __await(Promise.race(this.ongoingDownloads.values()));
+          yield* __yieldStar(this.bufferedThumbnails);
           this.bufferedThumbnails = [];
         }
-      }
-      await this.requestBatchedThumbnailDownloads(signal);
-      while (this.ongoingDownloads.size > 0) {
-        await Promise.race(this.ongoingDownloads.values());
-        yield* this.bufferedThumbnails;
+        yield* __yieldStar(this.bufferedThumbnails);
         this.bufferedThumbnails = [];
-      }
-      yield* this.bufferedThumbnails;
-      this.bufferedThumbnails = [];
+      });
     }
-    async *iterateThumbnailUids(nodeUids, thumbnailType, signal) {
-      for await (const node of this.nodesService.iterateNodes(nodeUids, signal)) {
-        if ("missingUid" in node) {
-          yield {
-            nodeUid: node.missingUid,
-            ok: false,
-            error: s2("Error").t`Item not found`
-          };
-          continue;
+    iterateThumbnailUids(nodeUids, thumbnailType, signal) {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          for (var iter = __forAwait(this.nodesService.iterateNodes(nodeUids, signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const node = temp.value;
+            if ("missingUid" in node) {
+              yield {
+                nodeUid: node.missingUid,
+                ok: false,
+                error: s2("Error").t`Item not found`
+              };
+              continue;
+            }
+            const thumbnail = node.activeRevision?.thumbnails?.find((t3) => t3.type === thumbnailType);
+            if (!thumbnail) {
+              yield {
+                nodeUid: node.uid,
+                ok: false,
+                error: s2("Error").t`This item has no image preview`
+              };
+              continue;
+            }
+            yield {
+              nodeUid: node.uid,
+              ok: true,
+              thumbnailUid: thumbnail.uid
+            };
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-        const thumbnail = node.activeRevision?.thumbnails?.find((t3) => t3.type === thumbnailType);
-        if (!thumbnail) {
-          yield {
-            nodeUid: node.uid,
-            ok: false,
-            error: s2("Error").t`This item has no image preview`
-          };
-          continue;
-        }
-        yield {
-          nodeUid: node.uid,
-          ok: true,
-          thumbnailUid: thumbnail.uid
-        };
-      }
+      });
     }
     async requestBatchedThumbnailDownloads(signal) {
       if (this.batchThumbnailToNodeUids.size === 0) {
@@ -6102,38 +6218,52 @@ Error: ${log.error}`;
       }
       this.batchThumbnailToNodeUids.clear();
     }
-    async *iterateThumbnailDownloads(signal) {
-      const missingThumbnailUids = new Set(this.batchThumbnailToNodeUids.keys());
-      for await (const result of this.apiService.iterateThumbnails(Array.from(this.batchThumbnailToNodeUids.keys()), signal)) {
-        const nodeUid = this.batchThumbnailToNodeUids.get(result.uid);
-        if (!nodeUid) {
-          this.logger.warn(`Unexpected thumbnail UID ${result.uid} returned from API`);
-          continue;
+    iterateThumbnailDownloads(signal) {
+      return __asyncGenerator(this, null, function* () {
+        const missingThumbnailUids = new Set(this.batchThumbnailToNodeUids.keys());
+        try {
+          for (var iter = __forAwait(this.apiService.iterateThumbnails(Array.from(this.batchThumbnailToNodeUids.keys()), signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const result = temp.value;
+            const nodeUid = this.batchThumbnailToNodeUids.get(result.uid);
+            if (!nodeUid) {
+              this.logger.warn(`Unexpected thumbnail UID ${result.uid} returned from API`);
+              continue;
+            }
+            missingThumbnailUids.delete(result.uid);
+            if (!result.ok) {
+              yield {
+                nodeUid,
+                ok: false,
+                error: result.error
+              };
+              continue;
+            }
+            yield {
+              nodeUid,
+              ok: true,
+              downloadPromise: this.downloadThumbnail(nodeUid, result.bareUrl, result.token, signal)
+            };
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-        missingThumbnailUids.delete(result.uid);
-        if (!result.ok) {
+        for (const uid of missingThumbnailUids) {
+          const nodeUid = this.batchThumbnailToNodeUids.get(uid);
+          this.logger.warn(`Thumbnail UID ${uid} not found in API response`);
           yield {
             nodeUid,
             ok: false,
-            error: result.error
+            error: s2("Error").t`Image preview not found`
           };
-          continue;
         }
-        yield {
-          nodeUid,
-          ok: true,
-          downloadPromise: this.downloadThumbnail(nodeUid, result.bareUrl, result.token, signal)
-        };
-      }
-      for (const uid of missingThumbnailUids) {
-        const nodeUid = this.batchThumbnailToNodeUids.get(uid);
-        this.logger.warn(`Thumbnail UID ${uid} not found in API response`);
-        yield {
-          nodeUid,
-          ok: false,
-          error: s2("Error").t`Image preview not found`
-        };
-      }
+      });
     }
     async downloadThumbnail(nodeUid, bareUrl, token, signal) {
       const logger = new LoggerWithPrefix(this.logger, `thumbnail`);
@@ -6223,9 +6353,11 @@ Error: ${log.error}`;
         contentKeyPacketSessionKey: nodeKey.contentKeyPacketSessionKey
       }, revision, signal, onFinish, ignoreManifestVerification);
     }
-    async function* iterateThumbnails(nodeUids, thumbnailType, signal) {
-      const thumbnailDownloader = new ThumbnailDownloader(telemetry2, nodesService, api, cryptoService);
-      yield* thumbnailDownloader.iterateThumbnails(nodeUids, thumbnailType, signal);
+    function iterateThumbnails(nodeUids, thumbnailType, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const thumbnailDownloader = new ThumbnailDownloader(telemetry2, nodesService, api, cryptoService);
+        yield* __yieldStar(thumbnailDownloader.iterateThumbnails(nodeUids, thumbnailType, signal));
+      });
     }
     return {
       getFileDownloader,
@@ -6340,17 +6472,19 @@ Error: ${log.error}`;
     async getLatestEventId() {
       return await this.apiService.getCoreLatestEventId();
     }
-    async *getEvents(eventId) {
-      const events = await this.apiService.getCoreEvents(eventId);
-      if (events.events.length === 0 && events.latestEventId !== eventId) {
-        yield {
-          type: DriveEventType2.FastForward,
-          treeEventScopeId: "core",
-          eventId: events.latestEventId
-        };
-        return;
-      }
-      yield* events.events;
+    getEvents(eventId) {
+      return __asyncGenerator(this, null, function* () {
+        const events = yield new __await(this.apiService.getCoreEvents(eventId));
+        if (events.events.length === 0 && events.latestEventId !== eventId) {
+          yield {
+            type: DriveEventType2.FastForward,
+            treeEventScopeId: "core",
+            eventId: events.latestEventId
+          };
+          return;
+        }
+        yield* __yieldStar(events.events);
+      });
     }
     getLogger() {
       return this.logger;
@@ -6570,53 +6704,55 @@ Error: ${log.error}`;
     getLogger() {
       return this.logger;
     }
-    async *getEvents(eventId, signal) {
-      try {
-        let events;
-        let more = true;
-        while (more) {
-          events = await this.apiService.getVolumeEvents(this.volumeId, eventId, signal);
-          more = events.more;
-          if (events.convertibleExternalInvitationLinkIds.length > 0) {
-            const nodeUids = events.convertibleExternalInvitationLinkIds.map((linkId) => makeNodeUid(this.volumeId, linkId));
+    getEvents(eventId, signal) {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          let events;
+          let more = true;
+          while (more) {
+            events = yield new __await(this.apiService.getVolumeEvents(this.volumeId, eventId, signal));
+            more = events.more;
+            if (events.convertibleExternalInvitationLinkIds.length > 0) {
+              const nodeUids = events.convertibleExternalInvitationLinkIds.map((linkId) => makeNodeUid(this.volumeId, linkId));
+              yield {
+                type: InternalEventType.ConvertibleExternalInvitations,
+                treeEventScopeId: this.volumeId,
+                eventId: events.latestEventId,
+                nodeUids
+              };
+            }
+            if (events.refresh) {
+              yield {
+                type: DriveEventType2.TreeRefresh,
+                treeEventScopeId: this.volumeId,
+                eventId: events.latestEventId
+              };
+              break;
+            }
+            if (events.events.length === 0 && events.latestEventId !== eventId) {
+              yield {
+                type: DriveEventType2.FastForward,
+                treeEventScopeId: this.volumeId,
+                eventId: events.latestEventId
+              };
+              break;
+            }
+            yield* __yieldStar(events.events);
+            eventId = events.latestEventId;
+          }
+        } catch (error) {
+          if (error instanceof NotFoundAPIError) {
+            this.logger.info(`Volume events no longer accessible`);
             yield {
-              type: InternalEventType.ConvertibleExternalInvitations,
+              type: DriveEventType2.TreeRemove,
               treeEventScopeId: this.volumeId,
-              eventId: events.latestEventId,
-              nodeUids
+              // After a TreeRemoval event, polling should stop.
+              eventId: "none"
             };
           }
-          if (events.refresh) {
-            yield {
-              type: DriveEventType2.TreeRefresh,
-              treeEventScopeId: this.volumeId,
-              eventId: events.latestEventId
-            };
-            break;
-          }
-          if (events.events.length === 0 && events.latestEventId !== eventId) {
-            yield {
-              type: DriveEventType2.FastForward,
-              treeEventScopeId: this.volumeId,
-              eventId: events.latestEventId
-            };
-            break;
-          }
-          yield* events.events;
-          eventId = events.latestEventId;
+          throw error;
         }
-      } catch (error) {
-        if (error instanceof NotFoundAPIError) {
-          this.logger.info(`Volume events no longer accessible`);
-          yield {
-            type: DriveEventType2.TreeRemove,
-            treeEventScopeId: this.volumeId,
-            // After a TreeRemoval event, polling should stop.
-            eventId: "none"
-          };
-        }
-        throw error;
-      }
+      });
     }
     async getLatestEventId() {
       try {
@@ -6717,26 +6853,40 @@ Error: ${log.error}`;
      * provided, the latest event ID is fetched and a FastForward event is
      * yielded.
      */
-    async *iterateEvents(treeEventScopeId, lastEventId, signal) {
-      const volumeId = treeEventScopeId;
-      const volumeEventManager = new VolumeEventManager(this.logger, this.apiService, volumeId);
-      if (!lastEventId) {
-        lastEventId = await volumeEventManager.getLatestEventId();
-        yield {
-          type: DriveEventType2.FastForward,
-          treeEventScopeId,
-          eventId: lastEventId
-        };
-        return;
-      }
-      for await (const event of volumeEventManager.getEvents(lastEventId, signal)) {
-        for (const listener of this.cacheEventListeners) {
-          await listener(event);
+    iterateEvents(treeEventScopeId, lastEventId, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const volumeId = treeEventScopeId;
+        const volumeEventManager = new VolumeEventManager(this.logger, this.apiService, volumeId);
+        if (!lastEventId) {
+          lastEventId = yield new __await(volumeEventManager.getLatestEventId());
+          yield {
+            type: DriveEventType2.FastForward,
+            treeEventScopeId,
+            eventId: lastEventId
+          };
+          return;
         }
-        if (!isInternalDriveEvent(event)) {
-          yield event;
+        try {
+          for (var iter = __forAwait(volumeEventManager.getEvents(lastEventId, signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const event = temp.value;
+            for (const listener of this.cacheEventListeners) {
+              yield new __await(listener(event));
+            }
+            if (!isInternalDriveEvent(event)) {
+              yield event;
+            }
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-      }
+      });
     }
     /**
      * Subscribe to drive events. The treeEventScopeId can be obtained from a node.
@@ -6792,53 +6942,55 @@ Error: ${log.error}`;
 
   // node_modules/@protontech/drive-sdk/dist/internal/asyncIteratorRace.js
   var DEFAULT_CONCURRENCY = 10;
-  async function* asyncIteratorRace(inputIterators) {
-    let concurrency = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : DEFAULT_CONCURRENCY;
-    const promises = /* @__PURE__ */ new Map();
-    let nextIteratorIndex = 0;
-    let inputIteratorsExhausted = false;
-    const activeIterators = /* @__PURE__ */ new Map();
-    const startNewIterator = async () => {
-      if (inputIteratorsExhausted || activeIterators.size >= concurrency) {
-        return;
-      }
-      const nextIteratorResult = await inputIterators.next();
-      if (nextIteratorResult.done) {
-        inputIteratorsExhausted = true;
-        return;
-      }
-      const iterator = nextIteratorResult.value;
-      const iteratorIndex = nextIteratorIndex++;
-      activeIterators.set(iteratorIndex, iterator);
-      promises.set(iteratorIndex, (async () => {
-        const result = await iterator.next();
-        return {
-          iteratorIndex,
-          result
-        };
-      })());
-    };
-    while (activeIterators.size < concurrency && !inputIteratorsExhausted) {
-      await startNewIterator();
-    }
-    while (promises.size > 0) {
-      const { iteratorIndex, result } = await Promise.race(promises.values());
-      promises.delete(iteratorIndex);
-      if (result.done) {
-        activeIterators.delete(iteratorIndex);
-        await startNewIterator();
-      } else {
-        yield result.value;
-        const iterator = activeIterators.get(iteratorIndex);
+  function asyncIteratorRace(_0) {
+    return __asyncGenerator(this, arguments, function* (inputIterators) {
+      let concurrency = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : DEFAULT_CONCURRENCY;
+      const promises = /* @__PURE__ */ new Map();
+      let nextIteratorIndex = 0;
+      let inputIteratorsExhausted = false;
+      const activeIterators = /* @__PURE__ */ new Map();
+      const startNewIterator = async () => {
+        if (inputIteratorsExhausted || activeIterators.size >= concurrency) {
+          return;
+        }
+        const nextIteratorResult = await inputIterators.next();
+        if (nextIteratorResult.done) {
+          inputIteratorsExhausted = true;
+          return;
+        }
+        const iterator = nextIteratorResult.value;
+        const iteratorIndex = nextIteratorIndex++;
+        activeIterators.set(iteratorIndex, iterator);
         promises.set(iteratorIndex, (async () => {
-          const result2 = await iterator.next();
+          const result = await iterator.next();
           return {
             iteratorIndex,
-            result: result2
+            result
           };
         })());
+      };
+      while (activeIterators.size < concurrency && !inputIteratorsExhausted) {
+        yield new __await(startNewIterator());
       }
-    }
+      while (promises.size > 0) {
+        const { iteratorIndex, result } = yield new __await(Promise.race(promises.values()));
+        promises.delete(iteratorIndex);
+        if (result.done) {
+          activeIterators.delete(iteratorIndex);
+          yield new __await(startNewIterator());
+        } else {
+          yield result.value;
+          const iterator = activeIterators.get(iteratorIndex);
+          promises.set(iteratorIndex, (async () => {
+            const result2 = await iterator.next();
+            return {
+              iteratorIndex,
+              result: result2
+            };
+          })());
+        }
+      }
+    });
   }
 
   // node_modules/@protontech/drive-sdk/dist/internal/nodes/errors.js
@@ -6873,105 +7025,117 @@ Error: ${log.error}`;
       await nodesGenerator.return("finish");
       return result.value;
     }
-    async *iterateNodes(nodeUids, ownVolumeId, filterOptions, signal) {
-      const allNodeIds = nodeUids.map(splitNodeUid);
-      const nodeIdsByVolumeId = /* @__PURE__ */ new Map();
-      for (const { volumeId, nodeId } of allNodeIds) {
-        if (!nodeIdsByVolumeId.has(volumeId)) {
-          nodeIdsByVolumeId.set(volumeId, []);
-        }
-        nodeIdsByVolumeId.get(volumeId)?.push(nodeId);
-      }
-      const errors = [];
-      const iterateNodesPerVolume = this.iterateNodesPerVolume.bind(this);
-      const iterateNodesPerVolumeGenerator = async function* () {
-        for (const [volumeId, nodeIds] of nodeIdsByVolumeId.entries()) {
-          const isAdmin = volumeId === ownVolumeId;
-          yield (async function* () {
-            const errorsPerVolume = yield* iterateNodesPerVolume(volumeId, nodeIds, isAdmin, filterOptions, signal);
-            if (errorsPerVolume.length) {
-              errors.push(...errorsPerVolume);
-            }
-          })();
-        }
-      };
-      yield* asyncIteratorRace(iterateNodesPerVolumeGenerator(), API_CONCURRENCY);
-      if (errors.length) {
-        this.logger.warn(`Failed to load ${errors.length} nodes`);
-        throw new ProtonDriveError(s2("Error").t`Some items could not be loaded`, {
-          cause: errors
-        });
-      }
-    }
-    async *iterateNodesPerVolume(volumeId, nodeIds, isOwnVolumeId, filterOptions, signal) {
-      const errors = [];
-      for (const nodeIdsBatch of batch(nodeIds, API_NODES_BATCH_SIZE)) {
-        let responseLinks;
-        try {
-          responseLinks = await this.fetchNodeMetadata(volumeId, nodeIdsBatch, signal);
-        } catch (error) {
-          if (error instanceof AbortError || error instanceof RateLimitedError || error instanceof ConnectionError) {
-            throw error;
+    iterateNodes(nodeUids, ownVolumeId, filterOptions, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const allNodeIds = nodeUids.map(splitNodeUid);
+        const nodeIdsByVolumeId = /* @__PURE__ */ new Map();
+        for (const { volumeId, nodeId } of allNodeIds) {
+          if (!nodeIdsByVolumeId.has(volumeId)) {
+            nodeIdsByVolumeId.set(volumeId, []);
           }
-          this.logger.error(`Failed to fetch node metadata for volume ${volumeId}`, error);
-          errors.push(error);
-          return errors;
+          nodeIdsByVolumeId.get(volumeId)?.push(nodeId);
         }
-        for (const link of responseLinks) {
+        const errors = [];
+        const iterateNodesPerVolume = this.iterateNodesPerVolume.bind(this);
+        const iterateNodesPerVolumeGenerator = function() {
+          return __asyncGenerator(this, null, function* () {
+            for (const [volumeId, nodeIds] of nodeIdsByVolumeId.entries()) {
+              const isAdmin = volumeId === ownVolumeId;
+              yield (function() {
+                return __asyncGenerator(this, null, function* () {
+                  const errorsPerVolume = yield* __yieldStar(iterateNodesPerVolume(volumeId, nodeIds, isAdmin, filterOptions, signal));
+                  if (errorsPerVolume.length) {
+                    errors.push(...errorsPerVolume);
+                  }
+                });
+              })();
+            }
+          });
+        };
+        yield* __yieldStar(asyncIteratorRace(iterateNodesPerVolumeGenerator(), API_CONCURRENCY));
+        if (errors.length) {
+          this.logger.warn(`Failed to load ${errors.length} nodes`);
+          throw new ProtonDriveError(s2("Error").t`Some items could not be loaded`, {
+            cause: errors
+          });
+        }
+      });
+    }
+    iterateNodesPerVolume(volumeId, nodeIds, isOwnVolumeId, filterOptions, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const errors = [];
+        for (const nodeIdsBatch of batch(nodeIds, API_NODES_BATCH_SIZE)) {
+          let responseLinks;
           try {
-            const encryptedNode = this.linkToEncryptedNode(volumeId, link, isOwnVolumeId);
-            if (!encryptedNode || filterOptions?.type && encryptedNode.type !== filterOptions.type) {
-              continue;
-            }
-            yield encryptedNode;
+            responseLinks = yield new __await(this.fetchNodeMetadata(volumeId, nodeIdsBatch, signal));
           } catch (error) {
-            this.logger.error(`Failed to transform node ${link.Link.LinkID}`, error);
+            if (error instanceof AbortError || error instanceof RateLimitedError || error instanceof ConnectionError) {
+              throw error;
+            }
+            this.logger.error(`Failed to fetch node metadata for volume ${volumeId}`, error);
             errors.push(error);
+            return errors;
+          }
+          for (const link of responseLinks) {
+            try {
+              const encryptedNode = this.linkToEncryptedNode(volumeId, link, isOwnVolumeId);
+              if (!encryptedNode || filterOptions?.type && encryptedNode.type !== filterOptions.type) {
+                continue;
+              }
+              yield encryptedNode;
+            } catch (error) {
+              this.logger.error(`Failed to transform node ${link.Link.LinkID}`, error);
+              errors.push(error);
+            }
           }
         }
-      }
-      return errors;
+        return errors;
+      });
     }
     // Improvement requested: load next page sooner before all IDs are yielded.
-    async *iterateChildrenNodeUids(parentNodeUid) {
-      let onlyFolders = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : false, signal = arguments.length > 2 ? arguments[2] : void 0;
-      const { volumeId, nodeId } = splitNodeUid(parentNodeUid);
-      let anchor = "";
-      while (true) {
-        const queryParams = new URLSearchParams();
-        if (onlyFolders) {
-          queryParams.set("FoldersOnly", "1");
-        }
-        if (anchor) {
-          queryParams.set("AnchorID", anchor);
-        }
-        const response = await this.apiService.get(`drive/v2/volumes/${volumeId}/folders/${nodeId}/children?${queryParams.toString()}`, signal);
-        for (const linkID of response.LinkIDs) {
-          yield makeNodeUid(volumeId, linkID);
-        }
-        if (!response.More || !response.AnchorID) {
-          break;
-        }
-        anchor = response.AnchorID;
-      }
-    }
-    // Improvement requested: load next page sooner before all IDs are yielded.
-    async *iterateTrashedNodeUids(volumeId, signal) {
-      let page = 0;
-      while (true) {
-        const response = await this.apiService.get(`drive/volumes/${volumeId}/trash?Page=${page}`, signal);
-        let hasItems = false;
-        for (const linksPerShare of response.Trash) {
-          for (const linkId of linksPerShare.LinkIDs) {
-            yield makeNodeUid(volumeId, linkId);
-            hasItems = true;
+    iterateChildrenNodeUids(_0) {
+      return __asyncGenerator(this, arguments, function* (parentNodeUid) {
+        let onlyFolders = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : false, signal = arguments.length > 2 ? arguments[2] : void 0;
+        const { volumeId, nodeId } = splitNodeUid(parentNodeUid);
+        let anchor = "";
+        while (true) {
+          const queryParams = new URLSearchParams();
+          if (onlyFolders) {
+            queryParams.set("FoldersOnly", "1");
           }
+          if (anchor) {
+            queryParams.set("AnchorID", anchor);
+          }
+          const response = yield new __await(this.apiService.get(`drive/v2/volumes/${volumeId}/folders/${nodeId}/children?${queryParams.toString()}`, signal));
+          for (const linkID of response.LinkIDs) {
+            yield makeNodeUid(volumeId, linkID);
+          }
+          if (!response.More || !response.AnchorID) {
+            break;
+          }
+          anchor = response.AnchorID;
         }
-        if (!hasItems) {
-          break;
+      });
+    }
+    // Improvement requested: load next page sooner before all IDs are yielded.
+    iterateTrashedNodeUids(volumeId, signal) {
+      return __asyncGenerator(this, null, function* () {
+        let page = 0;
+        while (true) {
+          const response = yield new __await(this.apiService.get(`drive/volumes/${volumeId}/trash?Page=${page}`, signal));
+          let hasItems = false;
+          for (const linksPerShare of response.Trash) {
+            for (const linkId of linksPerShare.LinkIDs) {
+              yield makeNodeUid(volumeId, linkId);
+              hasItems = true;
+            }
+          }
+          if (!hasItems) {
+            break;
+          }
+          page++;
         }
-        page++;
-      }
+      });
     }
     async renameNode(nodeUid, originalNode, newNode, signal) {
       const { volumeId, nodeId } = splitNodeUid(nodeUid);
@@ -7038,40 +7202,48 @@ Error: ${log.error}`;
       }
       return makeNodeUid(volumeId, response.LinkID);
     }
-    async *trashNodes(nodeUids, signal) {
-      for (const { volumeId, batchNodeIds, batchNodeUids } of groupNodeUidsByVolumeAndIteratePerBatch(nodeUids)) {
-        const response = await this.apiService.post(`drive/v2/volumes/${volumeId}/trash_multiple`, {
-          LinkIDs: batchNodeIds
-        }, signal);
-        yield* handleResponseErrors(batchNodeUids, volumeId, response.Responses);
-      }
+    trashNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        for (const { volumeId, batchNodeIds, batchNodeUids } of groupNodeUidsByVolumeAndIteratePerBatch(nodeUids)) {
+          const response = yield new __await(this.apiService.post(`drive/v2/volumes/${volumeId}/trash_multiple`, {
+            LinkIDs: batchNodeIds
+          }, signal));
+          yield* __yieldStar(handleResponseErrors(batchNodeUids, volumeId, response.Responses));
+        }
+      });
     }
     async emptyTrash(volumeId) {
       await this.apiService.delete(`drive/volumes/${volumeId}/trash`);
     }
-    async *restoreNodes(nodeUids, signal) {
-      for (const { volumeId, batchNodeIds, batchNodeUids } of groupNodeUidsByVolumeAndIteratePerBatch(nodeUids)) {
-        const response = await this.apiService.put(`drive/v2/volumes/${volumeId}/trash/restore_multiple`, {
-          LinkIDs: batchNodeIds
-        }, signal);
-        yield* handleResponseErrors(batchNodeUids, volumeId, response.Responses);
-      }
+    restoreNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        for (const { volumeId, batchNodeIds, batchNodeUids } of groupNodeUidsByVolumeAndIteratePerBatch(nodeUids)) {
+          const response = yield new __await(this.apiService.put(`drive/v2/volumes/${volumeId}/trash/restore_multiple`, {
+            LinkIDs: batchNodeIds
+          }, signal));
+          yield* __yieldStar(handleResponseErrors(batchNodeUids, volumeId, response.Responses));
+        }
+      });
     }
-    async *deleteTrashedNodes(nodeUids, signal) {
-      for (const { volumeId, batchNodeIds, batchNodeUids } of groupNodeUidsByVolumeAndIteratePerBatch(nodeUids)) {
-        const response = await this.apiService.post(`drive/v2/volumes/${volumeId}/trash/delete_multiple`, {
-          LinkIDs: batchNodeIds
-        }, signal);
-        yield* handleResponseErrors(batchNodeUids, volumeId, response.Responses);
-      }
+    deleteTrashedNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        for (const { volumeId, batchNodeIds, batchNodeUids } of groupNodeUidsByVolumeAndIteratePerBatch(nodeUids)) {
+          const response = yield new __await(this.apiService.post(`drive/v2/volumes/${volumeId}/trash/delete_multiple`, {
+            LinkIDs: batchNodeIds
+          }, signal));
+          yield* __yieldStar(handleResponseErrors(batchNodeUids, volumeId, response.Responses));
+        }
+      });
     }
-    async *deleteMyNodes(nodeUids, signal) {
-      for (const { volumeId, batchNodeIds, batchNodeUids } of groupNodeUidsByVolumeAndIteratePerBatch(nodeUids)) {
-        const response = await this.apiService.post(`drive/v2/volumes/${volumeId}/remove-mine`, {
-          LinkIDs: batchNodeIds
-        }, signal);
-        yield* handleResponseErrors(batchNodeUids, volumeId, response.Responses);
-      }
+    deleteMyNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        for (const { volumeId, batchNodeIds, batchNodeUids } of groupNodeUidsByVolumeAndIteratePerBatch(nodeUids)) {
+          const response = yield new __await(this.apiService.post(`drive/v2/volumes/${volumeId}/remove-mine`, {
+            LinkIDs: batchNodeIds
+          }, signal));
+          yield* __yieldStar(handleResponseErrors(batchNodeUids, volumeId, response.Responses));
+        }
+      });
     }
     async createFolder(parentUid, newNode) {
       const { volumeId, nodeId: parentId } = splitNodeUid(parentUid);
@@ -7479,25 +7651,55 @@ Error: ${log.error}`;
       }
       return cacheUids;
     }
-    async *iterateNodes(nodeUids) {
-      const cacheUids = nodeUids.map(getCacheUid);
-      for await (const result of this.driveCache.iterateEntities(cacheUids)) {
-        const node = await this.convertCacheResult(result);
-        if (node) {
-          yield node;
+    iterateNodes(nodeUids) {
+      return __asyncGenerator(this, null, function* () {
+        const cacheUids = nodeUids.map(getCacheUid);
+        try {
+          for (var iter = __forAwait(this.driveCache.iterateEntities(cacheUids)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const result = temp.value;
+            const node = yield new __await(this.convertCacheResult(result));
+            if (node) {
+              yield node;
+            }
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-      }
+      });
     }
-    async *iterateRootNodeUids(volumeId) {
-      yield* this.driveCache.iterateEntitiesByTag(`${"nodeRoot"}:${volumeId}`);
+    iterateRootNodeUids(volumeId) {
+      return __asyncGenerator(this, null, function* () {
+        yield* __yieldStar(this.driveCache.iterateEntitiesByTag(`${"nodeRoot"}:${volumeId}`));
+      });
     }
-    async *iterateTrashedNodes() {
-      for await (const result of this.driveCache.iterateEntitiesByTag("nodeTrashed")) {
-        const node = await this.convertCacheResult(result);
-        if (node) {
-          yield node;
+    iterateTrashedNodes() {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          for (var iter = __forAwait(this.driveCache.iterateEntitiesByTag("nodeTrashed")), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const result = temp.value;
+            const node = yield new __await(this.convertCacheResult(result));
+            if (node) {
+              yield node;
+            }
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-      }
+      });
     }
     /**
      * Converts result from the cache with cache UID and data to result of node
@@ -8325,51 +8527,53 @@ Error: ${log.error}`;
 
   // node_modules/@protontech/drive-sdk/dist/internal/asyncIteratorMap.js
   var DEFAULT_CONCURRENCY2 = 10;
-  async function* asyncIteratorMap(inputIterator, mapper) {
-    let concurrency = arguments.length > 2 && arguments[2] !== void 0 ? arguments[2] : DEFAULT_CONCURRENCY2, signal = arguments.length > 3 ? arguments[3] : void 0;
-    let done = false;
-    let hasInputError = false;
-    let inputError;
-    const executing = /* @__PURE__ */ new Set();
-    const results = [];
-    const pump = async () => {
-      let next;
-      try {
-        next = await inputIterator.next();
-      } catch (error) {
-        hasInputError = true;
-        inputError = error;
-        done = true;
-        return;
+  function asyncIteratorMap(_0, _1) {
+    return __asyncGenerator(this, arguments, function* (inputIterator, mapper) {
+      let concurrency = arguments.length > 2 && arguments[2] !== void 0 ? arguments[2] : DEFAULT_CONCURRENCY2, signal = arguments.length > 3 ? arguments[3] : void 0;
+      let done = false;
+      let hasInputError = false;
+      let inputError;
+      const executing = /* @__PURE__ */ new Set();
+      const results = [];
+      const pump = async () => {
+        let next;
+        try {
+          next = await inputIterator.next();
+        } catch (error) {
+          hasInputError = true;
+          inputError = error;
+          done = true;
+          return;
+        }
+        if (next.done) {
+          done = true;
+          return;
+        }
+        const promise = mapper(next.value).then((result) => {
+          results.push(Promise.resolve(result));
+        }).catch((error) => {
+          results.push(Promise.reject(error));
+        });
+        executing.add(promise);
+        void promise.finally(() => executing.delete(promise));
+      };
+      while (!done || executing.size > 0 || results.length > 0) {
+        if (signal?.aborted) {
+          throw new AbortError(s2("Error").t`Operation aborted`);
+        }
+        while (!done && executing.size < concurrency) {
+          yield new __await(pump());
+        }
+        if (results.length > 0) {
+          yield yield new __await(results.shift());
+        } else if (executing.size > 0) {
+          yield new __await(Promise.race(Array.from(executing)));
+        }
       }
-      if (next.done) {
-        done = true;
-        return;
+      if (hasInputError) {
+        throw inputError;
       }
-      const promise = mapper(next.value).then((result) => {
-        results.push(Promise.resolve(result));
-      }).catch((error) => {
-        results.push(Promise.reject(error));
-      });
-      executing.add(promise);
-      void promise.finally(() => executing.delete(promise));
-    };
-    while (!done || executing.size > 0 || results.length > 0) {
-      if (signal?.aborted) {
-        throw new AbortError(s2("Error").t`Operation aborted`);
-      }
-      while (!done && executing.size < concurrency) {
-        await pump();
-      }
-      if (results.length > 0) {
-        yield await results.shift();
-      } else if (executing.size > 0) {
-        await Promise.race(Array.from(executing));
-      }
-    }
-    if (hasInputError) {
-      throw inputError;
-    }
+    });
   }
 
   // node_modules/@protontech/drive-sdk/dist/internal/batchLoading.js
@@ -8383,10 +8587,12 @@ Error: ${log.error}`;
       this.itemsToFetch = [];
       if (options.loadItems) {
         const loadItems = options.loadItems;
-        this.iterateItems = async function* (ids) {
-          for (const item of await loadItems(ids)) {
-            yield item;
-          }
+        this.iterateItems = function(ids) {
+          return __asyncGenerator(this, null, function* () {
+            for (const item of yield new __await(loadItems(ids))) {
+              yield item;
+            }
+          });
         };
       } else if (options.iterateItems) {
         this.iterateItems = options.iterateItems;
@@ -8397,33 +8603,39 @@ Error: ${log.error}`;
         this.batchSize = options.batchSize;
       }
     }
-    async *load(nodeUid) {
-      this.itemsToFetch.push(nodeUid);
-      if (this.itemsToFetch.length >= this.batchSize) {
-        yield* this.iterateItemsWithErrorHandling(this.itemsToFetch);
-        this.itemsToFetch = [];
-      }
-    }
-    async *loadRest() {
-      if (this.itemsToFetch.length > 0) {
-        yield* this.iterateItemsWithErrorHandling(this.itemsToFetch);
-        this.itemsToFetch = [];
-      }
-      if (this.errors.length > 0) {
-        throw new ProtonDriveError(s2("Error").t`Some items could not be loaded`, {
-          cause: this.errors
-        });
-      }
-    }
-    async *iterateItemsWithErrorHandling(items) {
-      try {
-        yield* this.iterateItems(items);
-      } catch (error) {
-        if (error instanceof AbortError) {
-          throw error;
+    load(nodeUid) {
+      return __asyncGenerator(this, null, function* () {
+        this.itemsToFetch.push(nodeUid);
+        if (this.itemsToFetch.length >= this.batchSize) {
+          yield* __yieldStar(this.iterateItemsWithErrorHandling(this.itemsToFetch));
+          this.itemsToFetch = [];
         }
-        this.errors.push(error);
-      }
+      });
+    }
+    loadRest() {
+      return __asyncGenerator(this, null, function* () {
+        if (this.itemsToFetch.length > 0) {
+          yield* __yieldStar(this.iterateItemsWithErrorHandling(this.itemsToFetch));
+          this.itemsToFetch = [];
+        }
+        if (this.errors.length > 0) {
+          throw new ProtonDriveError(s2("Error").t`Some items could not be loaded`, {
+            cause: this.errors
+          });
+        }
+      });
+    }
+    iterateItemsWithErrorHandling(items) {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          yield* __yieldStar(this.iterateItems(items));
+        } catch (error) {
+          if (error instanceof AbortError) {
+            throw error;
+          }
+          this.errors.push(error);
+        }
+      });
     }
   };
 
@@ -8720,85 +8932,131 @@ Error: ${log.error}`;
     async getFolderSize(nodeUid, signal) {
       return this.apiService.getFolderSize(nodeUid, signal);
     }
-    async *iterateFolderChildrenNodeUids(parentNodeUid, filterOptions, signal) {
-      const parentNode = await this.getNode(parentNodeUid);
-      if (filterOptions?.type !== void 0 && filterOptions.type !== NodeType.Folder) {
-        throw Error("Filter options supports only folders");
-      }
-      const onlyFolders = filterOptions?.type === NodeType.Folder;
-      yield* this.apiService.iterateChildrenNodeUids(parentNode.uid, onlyFolders, signal);
+    iterateFolderChildrenNodeUids(parentNodeUid, filterOptions, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const parentNode = yield new __await(this.getNode(parentNodeUid));
+        if (filterOptions?.type !== void 0 && filterOptions.type !== NodeType.Folder) {
+          throw Error("Filter options supports only folders");
+        }
+        const onlyFolders = filterOptions?.type === NodeType.Folder;
+        yield* __yieldStar(this.apiService.iterateChildrenNodeUids(parentNode.uid, onlyFolders, signal));
+      });
     }
-    async *iterateTrashedNodeUids(signal) {
-      const { volumeId } = await this.shareService.getRootIDs();
-      yield* this.apiService.iterateTrashedNodeUids(volumeId, signal);
+    iterateTrashedNodeUids(signal) {
+      return __asyncGenerator(this, null, function* () {
+        const { volumeId } = yield new __await(this.shareService.getRootIDs());
+        yield* __yieldStar(this.apiService.iterateTrashedNodeUids(volumeId, signal));
+      });
     }
     /**
      * @deprecated Use `iterateFolderChildrenNodeUids` instead.
      */
-    async *iterateFolderChildren(parentNodeUid, filterOptions, signal) {
-      const parentNode = await this.getNode(parentNodeUid);
-      const batchLoading = new BatchLoading({
-        iterateItems: (nodeUids) => this.loadNodes(nodeUids, filterOptions, signal),
-        batchSize: BATCH_LOADING_SIZE
-      });
-      const onlyFolders = filterOptions?.type === NodeType.Folder;
-      for await (const nodeUid of this.apiService.iterateChildrenNodeUids(parentNode.uid, onlyFolders, signal)) {
-        let node;
+    iterateFolderChildren(parentNodeUid, filterOptions, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const parentNode = yield new __await(this.getNode(parentNodeUid));
+        const batchLoading = new BatchLoading({
+          iterateItems: (nodeUids) => this.loadNodes(nodeUids, filterOptions, signal),
+          batchSize: BATCH_LOADING_SIZE
+        });
+        const onlyFolders = filterOptions?.type === NodeType.Folder;
         try {
-          await this.debouncer.waitForLoadingNode(nodeUid);
-          node = await this.cache.getNode(nodeUid);
-        } catch {
-        }
-        if (node && !node.isStale) {
-          if (filterOptions?.type && node.type !== filterOptions.type) {
-            continue;
+          for (var iter = __forAwait(this.apiService.iterateChildrenNodeUids(parentNode.uid, onlyFolders, signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const nodeUid = temp.value;
+            let node;
+            try {
+              yield new __await(this.debouncer.waitForLoadingNode(nodeUid));
+              node = yield new __await(this.cache.getNode(nodeUid));
+            } catch {
+            }
+            if (node && !node.isStale) {
+              if (filterOptions?.type && node.type !== filterOptions.type) {
+                continue;
+              }
+              yield node;
+            } else {
+              this.logger.debug(`Node ${nodeUid} from ${parentNodeUid} is ${node?.isStale ? "stale" : "not cached"}`);
+              yield* __yieldStar(batchLoading.load(nodeUid));
+            }
           }
-          yield node;
-        } else {
-          this.logger.debug(`Node ${nodeUid} from ${parentNodeUid} is ${node?.isStale ? "stale" : "not cached"}`);
-          yield* batchLoading.load(nodeUid);
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-      }
-      yield* batchLoading.loadRest();
+        yield* __yieldStar(batchLoading.loadRest());
+      });
     }
     /**
      * @deprecated Use `iterateTrashedNodeUids` instead.
      */
-    async *iterateTrashedNodes(signal) {
-      const { volumeId } = await this.shareService.getRootIDs();
-      const batchLoading = new BatchLoading({
-        iterateItems: (nodeUids) => this.loadNodes(nodeUids, void 0, signal),
-        batchSize: BATCH_LOADING_SIZE
-      });
-      for await (const nodeUid of this.apiService.iterateTrashedNodeUids(volumeId, signal)) {
-        let node;
+    iterateTrashedNodes(signal) {
+      return __asyncGenerator(this, null, function* () {
+        const { volumeId } = yield new __await(this.shareService.getRootIDs());
+        const batchLoading = new BatchLoading({
+          iterateItems: (nodeUids) => this.loadNodes(nodeUids, void 0, signal),
+          batchSize: BATCH_LOADING_SIZE
+        });
         try {
-          await this.debouncer.waitForLoadingNode(nodeUid);
-          node = await this.cache.getNode(nodeUid);
-        } catch {
+          for (var iter = __forAwait(this.apiService.iterateTrashedNodeUids(volumeId, signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const nodeUid = temp.value;
+            let node;
+            try {
+              yield new __await(this.debouncer.waitForLoadingNode(nodeUid));
+              node = yield new __await(this.cache.getNode(nodeUid));
+            } catch {
+            }
+            if (node && !node.isStale) {
+              yield node;
+            } else {
+              this.logger.debug(`Node ${nodeUid} trom trash is ${node?.isStale ? "stale" : "not cached"}`);
+              yield* __yieldStar(batchLoading.load(nodeUid));
+            }
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-        if (node && !node.isStale) {
-          yield node;
-        } else {
-          this.logger.debug(`Node ${nodeUid} trom trash is ${node?.isStale ? "stale" : "not cached"}`);
-          yield* batchLoading.load(nodeUid);
-        }
-      }
-      yield* batchLoading.loadRest();
-    }
-    async *iterateNodes(nodeUids, signal) {
-      const batchLoading = new BatchLoading({
-        iterateItems: (nodeUids2) => this.loadNodesWithMissingReport(nodeUids2, void 0, signal),
-        batchSize: BATCH_LOADING_SIZE
+        yield* __yieldStar(batchLoading.loadRest());
       });
-      for await (const result of this.cache.iterateNodes(nodeUids)) {
-        if (result.ok && !result.node.isStale) {
-          yield result.node;
-        } else {
-          yield* batchLoading.load(result.uid);
+    }
+    iterateNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const batchLoading = new BatchLoading({
+          iterateItems: (nodeUids2) => this.loadNodesWithMissingReport(nodeUids2, void 0, signal),
+          batchSize: BATCH_LOADING_SIZE
+        });
+        try {
+          for (var iter = __forAwait(this.cache.iterateNodes(nodeUids)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const result = temp.value;
+            if (result.ok && !result.node.isStale) {
+              yield result.node;
+            } else {
+              yield* __yieldStar(batchLoading.load(result.uid));
+            }
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-      }
-      yield* batchLoading.loadRest();
+        yield* __yieldStar(batchLoading.loadRest());
+      });
     }
     /**
      * Call to invalidate the node cache when a node changes. Parent can be set after a move
@@ -8838,61 +9096,89 @@ Error: ${log.error}`;
         this.debouncer.finishedLoadingNode(nodeUid);
       }
     }
-    async *loadNodes(nodeUids, filterOptions, signal) {
-      for await (const result of this.loadNodesWithMissingReport(nodeUids, filterOptions, signal)) {
-        if ("missingUid" in result) {
-          continue;
+    loadNodes(nodeUids, filterOptions, signal) {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          for (var iter = __forAwait(this.loadNodesWithMissingReport(nodeUids, filterOptions, signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const result = temp.value;
+            if ("missingUid" in result) {
+              continue;
+            }
+            yield result;
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-        yield result;
-      }
+      });
     }
     async getOwnVolumeId() {
       const { volumeId } = await this.shareService.getRootIDs();
       return volumeId;
     }
-    async *loadNodesWithMissingReport(nodeUids, filterOptions, signal) {
-      const returnedNodeUids = [];
-      const errors = [];
-      const ownVolumeId = await this.getOwnVolumeId();
-      const apiNodesIterator = this.apiService.iterateNodes(nodeUids, ownVolumeId, filterOptions, signal);
-      const debouncedNodeMapper = async (encryptedNode) => {
-        this.debouncer.loadingNode(encryptedNode.uid);
-        return encryptedNode;
-      };
-      const encryptedNodesIterator = asyncIteratorMap(apiNodesIterator, debouncedNodeMapper, 1);
-      const decryptNodeMapper = async (encryptedNode) => {
-        returnedNodeUids.push(encryptedNode.uid);
+    loadNodesWithMissingReport(nodeUids, filterOptions, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const returnedNodeUids = [];
+        const errors = [];
+        const ownVolumeId = yield new __await(this.getOwnVolumeId());
+        const apiNodesIterator = this.apiService.iterateNodes(nodeUids, ownVolumeId, filterOptions, signal);
+        const debouncedNodeMapper = async (encryptedNode) => {
+          this.debouncer.loadingNode(encryptedNode.uid);
+          return encryptedNode;
+        };
+        const encryptedNodesIterator = asyncIteratorMap(apiNodesIterator, debouncedNodeMapper, 1);
+        const decryptNodeMapper = async (encryptedNode) => {
+          returnedNodeUids.push(encryptedNode.uid);
+          try {
+            const { node } = await this.decryptNode(encryptedNode);
+            return resultOk(node);
+          } catch (error2) {
+            return resultError(error2);
+          }
+        };
+        const decryptedNodesIterator = asyncIteratorMap(encryptedNodesIterator, decryptNodeMapper, DECRYPTION_CONCURRENCY, signal);
         try {
-          const { node } = await this.decryptNode(encryptedNode);
-          return resultOk(node);
-        } catch (error) {
-          return resultError(error);
+          for (var iter = __forAwait(decryptedNodesIterator), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const node = temp.value;
+            if (node.ok) {
+              yield node.value;
+            } else {
+              errors.push(node.error);
+            }
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-      };
-      const decryptedNodesIterator = asyncIteratorMap(encryptedNodesIterator, decryptNodeMapper, DECRYPTION_CONCURRENCY, signal);
-      for await (const node of decryptedNodesIterator) {
-        if (node.ok) {
-          yield node.value;
-        } else {
-          errors.push(node.error);
+        if (errors.length > 0) {
+          this.logger.error(`Failed to decrypt ${errors.length} nodes`, errors);
+          throw new ProtonDriveError(s2("Error").t`Some items could not be loaded`, {
+            cause: errors
+          });
         }
-      }
-      if (errors.length > 0) {
-        this.logger.error(`Failed to decrypt ${errors.length} nodes`, errors);
-        throw new ProtonDriveError(s2("Error").t`Some items could not be loaded`, {
-          cause: errors
-        });
-      }
-      const missingNodeUids = nodeUids.filter((nodeUid) => !returnedNodeUids.includes(nodeUid));
-      if (missingNodeUids.length) {
-        this.logger.debug(`Removing ${missingNodeUids.length} nodes from cache not existing on the API anymore`);
-        await this.cache.removeNodes(missingNodeUids);
-        for (const missingNodeUid of missingNodeUids) {
-          yield {
-            missingUid: missingNodeUid
-          };
+        const missingNodeUids = nodeUids.filter((nodeUid) => !returnedNodeUids.includes(nodeUid));
+        if (missingNodeUids.length) {
+          this.logger.debug(`Removing ${missingNodeUids.length} nodes from cache not existing on the API anymore`);
+          yield new __await(this.cache.removeNodes(missingNodeUids));
+          for (const missingNodeUid of missingNodeUids) {
+            yield {
+              missingUid: missingNodeUid
+            };
+          }
         }
-      }
+      });
     }
     async decryptNode(encryptedNode) {
       let parentKey;
@@ -9191,27 +9477,29 @@ Error: ${log.error}`;
       return newNode;
     }
     // Improvement requested: move nodes in parallel
-    async *moveNodes(nodeUids, newParentNodeUid, signal) {
-      for (const nodeUid of nodeUids) {
-        if (signal?.aborted) {
-          throw new AbortError(s2("Error").t`Move operation aborted`);
+    moveNodes(nodeUids, newParentNodeUid, signal) {
+      return __asyncGenerator(this, null, function* () {
+        for (const nodeUid of nodeUids) {
+          if (signal?.aborted) {
+            throw new AbortError(s2("Error").t`Move operation aborted`);
+          }
+          try {
+            yield new __await(this.moveNode(nodeUid, newParentNodeUid));
+            yield {
+              uid: nodeUid,
+              ok: true
+            };
+          } catch (error) {
+            yield {
+              uid: nodeUid,
+              ok: false,
+              error: error instanceof Error ? error : new Error(getErrorMessage(error), {
+                cause: error
+              })
+            };
+          }
         }
-        try {
-          await this.moveNode(nodeUid, newParentNodeUid);
-          yield {
-            uid: nodeUid,
-            ok: true
-          };
-        } catch (error) {
-          yield {
-            uid: nodeUid,
-            ok: false,
-            error: error instanceof Error ? error : new Error(getErrorMessage(error), {
-              cause: error
-            })
-          };
-        }
-      }
+      });
     }
     async emptyTrash() {
       const node = await this.nodesAccess.getVolumeRootFolder();
@@ -9265,28 +9553,30 @@ Error: ${log.error}`;
       return newNode;
     }
     // Improvement requested: copy nodes in parallel using copy_multiple endpoint
-    async *copyNodes(nodeUidsOrWithNames, newParentNodeUid, signal) {
-      for (const nodeUidOrWithName of nodeUidsOrWithNames) {
-        if (signal?.aborted) {
-          throw new AbortError(s2("Error").t`Copy operation aborted`);
+    copyNodes(nodeUidsOrWithNames, newParentNodeUid, signal) {
+      return __asyncGenerator(this, null, function* () {
+        for (const nodeUidOrWithName of nodeUidsOrWithNames) {
+          if (signal?.aborted) {
+            throw new AbortError(s2("Error").t`Copy operation aborted`);
+          }
+          const nodeUid = typeof nodeUidOrWithName === "string" ? nodeUidOrWithName : nodeUidOrWithName.uid;
+          const name = typeof nodeUidOrWithName === "string" ? void 0 : nodeUidOrWithName.name;
+          try {
+            const { uid: newNodeUid } = yield new __await(this.copyNode(nodeUid, newParentNodeUid, name));
+            yield {
+              uid: nodeUid,
+              newUid: newNodeUid,
+              ok: true
+            };
+          } catch (error) {
+            yield {
+              uid: nodeUid,
+              ok: false,
+              error: createErrorFromUnknown(error)
+            };
+          }
         }
-        const nodeUid = typeof nodeUidOrWithName === "string" ? nodeUidOrWithName : nodeUidOrWithName.uid;
-        const name = typeof nodeUidOrWithName === "string" ? void 0 : nodeUidOrWithName.name;
-        try {
-          const { uid: newNodeUid } = await this.copyNode(nodeUid, newParentNodeUid, name);
-          yield {
-            uid: nodeUid,
-            newUid: newNodeUid,
-            ok: true
-          };
-        } catch (error) {
-          yield {
-            uid: nodeUid,
-            ok: false,
-            error: createErrorFromUnknown(error)
-          };
-        }
-      }
+      });
     }
     async copyNode(nodeUid, newParentUid, name) {
       if (name !== void 0) {
@@ -9334,29 +9624,71 @@ Error: ${log.error}`;
       };
       return newNode;
     }
-    async *trashNodes(nodeUids, signal) {
-      for await (const result of this.apiService.trashNodes(nodeUids, signal)) {
-        if (result.ok) {
-          await this.nodesAccess.notifyNodeChanged(result.uid);
+    trashNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          for (var iter = __forAwait(this.apiService.trashNodes(nodeUids, signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const result = temp.value;
+            if (result.ok) {
+              yield new __await(this.nodesAccess.notifyNodeChanged(result.uid));
+            }
+            yield result;
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-        yield result;
-      }
+      });
     }
-    async *restoreNodes(nodeUids, signal) {
-      for await (const result of this.apiService.restoreNodes(nodeUids, signal)) {
-        if (result.ok) {
-          await this.nodesAccess.notifyNodeChanged(result.uid);
+    restoreNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          for (var iter = __forAwait(this.apiService.restoreNodes(nodeUids, signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const result = temp.value;
+            if (result.ok) {
+              yield new __await(this.nodesAccess.notifyNodeChanged(result.uid));
+            }
+            yield result;
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-        yield result;
-      }
+      });
     }
-    async *deleteTrashedNodes(nodeUids, signal) {
-      for await (const result of this.apiService.deleteTrashedNodes(nodeUids, signal)) {
-        if (result.ok) {
-          await this.nodesAccess.notifyNodeDeleted(result.uid);
+    deleteTrashedNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          for (var iter = __forAwait(this.apiService.deleteTrashedNodes(nodeUids, signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const result = temp.value;
+            if (result.ok) {
+              yield new __await(this.nodesAccess.notifyNodeDeleted(result.uid));
+            }
+            yield result;
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-        yield result;
-      }
+      });
     }
     async prepareImportFolderCryptoMaterial(parentNodeUid, folderName) {
       validateNodeName(folderName);
@@ -9531,21 +9863,23 @@ Error: ${log.error}`;
         }
       };
     }
-    async *iterateRevisions(nodeUid, signal) {
-      const { key } = await this.nodesAccess.getNodeKeys(nodeUid);
-      const encryptedRevisions = await this.apiService.getRevisions(nodeUid, signal);
-      for (const encryptedRevision of encryptedRevisions) {
-        const { revision } = await this.cryptoService.decryptRevision(nodeUid, encryptedRevision, key);
-        const extendedAttributes = parseFileExtendedAttributes(this.logger, revision.creationTime, revision.extendedAttributes);
-        yield {
-          ...revision,
-          ...extendedAttributes,
-          claimedDigests: {
-            ...extendedAttributes?.claimedDigests,
-            sha1Verified: revision.sha1Verified || false
-          }
-        };
-      }
+    iterateRevisions(nodeUid, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const { key } = yield new __await(this.nodesAccess.getNodeKeys(nodeUid));
+        const encryptedRevisions = yield new __await(this.apiService.getRevisions(nodeUid, signal));
+        for (const encryptedRevision of encryptedRevisions) {
+          const { revision } = yield new __await(this.cryptoService.decryptRevision(nodeUid, encryptedRevision, key));
+          const extendedAttributes = parseFileExtendedAttributes(this.logger, revision.creationTime, revision.extendedAttributes);
+          yield {
+            ...revision,
+            ...extendedAttributes,
+            claimedDigests: {
+              ...extendedAttributes?.claimedDigests,
+              sha1Verified: revision.sha1Verified || false
+            }
+          };
+        }
+      });
     }
     async restoreRevision(nodeRevisionUid) {
       await this.apiService.restoreRevision(nodeRevisionUid);
@@ -10160,77 +10494,85 @@ Error: ${log.error}`;
       this.shareTargetTypes = shareTargetTypes;
       this.reportAbuseApi = new ReportAbuseAPIService(apiService);
     }
-    async *iterateSharedNodeUids(volumeId, signal) {
-      let anchor = "";
-      while (true) {
-        const response = await this.apiService.get(`drive/v2/volumes/${volumeId}/shares?${anchor ? `AnchorID=${anchor}` : ""}`, signal);
-        for (const link of response.Links) {
-          yield makeNodeUid(volumeId, link.LinkID);
-        }
-        if (!response.More || !response.AnchorID) {
-          break;
-        }
-        anchor = response.AnchorID;
-      }
-    }
-    async *iterateSharedWithMeNodeUids(signal) {
-      let anchor = "";
-      while (true) {
-        const response = await this.apiService.get(`drive/v2/sharedwithme?${anchor ? `AnchorID=${anchor}` : ""}`, signal);
-        for (const link of response.Links) {
-          const nodeUid = makeNodeUid(link.VolumeID, link.LinkID);
-          if (!this.shareTargetTypes.includes(link.ShareTargetType)) {
-            this.logger.debug(`Unsupported share target type ${link.ShareTargetType} for node ${nodeUid}`);
-            continue;
+    iterateSharedNodeUids(volumeId, signal) {
+      return __asyncGenerator(this, null, function* () {
+        let anchor = "";
+        while (true) {
+          const response = yield new __await(this.apiService.get(`drive/v2/volumes/${volumeId}/shares?${anchor ? `AnchorID=${anchor}` : ""}`, signal));
+          for (const link of response.Links) {
+            yield makeNodeUid(volumeId, link.LinkID);
           }
-          yield nodeUid;
+          if (!response.More || !response.AnchorID) {
+            break;
+          }
+          anchor = response.AnchorID;
         }
-        if (!response.More || !response.AnchorID) {
-          break;
+      });
+    }
+    iterateSharedWithMeNodeUids(signal) {
+      return __asyncGenerator(this, null, function* () {
+        let anchor = "";
+        while (true) {
+          const response = yield new __await(this.apiService.get(`drive/v2/sharedwithme?${anchor ? `AnchorID=${anchor}` : ""}`, signal));
+          for (const link of response.Links) {
+            const nodeUid = makeNodeUid(link.VolumeID, link.LinkID);
+            if (!this.shareTargetTypes.includes(link.ShareTargetType)) {
+              this.logger.debug(`Unsupported share target type ${link.ShareTargetType} for node ${nodeUid}`);
+              continue;
+            }
+            yield nodeUid;
+          }
+          if (!response.More || !response.AnchorID) {
+            break;
+          }
+          anchor = response.AnchorID;
         }
-        anchor = response.AnchorID;
-      }
-      if (this.shareTargetTypes.includes(ShareTargetType.Album)) {
-        yield* this.iterateSharedAlbumUids(signal);
-      }
+        if (this.shareTargetTypes.includes(ShareTargetType.Album)) {
+          yield* __yieldStar(this.iterateSharedAlbumUids(signal));
+        }
+      });
     }
     // TODO: Sharing cannot know about albums. We should remove this and use
     // ShareTargetTypes when it is supported by the API.
-    async *iterateSharedAlbumUids(signal) {
-      let anchor = "";
-      while (true) {
-        const response = await this.apiService.get(`drive/photos/albums/shared-with-me?${anchor ? `AnchorID=${anchor}` : ""}`, signal);
-        for (const album of response.Albums) {
-          yield makeNodeUid(album.VolumeID, album.LinkID);
-        }
-        if (!response.More || !response.AnchorID) {
-          break;
-        }
-        anchor = response.AnchorID;
-      }
-    }
-    async *iterateInvitationUids(signal) {
-      let anchor = "";
-      while (true) {
-        const params = new URLSearchParams();
-        this.shareTargetTypes.forEach((type) => {
-          params.append("ShareTargetTypes[]", type.toString());
-        });
-        if (anchor) {
-          params.append("AnchorID", anchor);
-        }
-        const response = await this.apiService.get(`drive/v2/shares/invitations?${params.toString()}`, signal);
-        for (const invitation of response.Invitations) {
-          const invitationUid = this.getSupportedInvitationUid(invitation);
-          if (invitationUid) {
-            yield invitationUid;
+    iterateSharedAlbumUids(signal) {
+      return __asyncGenerator(this, null, function* () {
+        let anchor = "";
+        while (true) {
+          const response = yield new __await(this.apiService.get(`drive/photos/albums/shared-with-me?${anchor ? `AnchorID=${anchor}` : ""}`, signal));
+          for (const album of response.Albums) {
+            yield makeNodeUid(album.VolumeID, album.LinkID);
           }
+          if (!response.More || !response.AnchorID) {
+            break;
+          }
+          anchor = response.AnchorID;
         }
-        if (!response.More || !response.AnchorID) {
-          break;
+      });
+    }
+    iterateInvitationUids(signal) {
+      return __asyncGenerator(this, null, function* () {
+        let anchor = "";
+        while (true) {
+          const params = new URLSearchParams();
+          this.shareTargetTypes.forEach((type) => {
+            params.append("ShareTargetTypes[]", type.toString());
+          });
+          if (anchor) {
+            params.append("AnchorID", anchor);
+          }
+          const response = yield new __await(this.apiService.get(`drive/v2/shares/invitations?${params.toString()}`, signal));
+          for (const invitation of response.Invitations) {
+            const invitationUid = this.getSupportedInvitationUid(invitation);
+            if (invitationUid) {
+              yield invitationUid;
+            }
+          }
+          if (!response.More || !response.AnchorID) {
+            break;
+          }
+          anchor = response.AnchorID;
         }
-        anchor = response.AnchorID;
-      }
+      });
     }
     /**
      * Iterates the pending invitations of the current user that grant access
@@ -10239,19 +10581,21 @@ Error: ${log.error}`;
      * Unlike `iterateInvitationUids`, the API does not filter by share target
      * type, so it is filtered here.
      */
-    async *iterateNodeInvitationUids(nodeUid, signal) {
-      const { volumeId, nodeId } = splitNodeUid(nodeUid);
-      const params = new URLSearchParams({
-        VolumeID: volumeId,
-        LinkID: nodeId
-      });
-      const response = await this.apiService.get(`drive/v2/user-link-access?${params.toString()}`, signal);
-      for (const invitation of response.Invitations || []) {
-        const invitationUid = this.getSupportedInvitationUid(invitation);
-        if (invitationUid) {
-          yield invitationUid;
+    iterateNodeInvitationUids(nodeUid, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const { volumeId, nodeId } = splitNodeUid(nodeUid);
+        const params = new URLSearchParams({
+          VolumeID: volumeId,
+          LinkID: nodeId
+        });
+        const response = yield new __await(this.apiService.get(`drive/v2/user-link-access?${params.toString()}`, signal));
+        for (const invitation of response.Invitations || []) {
+          const invitationUid = this.getSupportedInvitationUid(invitation);
+          if (invitationUid) {
+            yield invitationUid;
+          }
         }
-      }
+      });
     }
     /**
      * Returns the invitation UID, or undefined when the share target type of
@@ -10299,40 +10643,42 @@ Error: ${log.error}`;
       const { invitationId } = splitInvitationUid(invitationUid);
       await this.apiService.post(`drive/v2/shares/invitations/${invitationId}/reject`);
     }
-    async *iterateBookmarks(signal) {
-      const response = await this.apiService.get(`drive/v2/shared-bookmarks`, signal);
-      for (const bookmark of response.Bookmarks) {
-        yield {
-          tokenId: bookmark.Token.Token,
-          creationTime: new Date(bookmark.CreateTime * 1e3),
-          share: {
-            armoredKey: bookmark.Token.ShareKey,
-            armoredPassphrase: bookmark.Token.SharePassphrase
-          },
-          url: {
-            encryptedUrlPassword: bookmark.EncryptedUrlPassword || void 0,
-            base64SharePasswordSalt: bookmark.Token.SharePasswordSalt
-          },
-          node: {
-            // FIXME: Bookmarked directly shared photo from Photos
-            // section will be wrongly detected as file. The reason
-            // is that on the backend photo is file type and there
-            // is no ShareTargetType available.
-            // It is not crucial as only web client supports bookmarks
-            // and it simply opens the URL access. Also, the plan
-            // is to remove bookmarks in the future in favor of copy
-            // to own volume.
-            type: nodeTypeNumberToNodeType(this.logger, bookmark.Token.LinkType),
-            mediaType: bookmark.Token.MIMEType,
-            encryptedName: bookmark.Token.Name,
-            armoredKey: bookmark.Token.NodeKey,
-            armoredNodePassphrase: bookmark.Token.NodePassphrase,
-            file: {
-              base64ContentKeyPacket: bookmark.Token.ContentKeyPacket || void 0
+    iterateBookmarks(signal) {
+      return __asyncGenerator(this, null, function* () {
+        const response = yield new __await(this.apiService.get(`drive/v2/shared-bookmarks`, signal));
+        for (const bookmark of response.Bookmarks) {
+          yield {
+            tokenId: bookmark.Token.Token,
+            creationTime: new Date(bookmark.CreateTime * 1e3),
+            share: {
+              armoredKey: bookmark.Token.ShareKey,
+              armoredPassphrase: bookmark.Token.SharePassphrase
+            },
+            url: {
+              encryptedUrlPassword: bookmark.EncryptedUrlPassword || void 0,
+              base64SharePasswordSalt: bookmark.Token.SharePasswordSalt
+            },
+            node: {
+              // FIXME: Bookmarked directly shared photo from Photos
+              // section will be wrongly detected as file. The reason
+              // is that on the backend photo is file type and there
+              // is no ShareTargetType available.
+              // It is not crucial as only web client supports bookmarks
+              // and it simply opens the URL access. Also, the plan
+              // is to remove bookmarks in the future in favor of copy
+              // to own volume.
+              type: nodeTypeNumberToNodeType(this.logger, bookmark.Token.LinkType),
+              mediaType: bookmark.Token.MIMEType,
+              encryptedName: bookmark.Token.Name,
+              armoredKey: bookmark.Token.NodeKey,
+              armoredNodePassphrase: bookmark.Token.NodePassphrase,
+              file: {
+                base64ContentKeyPacket: bookmark.Token.ContentKeyPacket || void 0
+              }
             }
-          }
-        };
-      }
+          };
+        }
+      });
     }
     async createBookmark(bookmark) {
       await this.apiService.post(`drive/v2/urls/${bookmark.token}/bookmark`, {
@@ -11243,69 +11589,107 @@ Error: ${log.error}`;
       this.sharesService = sharesService;
       this.nodesService = nodesService;
     }
-    async *iterateSharedNodeUids(signal) {
-      const { volumeId } = await this.sharesService.getRootIDs();
-      yield* this.apiService.iterateSharedNodeUids(volumeId, signal);
+    iterateSharedNodeUids(signal) {
+      return __asyncGenerator(this, null, function* () {
+        const { volumeId } = yield new __await(this.sharesService.getRootIDs());
+        yield* __yieldStar(this.apiService.iterateSharedNodeUids(volumeId, signal));
+      });
     }
-    async *iterateSharedWithMeNodeUids(signal) {
-      yield* this.apiService.iterateSharedWithMeNodeUids(signal);
+    iterateSharedWithMeNodeUids(signal) {
+      return __asyncGenerator(this, null, function* () {
+        yield* __yieldStar(this.apiService.iterateSharedWithMeNodeUids(signal));
+      });
     }
     /**
      * @deprecated Use `iterateSharedNodeUids` instead.
      */
-    async *iterateSharedNodes(signal) {
-      try {
-        const nodeUids = await this.cache.getSharedByMeNodeUids();
-        yield* this.iterateSharedNodesFromCache(nodeUids, signal);
-      } catch {
-        const { volumeId } = await this.sharesService.getRootIDs();
-        const nodeUidsIterator = this.apiService.iterateSharedNodeUids(volumeId, signal);
-        yield* this.iterateSharedNodesFromAPI(nodeUidsIterator, (nodeUids) => this.cache.setSharedByMeNodeUids(nodeUids), signal);
-      }
+    iterateSharedNodes(signal) {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          const nodeUids = yield new __await(this.cache.getSharedByMeNodeUids());
+          yield* __yieldStar(this.iterateSharedNodesFromCache(nodeUids, signal));
+        } catch {
+          const { volumeId } = yield new __await(this.sharesService.getRootIDs());
+          const nodeUidsIterator = this.apiService.iterateSharedNodeUids(volumeId, signal);
+          yield* __yieldStar(this.iterateSharedNodesFromAPI(nodeUidsIterator, (nodeUids) => this.cache.setSharedByMeNodeUids(nodeUids), signal));
+        }
+      });
     }
     /**
      * @deprecated Use `iterateSharedWithMeNodeUids` instead.
      */
-    async *iterateSharedNodesWithMe(signal) {
-      try {
-        const nodeUids = await this.cache.getSharedWithMeNodeUids();
-        yield* this.iterateSharedNodesFromCache(nodeUids, signal);
-      } catch {
-        const nodeUidsIterator = this.apiService.iterateSharedWithMeNodeUids(signal);
-        yield* this.iterateSharedNodesFromAPI(nodeUidsIterator, (nodeUids) => this.cache.setSharedWithMeNodeUids(nodeUids), signal);
-      }
-    }
-    async *iterateSharedNodesFromCache(nodeUids, signal) {
-      const batchLoading = new BatchLoading({
-        iterateItems: (nodeUids2) => this.iterateNodesAndIgnoreMissingOnes(nodeUids2, signal),
-        batchSize: BATCH_LOADING_SIZE2
-      });
-      for (const nodeUid of nodeUids) {
-        yield* batchLoading.load(nodeUid);
-      }
-      yield* batchLoading.loadRest();
-    }
-    async *iterateSharedNodesFromAPI(nodeUidsIterator, setCache, signal) {
-      const loadedNodeUids = [];
-      const batchLoading = new BatchLoading({
-        iterateItems: (nodeUids) => this.iterateNodesAndIgnoreMissingOnes(nodeUids, signal),
-        batchSize: BATCH_LOADING_SIZE2
-      });
-      for await (const nodeUid of nodeUidsIterator) {
-        loadedNodeUids.push(nodeUid);
-        yield* batchLoading.load(nodeUid);
-      }
-      yield* batchLoading.loadRest();
-      await setCache(loadedNodeUids);
-    }
-    async *iterateNodesAndIgnoreMissingOnes(nodeUids, signal) {
-      const nodeGenerator = this.nodesService.iterateNodes(nodeUids, signal);
-      for await (const node of nodeGenerator) {
-        if ("missingUid" in node) {
-          continue;
+    iterateSharedNodesWithMe(signal) {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          const nodeUids = yield new __await(this.cache.getSharedWithMeNodeUids());
+          yield* __yieldStar(this.iterateSharedNodesFromCache(nodeUids, signal));
+        } catch {
+          const nodeUidsIterator = this.apiService.iterateSharedWithMeNodeUids(signal);
+          yield* __yieldStar(this.iterateSharedNodesFromAPI(nodeUidsIterator, (nodeUids) => this.cache.setSharedWithMeNodeUids(nodeUids), signal));
         }
-        yield node;
-      }
+      });
+    }
+    iterateSharedNodesFromCache(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const batchLoading = new BatchLoading({
+          iterateItems: (nodeUids2) => this.iterateNodesAndIgnoreMissingOnes(nodeUids2, signal),
+          batchSize: BATCH_LOADING_SIZE2
+        });
+        for (const nodeUid of nodeUids) {
+          yield* __yieldStar(batchLoading.load(nodeUid));
+        }
+        yield* __yieldStar(batchLoading.loadRest());
+      });
+    }
+    iterateSharedNodesFromAPI(nodeUidsIterator, setCache, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const loadedNodeUids = [];
+        const batchLoading = new BatchLoading({
+          iterateItems: (nodeUids) => this.iterateNodesAndIgnoreMissingOnes(nodeUids, signal),
+          batchSize: BATCH_LOADING_SIZE2
+        });
+        try {
+          for (var iter = __forAwait(nodeUidsIterator), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const nodeUid = temp.value;
+            loadedNodeUids.push(nodeUid);
+            yield* __yieldStar(batchLoading.load(nodeUid));
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
+        }
+        yield* __yieldStar(batchLoading.loadRest());
+        yield new __await(setCache(loadedNodeUids));
+      });
+    }
+    iterateNodesAndIgnoreMissingOnes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const nodeGenerator = this.nodesService.iterateNodes(nodeUids, signal);
+        try {
+          for (var iter = __forAwait(nodeGenerator), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const node = temp.value;
+            if ("missingUid" in node) {
+              continue;
+            }
+            yield node;
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
+        }
+      });
     }
     async removeSharedNodeWithMe(nodeUid) {
       const node = await this.nodesService.getNode(nodeUid);
@@ -11322,25 +11706,39 @@ Error: ${log.error}`;
         await this.cache.removeSharedWithMeNodeUid(nodeUid);
       }
     }
-    async *iterateInvitations(nodeUid, signal) {
-      const invitationUids = nodeUid !== void 0 ? this.apiService.iterateNodeInvitationUids(nodeUid, signal) : this.apiService.iterateInvitationUids(signal);
-      const errors = [];
-      for await (const invitationUid of invitationUids) {
-        let invitation;
+    iterateInvitations(nodeUid, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const invitationUids = nodeUid !== void 0 ? this.apiService.iterateNodeInvitationUids(nodeUid, signal) : this.apiService.iterateInvitationUids(signal);
+        const errors = [];
         try {
-          const encryptedInvitation = await this.apiService.getInvitation(invitationUid);
-          invitation = await this.cryptoService.decryptInvitationWithNode(encryptedInvitation);
-        } catch (error) {
-          errors.push(error);
-          continue;
+          for (var iter = __forAwait(invitationUids), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const invitationUid = temp.value;
+            let invitation;
+            try {
+              const encryptedInvitation = yield new __await(this.apiService.getInvitation(invitationUid));
+              invitation = yield new __await(this.cryptoService.decryptInvitationWithNode(encryptedInvitation));
+            } catch (error2) {
+              errors.push(error2);
+              continue;
+            }
+            yield invitation;
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-        yield invitation;
-      }
-      if (errors.length > 0) {
-        throw new ProtonDriveError(s2("Error").t`Some invitations could not be loaded`, {
-          cause: errors
-        });
-      }
+        if (errors.length > 0) {
+          throw new ProtonDriveError(s2("Error").t`Some invitations could not be loaded`, {
+            cause: errors
+          });
+        }
+      });
     }
     async acceptInvitation(invitationUid) {
       const encryptedInvitation = await this.apiService.getInvitation(invitationUid);
@@ -11353,35 +11751,49 @@ Error: ${log.error}`;
     async rejectInvitation(invitationUid) {
       await this.apiService.rejectInvitation(invitationUid);
     }
-    async *iterateBookmarks(signal) {
-      for await (const bookmark of this.apiService.iterateBookmarks(signal)) {
-        const { url, customPassword, nodeName } = await this.cryptoService.decryptBookmark(bookmark);
-        if (!url.ok || !customPassword.ok || !nodeName.ok) {
-          yield resultError({
-            uid: bookmark.tokenId,
-            creationTime: bookmark.creationTime,
-            url,
-            customPassword,
-            node: {
-              name: nodeName,
-              type: bookmark.node.type,
-              mediaType: bookmark.node.mediaType
+    iterateBookmarks(signal) {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          for (var iter = __forAwait(this.apiService.iterateBookmarks(signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const bookmark = temp.value;
+            const { url, customPassword, nodeName } = yield new __await(this.cryptoService.decryptBookmark(bookmark));
+            if (!url.ok || !customPassword.ok || !nodeName.ok) {
+              yield resultError({
+                uid: bookmark.tokenId,
+                creationTime: bookmark.creationTime,
+                url,
+                customPassword,
+                node: {
+                  name: nodeName,
+                  type: bookmark.node.type,
+                  mediaType: bookmark.node.mediaType
+                }
+              });
+            } else {
+              yield resultOk({
+                uid: bookmark.tokenId,
+                creationTime: bookmark.creationTime,
+                url: url.value,
+                customPassword: customPassword.value,
+                node: {
+                  name: nodeName.value,
+                  type: bookmark.node.type,
+                  mediaType: bookmark.node.mediaType
+                }
+              });
             }
-          });
-        } else {
-          yield resultOk({
-            uid: bookmark.tokenId,
-            creationTime: bookmark.creationTime,
-            url: url.value,
-            customPassword: customPassword.value,
-            node: {
-              name: nodeName.value,
-              type: bookmark.node.type,
-              mediaType: bookmark.node.mediaType
-            }
-          });
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-      }
+      });
     }
     async createBookmark(token, urlPassword, customPassword) {
       const encryptedBookmark = await this.cryptoService.encryptBookmark(token, urlPassword, customPassword);
@@ -11451,23 +11863,29 @@ Error: ${log.error}`;
         editorsCanShare: encryptedShare.editorsCanShare
       };
     }
-    async *iterateShareInvitations(shareId) {
-      const invitations = await this.apiService.getShareInvitations(shareId);
-      for (const invitation of invitations) {
-        yield this.cryptoService.decryptInvitation(invitation);
-      }
+    iterateShareInvitations(shareId) {
+      return __asyncGenerator(this, null, function* () {
+        const invitations = yield new __await(this.apiService.getShareInvitations(shareId));
+        for (const invitation of invitations) {
+          yield this.cryptoService.decryptInvitation(invitation);
+        }
+      });
     }
-    async *iterateShareExternalInvitations(shareId, sharePassphraseSessionKey) {
-      const invitations = await this.apiService.getShareExternalInvitations(shareId);
-      for (const invitation of invitations) {
-        yield this.cryptoService.decryptExternalInvitation(invitation, sharePassphraseSessionKey);
-      }
+    iterateShareExternalInvitations(shareId, sharePassphraseSessionKey) {
+      return __asyncGenerator(this, null, function* () {
+        const invitations = yield new __await(this.apiService.getShareExternalInvitations(shareId));
+        for (const invitation of invitations) {
+          yield this.cryptoService.decryptExternalInvitation(invitation, sharePassphraseSessionKey);
+        }
+      });
     }
-    async *iterateShareMembers(shareId) {
-      const members = await this.apiService.getShareMembers(shareId);
-      for (const member of members) {
-        yield this.cryptoService.decryptMember(member);
-      }
+    iterateShareMembers(shareId) {
+      return __asyncGenerator(this, null, function* () {
+        const members = yield new __await(this.apiService.getShareMembers(shareId));
+        for (const member of members) {
+          yield this.cryptoService.decryptMember(member);
+        }
+      });
     }
     async getURLAccess(shareId, volumeId) {
       const rootIds = await this.sharesService.getRootIDs();
@@ -12221,13 +12639,27 @@ Error: ${log.error}`;
     constructor(sharingPublicApiService, cryptoCache, sharingPublicCryptoService, nodesAccess) {
       super(sharingPublicApiService, cryptoCache, sharingPublicCryptoService, nodesAccess), this.sharingPublicApiService = sharingPublicApiService, this.sharingPublicCryptoService = sharingPublicCryptoService;
     }
-    async *deleteMyNodes(nodeUids, signal) {
-      for await (const result of this.apiService.deleteMyNodes(nodeUids, signal)) {
-        if (result.ok) {
-          await this.nodesAccess.notifyNodeDeleted(result.uid);
+    deleteMyNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        try {
+          for (var iter = __forAwait(this.apiService.deleteMyNodes(nodeUids, signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const result = temp.value;
+            if (result.ok) {
+              yield new __await(this.nodesAccess.notifyNodeDeleted(result.uid));
+            }
+            yield result;
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
         }
-        yield result;
-      }
+      });
     }
     async createDocument(parentNodeUid, documentName, documentType) {
       validateNodeName(documentName);
@@ -13114,18 +13546,14 @@ Error: ${log.error}`;
   };
 
   // alias/sha1.js
-  var release = new FinalizationRegistry((id) => callSync("sha1Free", id));
   var SHA1 = class {
-    constructor() {
-      this.id = callSync("sha1New");
-      release.register(this, this.id);
-    }
+    #hash = callSync("sha1New");
     update(data) {
-      callSync("sha1Update", this.id, data);
+      callSync("sha1Update", this.#hash, data);
       return this;
     }
     digest() {
-      return new Uint8Array(callSync("sha1Sum", this.id));
+      return new Uint8Array(callSync("sha1Sum", this.#hash));
     }
   };
   var sha1 = { create: () => new SHA1() };
@@ -13158,52 +13586,54 @@ Error: ${log.error}`;
       this.chunkSize = chunkSize;
       this.signal = signal;
     }
-    async *iterateChunks() {
-      const buffer = new Uint8Array(this.chunkSize);
-      const cancelOnAbort = () => {
-        this.reader.cancel().catch(() => {
-        });
-      };
-      if (this.signal?.aborted) {
-        cancelOnAbort();
-      } else {
-        this.signal?.addEventListener("abort", cancelOnAbort, {
-          once: true
-        });
-      }
-      let position = 0;
-      let isStreamFinished = false;
-      try {
-        while (true) {
-          const { done, value } = await this.reader.read();
-          if (done) {
-            isStreamFinished = true;
-            break;
-          }
-          let remainingValue = value;
-          while (remainingValue.length > 0) {
-            if (position + remainingValue.length < this.chunkSize) {
-              buffer.set(remainingValue, position);
-              position += remainingValue.length;
-              break;
-            }
-            const remainingToFillBuffer = this.chunkSize - position;
-            buffer.set(remainingValue.slice(0, remainingToFillBuffer), position);
-            yield buffer;
-            position = 0;
-            remainingValue = remainingValue.slice(remainingToFillBuffer);
-          }
-        }
-        if (position > 0) {
-          yield buffer.slice(0, position);
-        }
-      } finally {
-        this.signal?.removeEventListener("abort", cancelOnAbort);
-        if (!isStreamFinished) {
-          await this.reader.cancel().catch(() => {
+    iterateChunks() {
+      return __asyncGenerator(this, null, function* () {
+        const buffer = new Uint8Array(this.chunkSize);
+        const cancelOnAbort = () => {
+          this.reader.cancel().catch(() => {
+          });
+        };
+        if (this.signal?.aborted) {
+          cancelOnAbort();
+        } else {
+          this.signal?.addEventListener("abort", cancelOnAbort, {
+            once: true
           });
         }
-      }
+        let position = 0;
+        let isStreamFinished = false;
+        try {
+          while (true) {
+            const { done, value } = yield new __await(this.reader.read());
+            if (done) {
+              isStreamFinished = true;
+              break;
+            }
+            let remainingValue = value;
+            while (remainingValue.length > 0) {
+              if (position + remainingValue.length < this.chunkSize) {
+                buffer.set(remainingValue, position);
+                position += remainingValue.length;
+                break;
+              }
+              const remainingToFillBuffer = this.chunkSize - position;
+              buffer.set(remainingValue.slice(0, remainingToFillBuffer), position);
+              yield buffer;
+              position = 0;
+              remainingValue = remainingValue.slice(remainingToFillBuffer);
+            }
+          }
+          if (position > 0) {
+            yield buffer.slice(0, position);
+          }
+        } finally {
+          this.signal?.removeEventListener("abort", cancelOnAbort);
+          if (!isStreamFinished) {
+            yield new __await(this.reader.cancel().catch(() => {
+            }));
+          }
+        }
+      });
     }
   };
 
@@ -14496,19 +14926,47 @@ Error: ${log.error}`;
   function getUids(nodeUids) {
     return nodeUids.map(getUid);
   }
-  async function* convertInternalNodeIterator(nodeIterator) {
-    for await (const node of nodeIterator) {
-      yield convertInternalNode(node);
-    }
-  }
-  async function* convertInternalMissingNodeIterator(nodeIterator) {
-    for await (const node of nodeIterator) {
-      if ("missingUid" in node) {
-        yield node;
-      } else {
-        yield convertInternalNode(node);
+  function convertInternalNodeIterator(nodeIterator) {
+    return __asyncGenerator(this, null, function* () {
+      try {
+        for (var iter = __forAwait(nodeIterator), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+          const node = temp.value;
+          yield convertInternalNode(node);
+        }
+      } catch (temp) {
+        error = [temp];
+      } finally {
+        try {
+          more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+        } finally {
+          if (error)
+            throw error[0];
+        }
       }
-    }
+    });
+  }
+  function convertInternalMissingNodeIterator(nodeIterator) {
+    return __asyncGenerator(this, null, function* () {
+      try {
+        for (var iter = __forAwait(nodeIterator), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+          const node = temp.value;
+          if ("missingUid" in node) {
+            yield node;
+          } else {
+            yield convertInternalNode(node);
+          }
+        }
+      } catch (temp) {
+        error = [temp];
+      } finally {
+        try {
+          more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+        } finally {
+          if (error)
+            throw error[0];
+        }
+      }
+    });
   }
   async function convertInternalNodePromise(nodePromise) {
     const node = await nodePromise;
@@ -14539,10 +14997,24 @@ Error: ${log.error}`;
       errors: node.errors
     };
   }
-  async function* convertInternalRevisionIterator(revisionIterator) {
-    for await (const revision of revisionIterator) {
-      yield convertInternalRevision(revision);
-    }
+  function convertInternalRevisionIterator(revisionIterator) {
+    return __asyncGenerator(this, null, function* () {
+      try {
+        for (var iter = __forAwait(revisionIterator), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+          const revision = temp.value;
+          yield convertInternalRevision(revision);
+        }
+      } catch (temp) {
+        error = [temp];
+      } finally {
+        try {
+          more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+        } finally {
+          if (error)
+            throw error[0];
+        }
+      }
+    });
   }
   function convertInternalRevision(revision) {
     return {
@@ -14664,9 +15136,11 @@ Error: ${log.error}`;
      *
      * See `ProtonDriveClient.iterateFolderChildrenNodeUids` for more information.
      */
-    async *iterateFolderChildrenNodeUids(parentUid, filterOptions, signal) {
-      this.logger.info(`Iterating children of ${getUid(parentUid)}`);
-      yield* this.sharingPublic.nodes.access.iterateFolderChildrenNodeUids(getUid(parentUid), filterOptions, signal);
+    iterateFolderChildrenNodeUids(parentUid, filterOptions, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Iterating children of ${getUid(parentUid)}`);
+        yield* __yieldStar(this.sharingPublic.nodes.access.iterateFolderChildrenNodeUids(getUid(parentUid), filterOptions, signal));
+      });
     }
     /**
      * Iterates the children of the given parent node.
@@ -14675,18 +15149,22 @@ Error: ${log.error}`;
      *
      * @deprecated Use `iterateFolderChildrenNodeUids` instead.
      */
-    async *iterateFolderChildren(parentUid, filterOptions, signal) {
-      this.logger.info(`Iterating children of ${getUid(parentUid)}`);
-      yield* convertInternalNodeIterator(this.sharingPublic.nodes.access.iterateFolderChildren(getUid(parentUid), filterOptions, signal));
+    iterateFolderChildren(parentUid, filterOptions, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Iterating children of ${getUid(parentUid)}`);
+        yield* __yieldStar(convertInternalNodeIterator(this.sharingPublic.nodes.access.iterateFolderChildren(getUid(parentUid), filterOptions, signal)));
+      });
     }
     /**
      * Iterates the nodes by their UIDs.
      *
      * See `ProtonDriveClient.iterateNodes` for more information.
      */
-    async *iterateNodes(nodeUids, signal) {
-      this.logger.info(`Iterating ${nodeUids.length} nodes`);
-      yield* convertInternalMissingNodeIterator(this.sharingPublic.nodes.access.iterateNodes(getUids(nodeUids), signal));
+    iterateNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Iterating ${nodeUids.length} nodes`);
+        yield* __yieldStar(convertInternalMissingNodeIterator(this.sharingPublic.nodes.access.iterateNodes(getUids(nodeUids), signal)));
+      });
     }
     /**
      * Get the node by its UID.
@@ -14713,9 +15191,11 @@ Error: ${log.error}`;
      *
      * See `ProtonDriveClient.deleteNodes` for more information.
      */
-    async *deleteNodes(nodeUids, signal) {
-      this.logger.info(`Deleting ${nodeUids.length} nodes`);
-      yield* this.sharingPublic.nodes.management.deleteMyNodes(getUids(nodeUids), signal);
+    deleteNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Deleting ${nodeUids.length} nodes`);
+        yield* __yieldStar(this.sharingPublic.nodes.management.deleteMyNodes(getUids(nodeUids), signal));
+      });
     }
     /**
      * Create a new folder.
@@ -14740,9 +15220,11 @@ Error: ${log.error}`;
      *
      * See `ProtonDriveClient.iterateThumbnails` for more information.
      */
-    async *iterateThumbnails(nodeUids, thumbnailType, signal) {
-      this.logger.info(`Iterating ${nodeUids.length} thumbnails`);
-      yield* this.download.iterateThumbnails(getUids(nodeUids), thumbnailType, signal);
+    iterateThumbnails(nodeUids, thumbnailType, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Iterating ${nodeUids.length} thumbnails`);
+        yield* __yieldStar(this.download.iterateThumbnails(getUids(nodeUids), thumbnailType, signal));
+      });
     }
     /**
      * Get the file uploader to upload a new file. For uploading a new
@@ -15095,9 +15577,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation
      * @returns An async generator of the events for the given scope.
      */
-    async *iterateEvents(treeEventScopeId, lastEventId, signal) {
-      this.logger.info(`Iterating events for tree scope ${treeEventScopeId}`);
-      yield* this.events.iterateEvents(treeEventScopeId, lastEventId, signal);
+    iterateEvents(treeEventScopeId, lastEventId, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Iterating events for tree scope ${treeEventScopeId}`);
+        yield* __yieldStar(this.events.iterateEvents(treeEventScopeId, lastEventId, signal));
+      });
     }
     /**
      * Provides a scheduler that invokes the callback on a timer for each
@@ -15178,9 +15662,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the UIDs of the children of the given parent node.
      */
-    async *iterateFolderChildrenNodeUids(parentNodeUid, filterOptions, signal) {
-      this.logger.info(`Iterating children of ${getUid(parentNodeUid)}`);
-      yield* this.nodes.access.iterateFolderChildrenNodeUids(getUid(parentNodeUid), filterOptions, signal);
+    iterateFolderChildrenNodeUids(parentNodeUid, filterOptions, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Iterating children of ${getUid(parentNodeUid)}`);
+        yield* __yieldStar(this.nodes.access.iterateFolderChildrenNodeUids(getUid(parentNodeUid), filterOptions, signal));
+      });
     }
     /**
      * Iterates the UIDs of the trashed nodes.
@@ -15190,9 +15676,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the UIDs of the trashed nodes.
      */
-    async *iterateTrashedNodeUids(signal) {
-      this.logger.info("Iterating trashed node UIDs");
-      yield* this.nodes.access.iterateTrashedNodeUids(signal);
+    iterateTrashedNodeUids(signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info("Iterating trashed node UIDs");
+        yield* __yieldStar(this.nodes.access.iterateTrashedNodeUids(signal));
+      });
     }
     /**
      * Iterates the children of the given parent node.
@@ -15204,10 +15692,12 @@ Error: ${log.error}`;
      * @returns An async generator of the children of the given parent node.
      * @deprecated Use `iterateFolderChildrenNodeUids` instead.
      */
-    async *iterateFolderChildren(parentNodeUid, filterOptions, signal) {
-      this.logger.info(`Iterating children of ${getUid(parentNodeUid)}`);
-      const iterator = this.nodes.access.iterateFolderChildren(getUid(parentNodeUid), filterOptions, signal);
-      yield* convertInternalNodeIterator(iterator);
+    iterateFolderChildren(parentNodeUid, filterOptions, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Iterating children of ${getUid(parentNodeUid)}`);
+        const iterator = this.nodes.access.iterateFolderChildren(getUid(parentNodeUid), filterOptions, signal);
+        yield* __yieldStar(convertInternalNodeIterator(iterator));
+      });
     }
     /**
      * Iterates the trashed nodes.
@@ -15221,9 +15711,11 @@ Error: ${log.error}`;
      * @returns An async generator of the trashed nodes.
      * @deprecated Use `iterateTrashedNodeUids` instead.
      */
-    async *iterateTrashedNodes(signal) {
-      this.logger.info("Iterating trashed nodes");
-      yield* convertInternalNodeIterator(this.nodes.access.iterateTrashedNodes(signal));
+    iterateTrashedNodes(signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info("Iterating trashed nodes");
+        yield* __yieldStar(convertInternalNodeIterator(this.nodes.access.iterateTrashedNodes(signal)));
+      });
     }
     /**
      * Iterates the nodes by their UIDs.
@@ -15234,9 +15726,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the nodes.
      */
-    async *iterateNodes(nodeUids, signal) {
-      this.logger.info(`Iterating ${nodeUids.length} nodes`);
-      yield* convertInternalMissingNodeIterator(this.nodes.access.iterateNodes(getUids(nodeUids), signal));
+    iterateNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Iterating ${nodeUids.length} nodes`);
+        yield* __yieldStar(convertInternalMissingNodeIterator(this.nodes.access.iterateNodes(getUids(nodeUids), signal)));
+      });
     }
     /**
      * Get the node by its UID.
@@ -15304,9 +15798,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the results of the move operation
      */
-    async *moveNodes(nodeUids, newParentNodeUid, signal) {
-      this.logger.info(`Moving ${nodeUids.length} nodes to ${getUid(newParentNodeUid)}`);
-      yield* this.nodes.management.moveNodes(getUids(nodeUids), getUid(newParentNodeUid), signal);
+    moveNodes(nodeUids, newParentNodeUid, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Moving ${nodeUids.length} nodes to ${getUid(newParentNodeUid)}`);
+        yield* __yieldStar(this.nodes.management.moveNodes(getUids(nodeUids), getUid(newParentNodeUid), signal));
+      });
     }
     /**
      * Copy the nodes to a new parent node.
@@ -15328,21 +15824,23 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the results of the copy operation
      */
-    async *copyNodes(nodesOrNodeUidsOrWithNames, newParentNodeUid, signal) {
-      this.logger.info(`Copying ${nodesOrNodeUidsOrWithNames.length} nodes to ${getUid(newParentNodeUid)}`);
-      const nodeUidsOrWithNames = nodesOrNodeUidsOrWithNames.map((param) => {
-        if (typeof param === "string") {
-          return param;
-        }
-        if ("uid" in param && "name" in param && typeof param.uid === "string" && typeof param.name === "string") {
-          return {
-            uid: param.uid,
-            name: param.name
-          };
-        }
-        return getUid(param);
+    copyNodes(nodesOrNodeUidsOrWithNames, newParentNodeUid, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Copying ${nodesOrNodeUidsOrWithNames.length} nodes to ${getUid(newParentNodeUid)}`);
+        const nodeUidsOrWithNames = nodesOrNodeUidsOrWithNames.map((param) => {
+          if (typeof param === "string") {
+            return param;
+          }
+          if ("uid" in param && "name" in param && typeof param.uid === "string" && typeof param.name === "string") {
+            return {
+              uid: param.uid,
+              name: param.name
+            };
+          }
+          return getUid(param);
+        });
+        yield* __yieldStar(this.nodes.management.copyNodes(nodeUidsOrWithNames, getUid(newParentNodeUid), signal));
       });
-      yield* this.nodes.management.copyNodes(nodeUidsOrWithNames, getUid(newParentNodeUid), signal);
     }
     /**
      * Trash the nodes.
@@ -15357,9 +15855,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the results of the trash operation
      */
-    async *trashNodes(nodeUids, signal) {
-      this.logger.info(`Trashing ${nodeUids.length} nodes`);
-      yield* this.nodes.management.trashNodes(getUids(nodeUids), signal);
+    trashNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Trashing ${nodeUids.length} nodes`);
+        yield* __yieldStar(this.nodes.management.trashNodes(getUids(nodeUids), signal));
+      });
     }
     /**
      * Restore the nodes from the trash to their original place.
@@ -15374,9 +15874,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the results of the restore operation
      */
-    async *restoreNodes(nodeUids, signal) {
-      this.logger.info(`Restoring ${nodeUids.length} nodes`);
-      yield* this.nodes.management.restoreNodes(getUids(nodeUids), signal);
+    restoreNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Restoring ${nodeUids.length} nodes`);
+        yield* __yieldStar(this.nodes.management.restoreNodes(getUids(nodeUids), signal));
+      });
     }
     /**
      * Delete the trashed nodes permanently. Only the owner can do that.
@@ -15391,9 +15893,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the results of the delete operation
      */
-    async *deleteNodes(nodeUids, signal) {
-      this.logger.info(`Deleting ${nodeUids.length} nodes`);
-      yield* this.nodes.management.deleteTrashedNodes(getUids(nodeUids), signal);
+    deleteNodes(nodeUids, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Deleting ${nodeUids.length} nodes`);
+        yield* __yieldStar(this.nodes.management.deleteTrashedNodes(getUids(nodeUids), signal));
+      });
     }
     async emptyTrash() {
       this.logger.info("Emptying trash");
@@ -15429,9 +15933,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the node revisions.
      */
-    async *iterateRevisions(nodeUid, signal) {
-      this.logger.info(`Iterating revisions of ${getUid(nodeUid)}`);
-      yield* convertInternalRevisionIterator(this.nodes.revisions.iterateRevisions(getUid(nodeUid), signal));
+    iterateRevisions(nodeUid, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Iterating revisions of ${getUid(nodeUid)}`);
+        yield* __yieldStar(convertInternalRevisionIterator(this.nodes.revisions.iterateRevisions(getUid(nodeUid), signal)));
+      });
     }
     /**
      * Restore the node to the given revision.
@@ -15464,9 +15970,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the UIDs of the shared nodes by the user.
      */
-    async *iterateSharedNodeUids(signal) {
-      this.logger.info("Iterating shared nodes by me");
-      yield* this.sharing.access.iterateSharedNodeUids(signal);
+    iterateSharedNodeUids(signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info("Iterating shared nodes by me");
+        yield* __yieldStar(this.sharing.access.iterateSharedNodeUids(signal));
+      });
     }
     /**
      * Iterates the UIDs of the nodes shared with the user.
@@ -15476,9 +15984,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the UIDs of the shared nodes with the user.
      */
-    async *iterateSharedWithMeNodeUids(signal) {
-      this.logger.info("Iterating shared nodes with me");
-      yield* this.sharing.access.iterateSharedWithMeNodeUids(signal);
+    iterateSharedWithMeNodeUids(signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info("Iterating shared nodes with me");
+        yield* __yieldStar(this.sharing.access.iterateSharedWithMeNodeUids(signal));
+      });
     }
     /**
      * Iterates the nodes shared by the user.
@@ -15489,9 +15999,11 @@ Error: ${log.error}`;
      * @returns An async generator of the shared nodes.
      * @deprecated Use `iterateSharedNodeUids` instead.
      */
-    async *iterateSharedNodes(signal) {
-      this.logger.info("Iterating shared nodes by me");
-      yield* convertInternalNodeIterator(this.sharing.access.iterateSharedNodes(signal));
+    iterateSharedNodes(signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info("Iterating shared nodes by me");
+        yield* __yieldStar(convertInternalNodeIterator(this.sharing.access.iterateSharedNodes(signal)));
+      });
     }
     /**
      * Iterates the nodes shared with the user.
@@ -15506,11 +16018,25 @@ Error: ${log.error}`;
      * @returns An async generator of the shared nodes.
      * @deprecated Use `iterateSharedWithMeNodeUids` instead.
      */
-    async *iterateSharedNodesWithMe(signal) {
-      this.logger.info("Iterating shared nodes with me");
-      for await (const node of this.sharing.access.iterateSharedNodesWithMe(signal)) {
-        yield convertInternalNode(node);
-      }
+    iterateSharedNodesWithMe(signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info("Iterating shared nodes with me");
+        try {
+          for (var iter = __forAwait(this.sharing.access.iterateSharedNodesWithMe(signal)), more, temp, error; more = !(temp = yield new __await(iter.next())).done; more = false) {
+            const node = temp.value;
+            yield convertInternalNode(node);
+          }
+        } catch (temp) {
+          error = [temp];
+        } finally {
+          try {
+            more && (temp = iter.return) && (yield new __await(temp.call(iter)));
+          } finally {
+            if (error)
+              throw error[0];
+          }
+        }
+      });
     }
     /**
      * Leave shared node that was previously shared with the user.
@@ -15535,10 +16061,12 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the invitations.
      */
-    async *iterateInvitations(nodeUid, signal) {
-      const uid = nodeUid !== void 0 ? getUid(nodeUid) : void 0;
-      this.logger.info(uid ? `Iterating invitations for ${uid}` : "Iterating invitations");
-      yield* this.sharing.access.iterateInvitations(uid, signal);
+    iterateInvitations(nodeUid, signal) {
+      return __asyncGenerator(this, null, function* () {
+        const uid = nodeUid !== void 0 ? getUid(nodeUid) : void 0;
+        this.logger.info(uid ? `Iterating invitations for ${uid}` : "Iterating invitations");
+        yield* __yieldStar(this.sharing.access.iterateInvitations(uid, signal));
+      });
     }
     /**
      * Accept the invitation to the shared node.
@@ -15566,9 +16094,11 @@ Error: ${log.error}`;
      * @param signal - Signal to abort the operation.
      * @returns An async generator of the shared bookmarks.
      */
-    async *iterateBookmarks(signal) {
-      this.logger.info("Iterating shared bookmarks");
-      yield* this.sharing.access.iterateBookmarks(signal);
+    iterateBookmarks(signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info("Iterating shared bookmarks");
+        yield* __yieldStar(this.sharing.access.iterateBookmarks(signal));
+      });
     }
     /**
      * Create a shared bookmark for a URL access.
@@ -15721,9 +16251,11 @@ Error: ${log.error}`;
      * @param thumbnailType - Type of the thumbnail to download.
      * @returns An async generator of the results of the restore operation
      */
-    async *iterateThumbnails(nodeUids, thumbnailType, signal) {
-      this.logger.info(`Iterating ${nodeUids.length} thumbnails`);
-      yield* this.download.iterateThumbnails(getUids(nodeUids), thumbnailType, signal);
+    iterateThumbnails(nodeUids, thumbnailType, signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info(`Iterating ${nodeUids.length} thumbnails`);
+        yield* __yieldStar(this.download.iterateThumbnails(getUids(nodeUids), thumbnailType, signal));
+      });
     }
     /**
      * Get the file uploader to upload a new file. For uploading a new
@@ -15790,9 +16322,11 @@ Error: ${log.error}`;
      *
      * @returns An async generator of devices.
      */
-    async *iterateDevices(signal) {
-      this.logger.info("Iterating devices");
-      yield* this.devices.iterateDevices(signal);
+    iterateDevices(signal) {
+      return __asyncGenerator(this, null, function* () {
+        this.logger.info("Iterating devices");
+        yield* __yieldStar(this.devices.iterateDevices(signal));
+      });
     }
     /**
      * Get the device entity by its UID.
@@ -15908,14 +16442,18 @@ Error: ${log.error}`;
       }
       return entry.value;
     }
-    async *iterateEntities(keys) {
-      for (const key of keys) {
-        const entry = this.#entries.get(key);
-        yield entry ? { key, ok: true, value: entry.value } : { key, ok: false, error: "Entity not found" };
-      }
+    iterateEntities(keys) {
+      return __asyncGenerator(this, null, function* () {
+        for (const key of keys) {
+          const entry = this.#entries.get(key);
+          yield entry ? { key, ok: true, value: entry.value } : { key, ok: false, error: "Entity not found" };
+        }
+      });
     }
-    async *iterateEntitiesByTag(tag) {
-      yield* this.iterateEntities([...this.#tags.get(tag) ?? []]);
+    iterateEntitiesByTag(tag) {
+      return __asyncGenerator(this, null, function* () {
+        yield* __yieldStar(this.iterateEntities([...this.#tags.get(tag) ?? []]));
+      });
     }
     async removeEntities(keys) {
       for (const key of keys) {
@@ -15935,16 +16473,6 @@ Error: ${log.error}`;
   };
 
   // crypto.js
-  var release2 = new FinalizationRegistry((id) => callSync("keyFree", id));
-  var Key = class {
-    constructor(id) {
-      this.id = id;
-      release2.register(this, id);
-    }
-    toJSON() {
-      return this.id;
-    }
-  };
   var list = (value) => value === void 0 ? [] : Array.isArray(value) ? value : [value];
   var run = async (op, { encryptionKeys, decryptionKeys, signingKeys, verificationKeys, sessionKeys, ...options }) => call(op, {
     ...options,
@@ -15963,9 +16491,9 @@ Error: ${log.error}`;
     generateSessionKey: ({ recipientKeys, config }) => run("generateSessionKey", { encryptionKeys: recipientKeys, config }),
     encryptSessionKey: (options) => run("encryptSessionKey", options),
     decryptSessionKey: (options) => run("decryptSessionKey", options),
-    generateKey: async ({ userIDs, config }) => new Key(await call("generateKey", { name: userIDs[0].name, config })),
+    generateKey: ({ userIDs, config }) => call("generateKey", { name: userIDs[0].name, config }),
     exportPrivateKey: ({ privateKey, passphrase }) => call("exportPrivateKey", { key: privateKey, passphrase }),
-    importPrivateKey: async (options) => new Key(await call("importPrivateKey", options)),
+    importPrivateKey: (options) => call("importPrivateKey", options),
     encryptMessage: (options) => run("encryptMessage", options),
     decryptMessage: (options) => verified("decryptMessage", options),
     signMessage: (options) => run("signMessage", options),
@@ -16010,13 +16538,9 @@ Error: ${log.error}`;
     );
     return new Response(data, response);
   }
-  var convertAddress = (address) => ({
-    ...address,
-    keys: address.keys.map(({ id, key }) => ({ id, key: new Key(key) }))
-  });
   var account = {
     getOwnPrimaryAddress: async () => (await account.getOwnAddresses())[0],
-    getOwnAddresses: async () => (await call("addresses")).map(convertAddress),
+    getOwnAddresses: () => call("addresses"),
     getOwnAddress: async (emailOrID) => {
       const addresses = await account.getOwnAddresses();
       const address = addresses.find((a3) => a3.email === emailOrID || a3.addressId === emailOrID);
@@ -16026,7 +16550,7 @@ Error: ${log.error}`;
       return address;
     },
     hasProtonAccount: async (email) => (await account.getPublicKeys(email)).length > 0,
-    getPublicKeys: async (email, refresh = false) => (await call("publicKeys", { email, refresh })).map((id) => new Key(id))
+    getPublicKeys: (email, refresh = false) => call("publicKeys", { email, refresh })
   };
   function describe(node) {
     const revision = node.activeRevision;

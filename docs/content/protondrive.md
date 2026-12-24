@@ -347,9 +347,7 @@ Properties:
 
 Rclone runs the JavaScript version of the
 [Proton Drive SDK](https://github.com/ProtonDriveApps/sdk) in an embedded
-JavaScript engine. That engine isn't available for all platforms, so this backend
-is missing from rclone for MIPS, Plan 9, Solaris and AIX, and for NetBSD and
-OpenBSD on anything but amd64.
+JavaScript engine.
 
 Proton Docs and Sheets are listed without a size and can't be downloaded.
 

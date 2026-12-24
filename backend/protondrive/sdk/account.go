@@ -1,5 +1,3 @@
-//go:build (linux && (386 || amd64 || arm || arm64 || loong64 || ppc64le || riscv64 || s390x)) || (windows && (386 || amd64 || arm64)) || (darwin && (amd64 || arm64)) || (freebsd && (386 || amd64 || arm || arm64)) || ((netbsd || openbsd) && amd64)
-
 package sdk
 
 import (
@@ -144,10 +142,10 @@ func (a *account) ops() map[string]asyncOp {
 	}
 }
 
-func (a *account) addressesOp(context.Context, []byte, buffers, *buffers) (any, error) {
+func (a *account) addressesOp(_ context.Context, _ []byte, _ refs, out *refs) (any, error) {
 	type jsKey struct {
 		ID  string `json:"id"`
-		Key int    `json:"key"`
+		Key *ref   `json:"key"`
 	}
 	type jsAddress struct {
 		Email           string  `json:"email"`
@@ -159,14 +157,14 @@ func (a *account) addressesOp(context.Context, []byte, buffers, *buffers) (any, 
 	for _, addr := range a.addresses {
 		js := jsAddress{Email: addr.email, AddressID: addr.id}
 		for _, k := range addr.keys {
-			js.Keys = append(js.Keys, jsKey{ID: k.id, Key: a.pgp.keys.add(k.key)})
+			js.Keys = append(js.Keys, jsKey{ID: k.id, Key: out.add(k.key)})
 		}
 		result = append(result, js)
 	}
 	return result, nil
 }
 
-func (a *account) publicKeysOp(ctx context.Context, request []byte, _ buffers, _ *buffers) (any, error) {
+func (a *account) publicKeysOp(ctx context.Context, request []byte, _ refs, out *refs) (any, error) {
 	var req struct {
 		Email   string
 		Refresh bool
@@ -178,11 +176,11 @@ func (a *account) publicKeysOp(ctx context.Context, request []byte, _ buffers, _
 	if err != nil {
 		return nil, fmt.Errorf("failed to get public keys: %w", err)
 	}
-	ids := make([]int, len(keys))
+	result := make([]*ref, len(keys))
 	for i, key := range keys {
-		ids[i] = a.pgp.keys.add(key)
+		result[i] = out.add(key)
 	}
-	return ids, nil
+	return result, nil
 }
 
 func (a *account) lookup(ctx context.Context, email string, refresh bool) ([]*sharedKey, error) {

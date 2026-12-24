@@ -3,7 +3,7 @@
 import { call, callSync } from "./host.js";
 import { NullCache, OpenPGPCryptoWithCryptoProxy, ProtonDriveClient } from "@protontech/drive-sdk";
 import { Cache } from "./cache.js";
-import { cryptoProxy, Key } from "./crypto.js";
+import { cryptoProxy } from "./crypto.js";
 
 const NODE_CACHE_SIZE = 100_000;
 const KEY_CACHE_SIZE = 5_000;
@@ -47,14 +47,9 @@ async function fetch({ url, method, headers, json, body, timeoutMs, signal }) {
     return new Response(data, response);
 }
 
-const convertAddress = (address) => ({
-    ...address,
-    keys: address.keys.map(({ id, key }) => ({ id, key: new Key(key) })),
-});
-
 const account = {
     getOwnPrimaryAddress: async () => (await account.getOwnAddresses())[0],
-    getOwnAddresses: async () => (await call("addresses")).map(convertAddress),
+    getOwnAddresses: () => call("addresses"),
     getOwnAddress: async (emailOrID) => {
         const addresses = await account.getOwnAddresses();
         const address = addresses.find((a) => a.email === emailOrID || a.addressId === emailOrID);
@@ -64,8 +59,7 @@ const account = {
         return address;
     },
     hasProtonAccount: async (email) => (await account.getPublicKeys(email)).length > 0,
-    getPublicKeys: async (email, refresh = false) =>
-        (await call("publicKeys", { email, refresh })).map((id) => new Key(id)),
+    getPublicKeys: (email, refresh = false) => call("publicKeys", { email, refresh }),
 };
 
 function describe(node) {

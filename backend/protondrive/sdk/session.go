@@ -1,5 +1,3 @@
-//go:build (linux && (386 || amd64 || arm || arm64 || loong64 || ppc64le || riscv64 || s390x)) || (windows && (386 || amd64 || arm64)) || (darwin && (amd64 || arm64)) || (freebsd && (386 || amd64 || arm || arm64)) || ((netbsd || openbsd) && amd64)
-
 package sdk
 
 import (
@@ -457,7 +455,7 @@ type networkError struct{ error }
 func (e networkError) Unwrap() error { return e.error }
 
 // fetchOp makes a request for the SDK
-func (s *session) fetchOp(ctx context.Context, args []byte, in buffers, out *buffers) (any, error) {
+func (s *session) fetchOp(ctx context.Context, args []byte, in refs, out *refs) (any, error) {
 	var fetch struct {
 		URL       string
 		Method    string
@@ -474,7 +472,7 @@ func (s *session) fetchOp(ctx context.Context, args []byte, in buffers, out *buf
 	if err := json.Unmarshal(args, &fetch); err != nil {
 		return nil, err
 	}
-	req := &request{method: fetch.Method, url: fetch.URL, header: fetch.Headers, body: in.get(fetch.Body)}
+	req := &request{method: fetch.Method, url: fetch.URL, header: fetch.Headers, body: in.bytes(fetch.Body)}
 	if fetch.Form != nil {
 		var body bytes.Buffer
 		form := multipart.NewWriter(&body)
@@ -483,7 +481,7 @@ func (s *session) fetchOp(ctx context.Context, args []byte, in buffers, out *buf
 			if err != nil {
 				return nil, err
 			}
-			if _, err := part.Write(in.get(field.Data)); err != nil {
+			if _, err := part.Write(in.bytes(field.Data)); err != nil {
 				return nil, err
 			}
 		}

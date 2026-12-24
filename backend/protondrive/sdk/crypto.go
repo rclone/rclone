@@ -1,5 +1,3 @@
-//go:build (linux && (386 || amd64 || arm || arm64 || loong64 || ppc64le || riscv64 || s390x)) || (windows && (386 || amd64 || arm64)) || (darwin && (amd64 || arm64)) || (freebsd && (386 || amd64 || arm || arm64)) || ((netbsd || openbsd) && amd64)
-
 package sdk
 
 import (
@@ -33,7 +31,6 @@ const (
 
 // openPGP implements the cryptographic operations used by the SDK.
 type openPGP struct {
-	keys registry[*sharedKey]
 	// aead makes keys that ask for AEAD, and uses AEAD for the recipients
 	// that ask for it. standard never does.
 	aead, standard *crypto.PGPHandle
@@ -101,15 +98,15 @@ func (p *openPGP) verifyTime() int64 {
 
 // cryptoRequest is the union of the options passed to CryptoProxy
 type cryptoRequest struct {
-	EncryptionKeys   []int
-	DecryptionKeys   []int
-	SigningKeys      []int
-	VerificationKeys []int
+	EncryptionKeys   []ref
+	DecryptionKeys   []ref
+	SigningKeys      []ref
+	VerificationKeys []ref
 	SessionKeys      []sessionKey
 	SessionKey       *sessionKey
 	sessionKey       // for encryptSessionKey
 	Passwords        []string
-	Key              int
+	Key              *ref
 	Passphrase       string
 	Name             string
 
@@ -142,15 +139,15 @@ type sessionKey struct {
 	AeadAlgorithm string  `json:"aeadAlgorithm,omitempty"`
 }
 
-func (k *sessionKey) decode(in buffers) *crypto.SessionKey {
+func (k *sessionKey) decode(in refs) *crypto.SessionKey {
 	algorithm := constants.AES256
 	if k.Algorithm != nil {
 		algorithm = *k.Algorithm
 	}
-	return crypto.NewSessionKeyFromTokenWithAead(in.get(k.Data), algorithm, k.AeadAlgorithm != "")
+	return crypto.NewSessionKeyFromTokenWithAead(in.bytes(k.Data), algorithm, k.AeadAlgorithm != "")
 }
 
-func encodeSessionKey(sk *crypto.SessionKey, out *buffers) sessionKey {
+func encodeSessionKey(sk *crypto.SessionKey, out *refs) sessionKey {
 	k := sessionKey{Data: out.add(sk.Key)}
 	if sk.Algo != "" {
 		k.Algorithm = &sk.Algo
@@ -183,7 +180,7 @@ func (r *verifyResult) set(result *crypto.VerifyResult) {
 // ops returns the operations by the name of the CryptoProxy method
 func (p *openPGP) ops() map[string]asyncOp {
 	ops := map[string]asyncOp{}
-	for name, op := range map[string]func(req *cryptoRequest, in buffers, out *buffers) (any, error){
+	for name, op := range map[string]func(req *cryptoRequest, in refs, out *refs) (any, error){
 		"generateSessionKey": p.generateSessionKey,
 		"encryptSessionKey":  p.encryptSessionKey,
 		"decryptSessionKey":  p.decryptSessionKey,
@@ -195,7 +192,7 @@ func (p *openPGP) ops() map[string]asyncOp {
 		"signMessage":        p.signMessage,
 		"verifyMessage":      p.verifyMessage,
 	} {
-		ops[name] = func(_ context.Context, request []byte, in buffers, out *buffers) (any, error) {
+		ops[name] = func(_ context.Context, request []byte, in refs, out *refs) (any, error) {
 			var req cryptoRequest
 			if err := json.Unmarshal(request, &req); err != nil {
 				return nil, err
@@ -211,14 +208,23 @@ func (p *openPGP) ops() map[string]asyncOp {
 	return ops
 }
 
+// key returns the key r refers to
+func (v refs) key(r *ref) (*sharedKey, error) {
+	key, ok := v.get(r).(*sharedKey)
+	if !ok {
+		return nil, errors.New("missing key")
+	}
+	return key, nil
+}
+
 // keyRing returns copies of keys, which are for req until it is done
-func (p *openPGP) keyRing(req *cryptoRequest, ids []int) (*crypto.KeyRing, error) {
+func (p *openPGP) keyRing(req *cryptoRequest, in refs, keys []ref) (*crypto.KeyRing, error) {
 	kr, err := crypto.NewKeyRing(nil)
 	if err != nil {
 		return nil, err
 	}
-	for _, id := range ids {
-		shared, err := p.keys.get(id)
+	for i := range keys {
+		shared, err := in.key(&keys[i])
 		if err != nil {
 			return nil, err
 		}
@@ -246,8 +252,8 @@ func (p *openPGP) newSessionKey(recipients *crypto.KeyRing, req *cryptoRequest) 
 	return encryption.GenerateSessionKey()
 }
 
-func (p *openPGP) generateSessionKey(req *cryptoRequest, _ buffers, out *buffers) (any, error) {
-	recipients, err := p.keyRing(req, req.EncryptionKeys)
+func (p *openPGP) generateSessionKey(req *cryptoRequest, in refs, out *refs) (any, error) {
+	recipients, err := p.keyRing(req, in, req.EncryptionKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +276,7 @@ func (p *openPGP) encryptKeyPacket(sk *crypto.SessionKey, recipients *crypto.Key
 	return encryption.EncryptSessionKey(sk)
 }
 
-func (p *openPGP) encryptSessionKey(req *cryptoRequest, in buffers, out *buffers) (any, error) {
+func (p *openPGP) encryptSessionKey(req *cryptoRequest, in refs, out *refs) (any, error) {
 	sk := req.decode(in)
 	if len(req.Passwords) == 1 {
 		encryption, err := p.standard.Encryption().Password([]byte(req.Passwords[0])).New()
@@ -283,7 +289,7 @@ func (p *openPGP) encryptSessionKey(req *cryptoRequest, in buffers, out *buffers
 		}
 		return out.add(keyPacket), nil
 	}
-	recipients, err := p.keyRing(req, req.EncryptionKeys)
+	recipients, err := p.keyRing(req, in, req.EncryptionKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -295,27 +301,27 @@ func (p *openPGP) encryptSessionKey(req *cryptoRequest, in buffers, out *buffers
 }
 
 // message returns the binary form of the message in req
-func (req *cryptoRequest) message(in buffers) ([]byte, error) {
+func (req *cryptoRequest) message(in refs) ([]byte, error) {
 	if req.ArmoredMessage != "" {
 		return armor.Unarmor(req.ArmoredMessage)
 	}
-	return in.get(req.BinaryMessage), nil
+	return in.bytes(req.BinaryMessage), nil
 }
 
 // signature returns the binary form of the signature in req, or nil
-func (req *cryptoRequest) signature(in buffers) ([]byte, error) {
+func (req *cryptoRequest) signature(in refs) ([]byte, error) {
 	if req.ArmoredSignature != "" {
 		return armor.Unarmor(req.ArmoredSignature)
 	}
-	return in.get(req.BinarySignature), nil
+	return in.bytes(req.BinarySignature), nil
 }
 
-func (p *openPGP) decryptSessionKey(req *cryptoRequest, in buffers, out *buffers) (any, error) {
+func (p *openPGP) decryptSessionKey(req *cryptoRequest, in refs, out *refs) (any, error) {
 	message, err := req.message(in)
 	if err != nil {
 		return nil, err
 	}
-	keys, err := p.keyRing(req, req.DecryptionKeys)
+	keys, err := p.keyRing(req, in, req.DecryptionKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +336,7 @@ func (p *openPGP) decryptSessionKey(req *cryptoRequest, in buffers, out *buffers
 	return encodeSessionKey(sk, out), nil
 }
 
-func (p *openPGP) generateKey(req *cryptoRequest, _ buffers, _ *buffers) (any, error) {
+func (p *openPGP) generateKey(req *cryptoRequest, _ refs, out *refs) (any, error) {
 	handle := p.standard
 	if req.Config.AeadProtect {
 		handle = p.aead
@@ -339,11 +345,11 @@ func (p *openPGP) generateKey(req *cryptoRequest, _ buffers, _ *buffers) (any, e
 	if err != nil {
 		return nil, err
 	}
-	return p.keys.add(&sharedKey{original: key}), nil
+	return out.add(&sharedKey{original: key}), nil
 }
 
-func (p *openPGP) exportPrivateKey(req *cryptoRequest, _ buffers, _ *buffers) (any, error) {
-	shared, err := p.keys.get(req.Key)
+func (p *openPGP) exportPrivateKey(req *cryptoRequest, in refs, _ *refs) (any, error) {
+	shared, err := in.key(req.Key)
 	if err != nil {
 		return nil, err
 	}
@@ -359,12 +365,12 @@ func (p *openPGP) exportPrivateKey(req *cryptoRequest, _ buffers, _ *buffers) (a
 	return locked.Armor()
 }
 
-func (p *openPGP) importPrivateKey(req *cryptoRequest, _ buffers, _ *buffers) (any, error) {
+func (p *openPGP) importPrivateKey(req *cryptoRequest, _ refs, out *refs) (any, error) {
 	key, err := crypto.NewPrivateKeyFromArmored(req.ArmoredKey, []byte(req.Passphrase))
 	if err != nil {
 		return nil, err
 	}
-	return p.keys.add(&sharedKey{original: key}), nil
+	return out.add(&sharedKey{original: key}), nil
 }
 
 type encryptResult struct {
@@ -372,9 +378,9 @@ type encryptResult struct {
 	Signature any `json:"signature,omitempty"`
 }
 
-func (p *openPGP) encryptMessage(req *cryptoRequest, in buffers, out *buffers) (any, error) {
-	data := in.get(req.BinaryData)
-	recipients, err := p.keyRing(req, req.EncryptionKeys)
+func (p *openPGP) encryptMessage(req *cryptoRequest, in refs, out *refs) (any, error) {
+	data := in.bytes(req.BinaryData)
+	recipients, err := p.keyRing(req, in, req.EncryptionKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -394,7 +400,7 @@ func (p *openPGP) encryptMessage(req *cryptoRequest, in buffers, out *buffers) (
 	}
 	var result encryptResult
 	if len(req.SigningKeys) > 0 {
-		signingKeys, err := p.keyRing(req, req.SigningKeys)
+		signingKeys, err := p.keyRing(req, in, req.SigningKeys)
 		if err != nil {
 			return nil, err
 		}
@@ -432,7 +438,7 @@ func (p *openPGP) encryptMessage(req *cryptoRequest, in buffers, out *buffers) (
 }
 
 // sign makes a detached signature in the format of req
-func (p *openPGP) sign(req *cryptoRequest, keys *crypto.KeyRing, data []byte, out *buffers) (any, error) {
+func (p *openPGP) sign(req *cryptoRequest, keys *crypto.KeyRing, data []byte, out *refs) (any, error) {
 	builder := p.standard.Sign().SigningKeys(keys).SignTime(p.now()).Detached()
 	if req.SignatureContext != nil {
 		builder = builder.SigningContext(crypto.NewSigningContext(req.SignatureContext.Value, req.SignatureContext.Critical))
@@ -452,15 +458,15 @@ func (p *openPGP) sign(req *cryptoRequest, keys *crypto.KeyRing, data []byte, ou
 	return string(signature), err
 }
 
-func (p *openPGP) signMessage(req *cryptoRequest, in buffers, out *buffers) (any, error) {
+func (p *openPGP) signMessage(req *cryptoRequest, in refs, out *refs) (any, error) {
 	if !req.Detached {
 		return nil, errors.New("only detached signatures are supported")
 	}
-	keys, err := p.keyRing(req, req.SigningKeys)
+	keys, err := p.keyRing(req, in, req.SigningKeys)
 	if err != nil {
 		return nil, err
 	}
-	return p.sign(req, keys, in.get(req.BinaryData), out)
+	return p.sign(req, keys, in.bytes(req.BinaryData), out)
 }
 
 func (p *openPGP) verify(req *cryptoRequest, keys *crypto.KeyRing, data, signature []byte) (*crypto.VerifyResult, error) {
@@ -476,8 +482,8 @@ func (p *openPGP) verify(req *cryptoRequest, keys *crypto.KeyRing, data, signatu
 	return verifier.VerifyDetached(data, signature, crypto.Bytes)
 }
 
-func (p *openPGP) verifyMessage(req *cryptoRequest, in buffers, _ *buffers) (any, error) {
-	keys, err := p.keyRing(req, req.VerificationKeys)
+func (p *openPGP) verifyMessage(req *cryptoRequest, in refs, _ *refs) (any, error) {
+	keys, err := p.keyRing(req, in, req.VerificationKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -485,7 +491,7 @@ func (p *openPGP) verifyMessage(req *cryptoRequest, in buffers, _ *buffers) (any
 	if err != nil {
 		return nil, err
 	}
-	verified, err := p.verify(req, keys, in.get(req.BinaryData), signature)
+	verified, err := p.verify(req, keys, in.bytes(req.BinaryData), signature)
 	if err != nil {
 		return nil, err
 	}
@@ -494,7 +500,7 @@ func (p *openPGP) verifyMessage(req *cryptoRequest, in buffers, _ *buffers) (any
 	return result, nil
 }
 
-func (p *openPGP) decryptMessage(req *cryptoRequest, in buffers, out *buffers) (any, error) {
+func (p *openPGP) decryptMessage(req *cryptoRequest, in refs, out *refs) (any, error) {
 	message, err := req.message(in)
 	if err != nil {
 		return nil, err
@@ -503,7 +509,7 @@ func (p *openPGP) decryptMessage(req *cryptoRequest, in buffers, out *buffers) (
 	if err != nil {
 		return nil, err
 	}
-	verificationKeys, err := p.keyRing(req, req.VerificationKeys)
+	verificationKeys, err := p.keyRing(req, in, req.VerificationKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -517,7 +523,7 @@ func (p *openPGP) decryptMessage(req *cryptoRequest, in buffers, out *buffers) (
 	return result, nil
 }
 
-func (p *openPGP) decrypt(req *cryptoRequest, in buffers, message, signature []byte, verificationKeys *crypto.KeyRing) ([]byte, *crypto.VerifyResult, error) {
+func (p *openPGP) decrypt(req *cryptoRequest, in refs, message, signature []byte, verificationKeys *crypto.KeyRing) ([]byte, *crypto.VerifyResult, error) {
 	builder := p.standard.Decryption().
 		VerificationKeys(verificationKeys).
 		VerifyTime(p.verifyTime()).
@@ -532,7 +538,7 @@ func (p *openPGP) decrypt(req *cryptoRequest, in buffers, message, signature []b
 	case len(req.Passwords) > 0:
 		builder = builder.Password([]byte(req.Passwords[0]))
 	default:
-		keys, err := p.keyRing(req, req.DecryptionKeys)
+		keys, err := p.keyRing(req, in, req.DecryptionKeys)
 		if err != nil {
 			return nil, nil, err
 		}
