@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="104" role="img" aria-labelledby="title">
+    <title id="title">Rclone Cloud is in beta. Selfhost &amp; use rclone with your team. Try the beta.</title>
+    <!--
+        The banner has a fixed height and no viewBox, so it fills the width of its <img> and the
+        text keeps its size. The media queries compare against that width.
+    -->
+    <style>
+        text { font-family: 'Open Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif }
+        @media (max-width: 579px) { .wide { display: none } }
+        @media (min-width: 580px) { .narrow { display: none } }
+        @media (max-width: 479px) { .button { display: none } }
+        @media (min-width: 480px) { .chevron { display: none } }
+    </style>
+    <defs>
+        <clipPath id="edge"><rect width="100%" height="100%" rx="10"/></clipPath>
+        <g id="mark">
+            <path fill="#70caf2" d="M0,-26.524C-2.206,-30.345 -5.416,-33.225 -9.105,-35.023C-9.577,-32.503 -10.47,-30.019 -11.823,-27.675L-13.958,-23.97C-12.536,-23.18 -11.298,-22.017 -10.425,-20.505C-7.86,-16.063 -9.383,-10.381 -13.826,-7.816C-18.268,-5.251 -23.95,-6.773 -26.515,-11.216L-30.823,-18.666L-37.775,-18.666L-41.251,-12.646L-36.94,-5.197C-31.05,5.004 -18.007,8.499 -7.806,2.609C2.394,-3.28 5.889,-16.323 0,-26.524"/>
+            <path fill="#b4e3f9" transform="translate(-21.364 -27.105)" d="M0,-30.703C-10.201,-36.592 -23.244,-33.097 -29.133,-22.897C-31.34,-19.076 -32.228,-14.856 -31.941,-10.762C-29.523,-11.613 -26.925,-12.082 -24.218,-12.082L-19.943,-12.086C-19.97,-13.712 -19.581,-15.366 -18.709,-16.877C-16.143,-21.32 -10.462,-22.843 -6.019,-20.277C-1.576,-17.712 -0.054,-12.031 -2.619,-7.588L-6.916,-0.132L-3.441,5.889L3.511,5.888L7.806,-1.57C13.696,-11.77 10.201,-24.814 0,-30.703"/>
+            <path fill="#3f79ad" transform="translate(-38.673 -27.532)" d="M0,23.335L-2.142,19.634C-3.537,20.471 -5.163,20.961 -6.908,20.961C-12.039,20.961 -16.198,16.802 -16.198,11.671C-16.198,6.541 -12.039,2.382 -6.908,2.382L1.697,2.376L5.174,-3.644L1.697,-9.664L-6.909,-9.656C-18.688,-9.656 -28.236,-0.107 -28.236,11.671C-28.236,23.45 -18.688,32.999 -6.909,32.999C-2.498,32.999 1.599,31.659 5,29.366C3.054,27.697 1.353,25.678 0,23.335"/>
+        </g>
+    </defs>
+    <rect width="100%" height="100%" rx="10" fill="#eef5fb" stroke="#c9deef" stroke-width="3" clip-path="url(#edge)"/>
+    <g class="wide">
+        <use href="#mark" transform="translate(66.54 71.2) scale(0.6955)"/>
+        <text x="84" y="47" font-size="26" font-weight="700" fill="#212529">Rclone Cloud<tspan dx="10" dy="-1.5" font-size="12.5" letter-spacing="1.4" fill="#2f6699">BETA</tspan></text>
+        <text x="84" y="73" font-size="16" fill="#495057">Selfhost &amp; use rclone with your team</text>
+    </g>
+    <g class="narrow">
+        <use href="#mark" transform="translate(44.28 40.52) scale(0.3629)"/>
+        <text x="54" y="38" font-size="21" font-weight="700" fill="#212529">Rclone Cloud<tspan dx="8" dy="-1" font-size="11" letter-spacing="1.2" fill="#2f6699">BETA</tspan></text>
+        <text font-size="14" fill="#495057"><tspan x="20" y="61">Selfhost &amp; use rclone</tspan><tspan x="20" y="80">with your team</tspan></text>
+    </g>
+    <svg class="button" x="100%" overflow="visible">
+        <rect x="-172" y="30" width="148" height="44" rx="8" fill="#3f79ad"/>
+        <text x="-98" y="57.5" text-anchor="middle" font-size="16" font-weight="600" fill="#fff">Try the beta</text>
+    </svg>
+    <svg class="chevron" x="100%" overflow="visible">
+        <path d="M-30 44l8 8-8 8" fill="none" stroke="#2f6699" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+</svg>
