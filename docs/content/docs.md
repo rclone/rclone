@@ -1165,12 +1165,25 @@ running, you can toggle the limiter like this:
 kill -SIGUSR2 $(pidof rclone)
 ```
 
-If you configure rclone with a [remote control](/rc) then you can use
-change the bwlimit dynamically:
+If you configure rclone with a [remote control](/rc) then you can
+change `--bwlimit` while rclone is running with
+[options/set](/rc/#options-set), which accepts a timetable too:
+
+```console
+rclone rc options/set --json '{"main": {"BwLimit": "08:00,512k 19:00,off"}}'
+```
+
+You can also override the limit in force without changing `--bwlimit`
+with [core/bwlimit](/rc/#core-bwlimit), which also returns the limit
+in force:
 
 ```console
 rclone rc core/bwlimit rate=1M
 ```
+
+The override lasts until the `--bwlimit` timetable next changes or
+`--bwlimit` is changed with `options/set`. Changing other options with
+`options/set` leaves it alone.
 
 ### --bwlimit-file BwTimetable
 
@@ -1657,6 +1670,17 @@ to `0` rclone may build two remotes (one for the source or destination
 and one for the `--backup-dir` where it may have only built one
 before.
 
+This flag and `--fs-cache-expire-interval` can be changed while
+rclone is running with the [rc](/rc/) `options/set`, for example
+
+```console
+rclone rc options/set --json '{"main": {"FsCacheExpireDuration": "1h"}}'
+```
+
+Setting it to `0` this way stops new remotes being cached, but remotes
+already in the cache stay until they expire or are removed with
+`fscache/clear`.
+
 ### --fs-cache-expire-interval Duration
 
 This controls how often rclone checks for cached remotes to expire.
@@ -1715,8 +1739,19 @@ Use this option to set an HTTP proxy for all HTTP based services to
 use.
 
 Rclone also supports the standard HTTP proxy environment variables
-which it will pick up automatically. The is the way the HTTP proxy
+which it will pick up automatically. This is the way the HTTP proxy
 will normally be set but this flag can be used to override it.
+
+With the [rc](/rc/) this can be set for a single call with `_config`,
+or changed with `options/set`, for example
+
+```console
+rclone rc options/set --json '{"main": {"HTTPProxy": "http://proxy.example.com:3128"}}'
+```
+
+Remotes read this when they are created, so a change only affects
+remotes created afterwards. Call `fscache/clear` after changing it so
+remotes already created are made again with the new proxy.
 
 ### --human-readable
 
@@ -2192,6 +2227,10 @@ possible and memory use.
 Setting `--max-buffer-memory` allows the buffer memory to be
 controlled so that it doesn't overwhelm the machine and allows
 `--transfers` to be set large.
+
+rclone reads this flag when it first allocates a buffer, so changing
+it later with the rc `options/set` has no effect. Restart rclone to
+change it.
 
 ### --max-connections int
 
@@ -2989,6 +3028,16 @@ applications using it.
 This limit applies to all HTTP based backends and to the FTP and SFTP
 backends. It does not apply to the local backend or the Storj backend.
 
+The limit and `--tpslimit-burst` can be changed while rclone is
+running with the [rc](/rc/) `options/set`, for example
+
+```console
+rclone rc options/set --json '{"main": {"TPSLimit": 5}}'
+```
+
+The limit applies to the whole rclone process, so setting it with
+`_config` for a single rc call has no effect.
+
 See also `--tpslimit-burst`.
 
 ### --tpslimit-burst int
@@ -3198,6 +3247,10 @@ pages are returned less aggressively to the OS.
 
 It is possible this does not work well on all platforms so it is
 disabled by default; in the future it may be enabled by default.
+
+rclone reads this flag when it first allocates a buffer, so changing
+it later with the rc `options/set` has no effect. Restart rclone to
+change it.
 
 ### --use-server-modtime
 
