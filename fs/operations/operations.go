@@ -2248,6 +2248,9 @@ func SetTier(ctx context.Context, fsrc fs.Fs, tier string) error {
 			fs.ErrorfCtx(ctx, fsrc, "Remote object does not implement SetTier")
 			return
 		}
+		if SkipDestructive(ctx, o, "set tier") {
+			return
+		}
 		err := objImpl.SetTier(tier)
 		if err != nil {
 			fs.ErrorfCtx(ctx, fsrc, "Failed to do SetTier, %v", err)
@@ -2260,6 +2263,9 @@ func SetTierFile(ctx context.Context, o fs.Object, tier string) error {
 	do, ok := o.(fs.SetTierer)
 	if !ok {
 		return errors.New("remote object does not implement SetTier")
+	}
+	if SkipDestructive(ctx, o, "set tier") {
+		return nil
 	}
 	err := do.SetTier(tier)
 	if err != nil {
