@@ -703,6 +703,13 @@ a/b/
 	}
 }
 
+func TestWalkRDirTreeMaxLevelFromNestedStartPath(t *testing.T) {
+	entries := fs.DirEntries{mockobject.Object("a/b/file")}
+	tree, err := walkRDirTree(context.Background(), nil, "a/b", true, 2, makeListRCallback(entries, nil))
+	require.NoError(t, err)
+	assert.Equal(t, "a/b/\n  file\n", tree.String())
+}
+
 func TestWalkRDirTreeExclude(t *testing.T) {
 	ctx := context.Background()
 	fi := filter.GetConfig(ctx)
