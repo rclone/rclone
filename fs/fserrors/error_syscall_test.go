@@ -3,6 +3,7 @@
 package fserrors
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -40,6 +41,16 @@ func TestWithSyscallCause(t *testing.T) {
 		what := fmt.Sprintf("test #%d: %v", i, test.err)
 		assert.Equal(t, test.wantErr, gotErr, what)
 		assert.Equal(t, test.wantRetriable, gotRetriable, what)
+	}
+}
+
+func TestIsErrNoSpaceJoined(t *testing.T) {
+	for _, err := range []error{
+		errors.Join(syscall.ENOSPC, errors.New("another failure")),
+		errors.Join(errors.New("another failure"), syscall.ENOSPC),
+		errors.Join(errors.New("first failure"), errors.New("another failure")),
+	} {
+		assert.Equal(t, errors.Is(err, syscall.ENOSPC), IsErrNoSpace(err), "%v", err)
 	}
 }
 
