@@ -75,3 +75,57 @@ func TestAddConfigToContext_GlobalFromRC(t *testing.T) {
 	ci := GetConfig(newCtx)
 	assert.Equal(t, "potato3", ci.UserAgent)
 }
+
+// Counts of zero or less in override and global keys must be raised
+// to 1, as they are on the command line.
+func TestAddConfigToContext_BadCounts(t *testing.T) {
+	for _, prefix := range []string{"override.", "global."} {
+		for _, value := range []string{"0", "-1"} {
+			t.Run(prefix+value, func(t *testing.T) {
+				globalCI := GetConfig(context.Background())
+				original := *globalCI
+				defer func() {
+					*globalCI = original
+				}()
+				config := configmap.Simple{
+					prefix + "transfers":         value,
+					prefix + "checkers":          value,
+					prefix + "low_level_retries": value,
+					prefix + "retries":           value,
+				}
+				newCtx, err := addConfigToContext(context.Background(), "unit-test", config)
+				require.NoError(t, err)
+				ci := GetConfig(newCtx)
+				assert.Equal(t, 1, ci.Transfers)
+				assert.Equal(t, 1, ci.Checkers)
+				assert.Equal(t, 1, ci.LowLevelRetries)
+				assert.Equal(t, 1, ci.Retries)
+				if prefix == "global." {
+					assert.Equal(t, 1, globalCI.Transfers)
+					assert.Equal(t, 1, globalCI.Checkers)
+				}
+			})
+		}
+	}
+
+	// Invalid combinations must be refused
+	_, err := addConfigToContext(context.Background(), "unit-test", configmap.Simple{
+		"override.compare_dest": "a:",
+		"override.copy_dest":    "b:",
+	})
+	assert.ErrorContains(t, err, "compare-dest")
+
+	// An invalid global combination leaves the global config alone
+	globalCI := GetConfig(context.Background())
+	original := *globalCI
+	defer func() {
+		*globalCI = original
+	}()
+	globalCI.CopyDest = []string{"b:"}
+	_, err = addConfigToContext(context.Background(), "unit-test", configmap.Simple{
+		"global.compare_dest": "a:",
+		"override.copy_dest":  "",
+	})
+	assert.ErrorContains(t, err, "compare-dest")
+	assert.Empty(t, globalCI.CompareDest)
+}
