@@ -82,7 +82,7 @@ region:
     Needs location constraint us-gov-west-1.
 endpoint: {}
 location_constraint:
-  '': Empty for US Region, Northern Virginia, or Pacific Northwest
+  '': Use the region
   us-east-2: US East (Ohio) Region
   us-west-1: US West (Northern California) Region
   us-west-2: US West (Oregon) Region
@@ -138,3 +138,4 @@ quirks:
   might_gzip: false # Never auto gzips objects
   use_unsigned_payload: false # AWS has trailer support which means it adds checksums in the trailer without seeking
   use_data_integrity_protections: true
+  region_location_constraint: true # AWS needs this to match the region when creating buckets

@@ -116,7 +116,7 @@ func init() {
 			Written: true,
 		}, {
 			Name: "location_constraint",
-			Help: "Location constraint - must be set to match the Region.\n\nLeave blank if not sure. Used when creating buckets only.",
+			Help: "Location constraint - must be set to match the Region.\n\nLeave blank if not sure. Used when creating buckets only.\n\nIf this is blank then the region is used for AWS.",
 		}, {
 			Name: "acl",
 			Help: `Canned ACL used when creating buckets and storing or copying objects.
@@ -1199,6 +1199,7 @@ type Fs struct {
 	srv            *http.Client    // a plain http client
 	srvRest        *rest.Client    // the rest connection to the server
 	etagIsNotMD5   bool            // if set ETags are not MD5s
+	regionLocation bool            // if set use the region if the location constraint is blank
 	hashes         hash.Set        // the hashes we support
 	versioningMu   sync.Mutex
 	versioning     fs.Tristate // if set bucket is using versions
@@ -1915,6 +1916,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		// Objects encrypted by SSE-C or SSE-KMS have ETags that are not an
 		// MD5 digest of their object data.
 		f.etagIsNotMD5 = true
+	}
+	if provider.Quirks.RegionLocationConstraint != nil && *provider.Quirks.RegionLocationConstraint {
+		f.regionLocation = true
 	}
 	if provider.Quirks.EtagIsNotMD5 != nil && *provider.Quirks.EtagIsNotMD5 {
 		// Provider always returns ETags that are not MD5 (e.g., mandatory encryption)
@@ -2988,6 +2992,18 @@ func (f *Fs) mkdirParent(ctx context.Context, remote string) error {
 	return f.Mkdir(ctx, dir)
 }
 
+// locationConstraint returns the location constraint for creating buckets or ""
+// for none.
+//
+// AWS needs this to match the region, except in us-east-1 where it must be unset.
+// The region may change if the bucket turns out to be in a different one.
+func (f *Fs) locationConstraint() string {
+	if f.opt.LocationConstraint == "" && f.regionLocation && f.opt.Region != "us-east-1" {
+		return f.opt.Region
+	}
+	return f.opt.LocationConstraint
+}
+
 // makeBucket creates the bucket if it doesn't exist
 func (f *Fs) makeBucket(ctx context.Context, bucket string) error {
 	if f.opt.NoCheckBucket {
@@ -2999,12 +3015,14 @@ func (f *Fs) makeBucket(ctx context.Context, bucket string) error {
 			ACL:                        types.BucketCannedACL(f.opt.BucketACL),
 			ObjectLockEnabledForBucket: &f.opt.BucketObjectLockEnabled,
 		}
-		if f.opt.LocationConstraint != "" {
-			req.CreateBucketConfiguration = &types.CreateBucketConfiguration{
-				LocationConstraint: types.BucketLocationConstraint(f.opt.LocationConstraint),
-			}
-		}
 		err := f.pacer.Call(func() (bool, error) {
+			// Set this on each try as shouldRetry may switch the region
+			req.CreateBucketConfiguration = nil
+			if locationConstraint := f.locationConstraint(); locationConstraint != "" {
+				req.CreateBucketConfiguration = &types.CreateBucketConfiguration{
+					LocationConstraint: types.BucketLocationConstraint(locationConstraint),
+				}
+			}
 			_, err := f.c.CreateBucket(ctx, &req)
 			return f.shouldRetry(ctx, err)
 		})
