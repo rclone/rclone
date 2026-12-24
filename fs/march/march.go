@@ -66,9 +66,14 @@ type Marcher interface {
 // Note: this will flag filter-aware backends on the source side
 func (m *March) init(ctx context.Context) {
 	ci := fs.GetConfig(ctx)
-	m.srcListDir = m.makeListDir(ctx, m.Fsrc, m.SrcIncludeAll, m.srcKey)
+	fi := filter.GetConfig(ctx)
+	m.srcListDir = m.makeListDir(ctx, m.Fsrc, m.SrcIncludeAll, ci.MaxDepth, m.srcKey)
 	if !m.NoTraverse {
-		m.dstListDir = m.makeListDir(ctx, m.Fdst, m.DstIncludeAll, m.dstKey)
+		dstMaxDepth := ci.MaxDepth
+		if fi.Opt.DeleteExcluded {
+			dstMaxDepth = fs.MaxLevel
+		}
+		m.dstListDir = m.makeListDir(ctx, m.Fdst, m.DstIncludeAll, dstMaxDepth, m.dstKey)
 	}
 	// Now create the matching transform
 	// ..normalise the UTF8 first
@@ -129,7 +134,7 @@ func (m *March) dstKey(entry fs.DirEntry) string {
 // ensure listings are cancelled when the march context is cancelled.
 //
 // Note: this will optionally flag filter-aware backends!
-func (m *March) makeListDir(ctx context.Context, f fs.Fs, includeAll bool, keyFn list.KeyFn) listDirFn {
+func (m *March) makeListDir(ctx context.Context, f fs.Fs, includeAll bool, maxDepth int, keyFn list.KeyFn) listDirFn {
 	ci := fs.GetConfig(ctx)
 	fi := filter.GetConfig(ctx)
 	if !(ci.UseListR && f.Features().ListR != nil) && // !--fast-list active and
@@ -152,7 +157,7 @@ func (m *March) makeListDir(ctx context.Context, f fs.Fs, includeAll bool, keyFn
 		mu.Lock()
 		if !started {
 			dirCtx := filter.SetUseFilter(ctx, f.Features().FilterAware && !includeAll) // make filter-aware backends constrain List
-			dirs, dirsErr = walk.NewDirTree(dirCtx, f, m.Dir, includeAll, ci.MaxDepth)
+			dirs, dirsErr = walk.NewDirTree(dirCtx, f, m.Dir, includeAll, maxDepth)
 			started = true
 		}
 		if dirsErr != nil {
