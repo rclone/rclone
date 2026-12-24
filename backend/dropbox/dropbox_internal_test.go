@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/dropbox/dropbox-sdk-go-unofficial/v6/dropbox"
+	"github.com/dropbox/dropbox-sdk-go-unofficial/v6/dropbox/auth"
 	"github.com/dropbox/dropbox-sdk-go-unofficial/v6/dropbox/files"
 	"github.com/dropbox/dropbox-sdk-go-unofficial/v6/dropbox/sharing"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fstest/fstests"
 	"github.com/rclone/rclone/lib/batcher"
 	"github.com/rclone/rclone/lib/encoder"
@@ -534,4 +536,23 @@ func TestInternalFindSharedFileCaseInsensitive(t *testing.T) {
 
 	_, err := f.findSharedFile(context.Background(), "no-such-file.txt")
 	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+}
+
+// TestShouldRetryServerError checks that a Dropbox HTTP 5xx, which the SDK
+// returns as auth.ServerError, is retried even when the body is an HTML 503
+// page. malformed_path stays excluded from retries.
+func TestShouldRetryServerError(t *testing.T) {
+	html503 := auth.ServerError{
+		APIError: dropbox.APIError{
+			ErrorSummary: "<!DOCTYPE html><html><body>503 Service Unavailable</body></html>",
+		},
+	}
+	retry, err := shouldRetry(context.Background(), html503)
+	assert.True(t, retry)
+	assert.Equal(t, html503, err)
+	assert.False(t, fserrors.IsNoRetryError(err))
+
+	retry, err = shouldRetry(context.Background(), errors.New("malformed_path"))
+	assert.False(t, retry)
+	assert.True(t, fserrors.IsNoRetryError(err))
 }
