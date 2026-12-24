@@ -337,6 +337,12 @@ precision. To get modification time from object metadata, rclone reads the
 metadata in the following order: `mtime`, `goog-reserved-file-mtime`, object
 updated time.
 
+GCS changes the object updated time whenever any of the object's metadata
+changes. Use `--gcs-use-creation-time` to use the object creation time
+instead, which matches the `Last-Modified` time returned by the GCS S3
+compatible API. With this flag, syncs won't copy metadata-only changes
+to the destination.
+
 Note that rclone's default modify window is 1ns.
 Files uploaded by gsutil only contain timestamps with one-second precision.
 If you use rclone to sync files previously uploaded by gsutil,
