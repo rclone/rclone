@@ -38,6 +38,8 @@ type entry interface {
 
 // Update o with the contents of newO excluding the lock
 func (o *Object) update(newO *Object) {
+	o.writebackMu.Lock()
+	defer o.writebackMu.Unlock()
 	o.Object = newO.Object
 	o.fs = newO.fs
 	o.co = newO.co
@@ -186,20 +188,24 @@ func (o *Object) SetTier(tier string) error {
 
 // Open opens the file for read.  Call Close() on the returned io.ReadCloser
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
-	// Need some sort of locking to prevent multiple downloads
 	o.writebackMu.Lock()
-	defer o.writebackMu.Unlock()
 
 	// FIXME what if correct object is already in o.co
 
 	newObj, err := o.Object.Writeback(ctx)
+	if err == nil && newObj == nil {
+		// Snapshot the source so independent range requests can open in parallel.
+		src := o.Object.Object
+		o.writebackMu.Unlock()
+		return src.Open(ctx, options...)
+	}
+	// Open the copy before another writeback can replace it.
+	defer o.writebackMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	if newObj != nil {
-		o.Object = newObj
-		o.co = append(o.co, newObj) // FIXME should this append or overwrite or update?
-	}
+	o.Object = newObj
+	o.co = append(o.co, newObj) // FIXME should this append or overwrite or update?
 	return o.Object.Object.Open(ctx, options...)
 }
 
