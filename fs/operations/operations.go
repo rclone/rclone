@@ -2050,7 +2050,13 @@ func MoveBackupDir(ctx context.Context, backupDir fs.Fs, dst fs.Object) (err err
 		ci.NameTransform = nil
 	}
 	remoteWithSuffix := SuffixName(ctx, dst.Remote())
-	overwritten, _ := backupDir.NewObject(ctx, remoteWithSuffix)
+	overwritten, err := backupDir.NewObject(ctx, remoteWithSuffix)
+	if err != nil {
+		if !errors.Is(err, fs.ErrorObjectNotFound) {
+			return fmt.Errorf("failed to find backup destination %q: %w", remoteWithSuffix, err)
+		}
+		overwritten = nil
+	}
 	_, err = Move(ctx, backupDir, overwritten, remoteWithSuffix, dst)
 	return err
 }
