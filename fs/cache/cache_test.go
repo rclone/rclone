@@ -331,3 +331,35 @@ func TestEntries(t *testing.T) {
 
 	assert.Equal(t, 1, Entries())
 }
+
+// Check changing --fs-cache-expire-duration with options/set takes effect
+func TestReloadExpire(t *testing.T) {
+	ctx := context.Background()
+	ci := fs.GetConfig(ctx)
+	oldDuration, oldInterval := ci.FsCacheExpireDuration, ci.FsCacheExpireInterval
+	defer func() {
+		ci.FsCacheExpireDuration, ci.FsCacheExpireInterval = oldDuration, oldInterval
+		require.NoError(t, ci.Reload(ctx))
+	}()
+	create := mockNewFs(t)
+	_, err := GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	assert.Equal(t, 1, Entries())
+	Clear()
+
+	// A duration of 0 stops anything being cached
+	ci.FsCacheExpireDuration = 0
+	require.NoError(t, ci.Reload(ctx))
+	create = mockNewFs(t)
+	_, err = GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	assert.Equal(t, 0, Entries())
+
+	// and setting it back caches again
+	ci.FsCacheExpireDuration = oldDuration
+	require.NoError(t, ci.Reload(ctx))
+	create = mockNewFs(t)
+	_, err = GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	assert.Equal(t, 1, Entries())
+}

@@ -38,7 +38,6 @@ import (
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/fserrors"
-	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
@@ -571,6 +570,20 @@ func TestRetry(t *testing.T) {
 
 }
 
+// TestRetryNoTries checks fn is called once when maxTries is 0 or less.
+func TestRetryNoTries(t *testing.T) {
+	ctx := context.Background()
+	for _, maxTries := range []int{0, -1} {
+		calls := 0
+		err := operations.Retry(ctx, nil, maxTries, func() error {
+			calls++
+			return errors.New("boom")
+		})
+		assert.EqualError(t, err, "boom")
+		assert.Equal(t, 1, calls)
+	}
+}
+
 // Check the wait for a Retry-After error can be interrupted
 func TestRetryAfterContextCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -968,8 +981,6 @@ func TestCopyURL(t *testing.T) {
 
 	// check when reading from unverified HTTPS server
 	ci.InsecureSkipVerify = true
-	fshttp.ResetTransport()
-	defer fshttp.ResetTransport()
 	tss := httptest.NewTLSServer(handler)
 	defer tss.Close()
 

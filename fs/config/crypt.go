@@ -196,6 +196,9 @@ func GetPasswordCommand(ctx context.Context) (pass string, err error) {
 	var stderr bytes.Buffer
 
 	cmd := exec.Command(ci.PasswordCommand[0], ci.PasswordCommand[1:]...)
+	if err := fs.CheckExec(cmd); err != nil {
+		return "", fmt.Errorf("--password-command: %w", err)
+	}
 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
