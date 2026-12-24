@@ -3391,6 +3391,9 @@ func (f *Fs) ChangeNotify(ctx context.Context, notifyFunc func(string, fs.EntryT
 		nextDeltaToken, err := f.changeNotifyStartPageToken(ctx)
 		if err != nil {
 			fs.Errorf(f, "Could not get first deltaLink: %s", err)
+			// The caller blocks sending poll intervals if they aren't read
+			for range pollIntervalChan {
+			}
 			return
 		}
 

@@ -750,6 +750,24 @@ func TestChangeNotifyFollowsNextLink(t *testing.T) {
 	assert.Equal(t, "/nextpage?$skiptoken=abc", urls[1], "the nextLink should be used as-is, without the delta token")
 }
 
+// TestChangeNotifyStartFailure checks that the poll interval is still read if
+// polling can't be started, as the VFS blocks when mounting until it is.
+func TestChangeNotifyStartFailure(t *testing.T) {
+	f, _ := newChangeNotifyTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	pollInterval := make(chan time.Duration)
+	f.ChangeNotify(context.Background(), func(string, fs.EntryType) {}, pollInterval)
+	defer close(pollInterval)
+	for range 2 {
+		select {
+		case pollInterval <- time.Minute:
+		case <-time.After(10 * time.Second):
+			t.Fatal("poll interval was not read")
+		}
+	}
+}
+
 // TestListDirectorySize checks that a listed directory carries the size
 // OneDrive reports for it, the total size of its contents, instead of -1.
 func TestListDirectorySize(t *testing.T) {
