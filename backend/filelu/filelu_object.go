@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +22,7 @@ type Object struct {
 	remote  string
 	size    int64
 	modTime time.Time
+	md5     string
 }
 
 // NewObject creates a new Object for the given remote path
@@ -52,7 +51,8 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 		fs:      f,
 		remote:  returnedRemote,
 		size:    size,
-		modTime: time.Now(),
+		modTime: parseDate(fileInfo.Uploaded),
+		md5:     fileInfo.MD5,
 	}, nil
 }
 
@@ -113,6 +113,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	}
 
 	o.size = size
+	o.md5 = "" // the stored MD5 was for the old content
 	o.modTime = src.ModTime(ctx)
 	return nil
 }
@@ -134,56 +135,7 @@ func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
 	if t != hash.MD5 {
 		return "", hash.ErrUnsupported
 	}
-
-	var fileCode string
-	if isFileCode(o.fs.root) {
-		fileCode = o.fs.root
-	} else {
-		matches := regexp.MustCompile(`\((.*?)\)`).FindAllStringSubmatch(o.remote, -1)
-		for _, match := range matches {
-			if len(match) > 1 && len(match[1]) == 12 {
-				fileCode = match[1]
-				break
-			}
-		}
-	}
-	if fileCode == "" {
-		return "", fmt.Errorf("no valid file code found in the remote path")
-	}
-
-	opts := rest.Opts{
-		Method: "GET",
-		Path:   "/file/info",
-		Parameters: url.Values{
-			"file_code": {fileCode},
-			"key":       {o.fs.opt.Key},
-		},
-	}
-
-	var result struct {
-		Status int    `json:"status"`
-		Msg    string `json:"msg"`
-		Result []struct {
-			Hash string `json:"hash"`
-		} `json:"result"`
-	}
-
-	err := o.fs.pacer.Call(func() (bool, error) {
-		_, err := o.fs.srv.CallJSON(ctx, &opts, nil, &result)
-		if err != nil {
-			return shouldRetry(err), err
-		}
-		return false, nil
-	})
-	if err != nil {
-		return "", err
-	}
-
-	if result.Status != 200 || len(result.Result) == 0 {
-		return "", fmt.Errorf("error: unable to fetch hash: %s", result.Msg)
-	}
-
-	return result.Result[0].Hash, nil
+	return o.md5, nil
 }
 
 // String returns a string representation of the object

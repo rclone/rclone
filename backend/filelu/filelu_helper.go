@@ -53,9 +53,9 @@ func (f *Fs) toStandardPath(remote string) string {
 	return f.opt.Enc.ToStandardPath(remote)
 }
 
-// Hashes returns an empty hash set, indicating no hash support
+// Hashes returns the supported hash types
 func (f *Fs) Hashes() hash.Set {
-	return hash.NewHashSet() // Properly creates an empty hash set
+	return hash.NewHashSet(hash.MD5)
 }
 
 // Name returns the remote name
@@ -109,4 +109,13 @@ func rootSplit(absPath string) (bucket, bucketPath string) {
 		return absPath, ""
 	}
 	return absPath[:slash], absPath[slash+1:]
+}
+
+// parseDate reads a date the server sends; without one it falls back to now.
+func parseDate(s string) time.Time {
+	t, err := time.Parse("2006-01-02 15:04:05", s)
+	if err != nil {
+		return time.Now()
+	}
+	return t
 }
