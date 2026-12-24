@@ -42,11 +42,14 @@ type FolderListResponse struct {
 			Path     string      `json:"path"`
 			FileCode string      `json:"file_code"`
 			Size     int64       `json:"size"`
+			Uploaded string      `json:"uploaded"`
+			MD5      string      `json:"md5"`
 		} `json:"files"`
 		Folders []struct {
-			Name  string      `json:"name"`
-			FldID json.Number `json:"fld_id"`
-			Path  string      `json:"path"`
+			Name    string      `json:"name"`
+			FldID   json.Number `json:"fld_id"`
+			Path    string      `json:"path"`
+			Created string      `json:"created"`
 		} `json:"folders"`
 	} `json:"result"`
 }
@@ -71,6 +74,8 @@ type FileInfoResponse struct {
 		FileCode string `json:"filecode"`
 		Hash     string `json:"hash"`
 		Status   int    `json:"status"`
+		Uploaded string `json:"uploaded"`
+		MD5      string `json:"md5"`
 	} `json:"result"`
 }
 
