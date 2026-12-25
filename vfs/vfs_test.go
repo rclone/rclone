@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/rclone/rclone/vfs/vfscommon"
@@ -322,6 +323,63 @@ func TestVFSAddVirtual(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, node.IsFile())
 	assert.Equal(t, int64(18), node.Size())
+}
+
+// TestVFSRecoveredUpload checks files whose upload was interrupted can
+// be used normally once a new VFS has uploaded them from the cache.
+func TestVFSRecoveredUpload(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+	r.WriteObject(ctx, "existing", "old", t1)
+	opt := vfscommon.Opt
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.WriteBack = fs.Duration(time.Hour)
+
+	checkRemote := func(name, want string) {
+		t.Helper()
+		o, err := r.Fremote.NewObject(ctx, name)
+		require.NoError(t, err)
+		got, err := operations.ReadFile(ctx, o)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got))
+	}
+
+	// Shut the VFS down with the uploads pending
+	vfs := New(ctx, r.Fremote, &opt)
+	for _, name := range []string{"existing", "new", "removed"} {
+		require.NoError(t, vfs.WriteFile(name, []byte("contents"), 0600))
+	}
+	vfs.Shutdown()
+	checkRemote("existing", "old")
+
+	opt.WriteBack = writeBackDelay
+	vfs = New(ctx, r.Fremote, &opt)
+	defer cleanupVFS(t, vfs)
+
+	// Read the directory before the uploads have finished
+	_, err := vfs.ReadDir("/")
+	require.NoError(t, err)
+	vfs.WaitForWriters(waitForWritersDelay)
+
+	for _, name := range []string{"existing", "new"} {
+		checkRemote(name, "contents")
+		got, err := vfs.ReadFile(name)
+		require.NoError(t, err)
+		assert.Equal(t, "contents", string(got), name)
+
+		fd, err := vfs.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0600)
+		require.NoError(t, err)
+		_, err = fd.WriteString(" appended")
+		require.NoError(t, err)
+		require.NoError(t, fd.Close())
+		vfs.WaitForWriters(waitForWritersDelay)
+		checkRemote(name, "contents appended")
+	}
+
+	checkRemote("removed", "contents")
+	require.NoError(t, vfs.Remove("removed"))
+	_, err = r.Fremote.NewObject(ctx, "removed")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 }
 
 func TestVFSOpenFile(t *testing.T) {
