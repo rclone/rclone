@@ -253,6 +253,16 @@ func isVerbose() bool {
 // TestMain drives the tests
 func TestMain(m *testing.M) {
 	bisync.LogTZ = time.UTC
+	ci := fs.GetConfig(context.TODO())
+	ciSave := *ci
+	defer func() {
+		*ci = ciSave
+	}()
+	// need to set context.TODO() here as we cannot pass a ctx to fs.LogLevelPrintf
+	ci.LogLevel = fs.LogLevelInfo
+	if *argDebug {
+		ci.LogLevel = fs.LogLevelDebug
+	}
 	fstest.Initialise()
 	fstest.TestMain(m)
 }
@@ -1320,12 +1330,6 @@ func (b *bisyncTest) runBisync(ctx context.Context, args []string) (err error) {
 	jamDirTimes(fs2)
 
 	output := bilib.CaptureOutput(func() {
-		ci := fs.GetConfig(context.TODO())
-		ciSave := ci.LogLevel
-		ci.LogLevel = fs.LogLevelInfo
-		defer func() {
-			ci.LogLevel = ciSave
-		}()
 		err = bisync.Bisync(octx, fs1, fs2, opt)
 	})
 
