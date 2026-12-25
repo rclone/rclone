@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -190,15 +191,22 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 	o.writebackMu.Lock()
 	defer o.writebackMu.Unlock()
 
-	// FIXME what if correct object is already in o.co
-
 	newObj, err := o.Object.Writeback(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if newObj != nil {
 		o.Object = newObj
-		o.co = append(o.co, newObj) // FIXME should this append or overwrite or update?
+		// The search policy may have picked another upstream over an existing
+		// cached copy. Keep just one candidate for the writeback upstream.
+		i := slices.IndexFunc(o.co, func(e upstream.Entry) bool {
+			return e.UpstreamFs() == newObj.UpstreamFs()
+		})
+		if i >= 0 {
+			o.co[i] = newObj
+		} else {
+			o.co = append(o.co, newObj)
+		}
 	}
 	return o.Object.Object.Open(ctx, options...)
 }
