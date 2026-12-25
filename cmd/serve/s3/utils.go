@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -338,6 +339,15 @@ func removeEmptyTree(dir string, VFS *vfs.VFS) error {
 	return remove(dir)
 }
 
+// minAccessKeyLen is the length of the shortest access key gofakes3
+// accepts in a request.
+const minAccessKeyLen = 3
+
+// authlistResolver parses a list of "accessKey,secretKey" pairs into a
+// map of access key to secret key.
+//
+// It returns an error for a pair which can't authenticate a request or
+// which has no secret.
 func authlistResolver(list []string) (map[string]string, error) {
 	authList := make(map[string]string)
 	for _, v := range list {
@@ -345,7 +355,14 @@ func authlistResolver(list []string) (map[string]string, error) {
 		if len(parts) != 2 {
 			return nil, errors.New("invalid auth pair: expecting a single comma")
 		}
-		authList[parts[0]] = parts[1]
+		accessKey, secretKey := parts[0], parts[1]
+		if len(accessKey) < minAccessKeyLen {
+			return nil, fmt.Errorf("invalid auth pair: access key must be at least %d characters", minAccessKeyLen)
+		}
+		if secretKey == "" {
+			return nil, errors.New("invalid auth pair: secret key must not be empty")
+		}
+		authList[accessKey] = secretKey
 	}
 	return authList, nil
 }
