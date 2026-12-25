@@ -250,6 +250,39 @@ Set this if using
 `,
 			Sensitive: true,
 		}, {
+			Name: "client_certificate_path",
+			Help: `Path to a PEM file containing the registered certificate.
+
+Include the matching unencrypted RSA private key unless using a platform key.
+For application access, set client_credentials, tenant and client_id
+and leave client_secret blank.`,
+			IsPath:   true,
+			Advanced: true,
+		}, {
+			Name: "client_certificate_key",
+			Help: `Select an existing RSA signing key for app-only certificate authentication.
+
+Use linux-tpm:0x81000001 for a persistent Linux TPM handle,
+windows-tpm:user:NAME or windows-tpm:machine:NAME for a Windows TPM
+key in the Microsoft Platform Crypto Provider, or macos-keychain:LABEL
+for a macOS Keychain key. Supply only the matching public certificate
+in client_certificate_path. Leave blank for a combined PEM file.`,
+			Advanced:  true,
+			Sensitive: true,
+		}, {
+			Name: "client_certificate_tpm",
+			Help: `Sign with a dedicated TPM 2.0 RSA key on Linux.
+
+Use an unrestricted signing-only key with empty authorization and noDA.
+Restrict access to /dev/tpmrm0. Set client_certificate_tpm_handle and
+supply only the public certificate in client_certificate_path.`,
+			Default:  false,
+			Advanced: true,
+		}, {
+			Name:     "client_certificate_tpm_handle",
+			Help:     "Persistent handle of the TPM signing key, for example 0x81000001. Requires client_certificate_tpm.",
+			Advanced: true,
+		}, {
 			Name: "disable_site_permission",
 			Help: `Disable the request for Sites.Read.All permission.
 
@@ -654,7 +687,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, conf fs.Config
 	_, graphURL := getRegionURL(m)
 
 	// Check to see if this is the start of the state machine execution
-	if conf.State == "" {
+	if conf.State == "" && !opt.useClientCertificate() {
 		conf, err := makeOauthConfig(ctx, opt)
 		if err != nil {
 			return nil, err
@@ -664,7 +697,27 @@ func Config(ctx context.Context, name string, m configmap.Mapper, conf fs.Config
 		})
 	}
 
-	oAuthClient, _, err := oauthutil.NewClient(ctx, name, m, oauthConfig)
+	var oAuthClient *http.Client
+	if opt.useClientCertificate() {
+		oAuthClient, err = newCertificateClient(certificateBaseClient(ctx), m, opt)
+		// App-only access has no /me and may be limited to a single site.
+		switch conf.State {
+		case "":
+			conf.State = "driveid"
+			if opt.DriveID != "" {
+				conf.State, conf.Result = "driveid_final", opt.DriveID
+			}
+		case "choose_type":
+			conf.State = "driveid"
+		case "driveid_end":
+			if conf.Result == "" {
+				return nil, errors.New("client_certificate_path requires a drive_id")
+			}
+			conf.State = "driveid_final"
+		}
+	} else {
+		oAuthClient, _, err = oauthutil.NewClient(ctx, name, m, oauthConfig)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to configure OneDrive: %w", err)
 	}
@@ -798,13 +851,26 @@ Examples:
 		var rootItem api.Item
 		_, err = srv.CallJSON(ctx, &opts, nil, &rootItem)
 		if err != nil {
+			if opt.useClientCertificate() && fs.GetConfig(ctx).AutoConfirm {
+				return nil, fmt.Errorf("failed to query root for drive %q: %w", finalDriveID, err)
+			}
 			return fs.ConfigError("choose_type", fmt.Sprintf("Failed to query root for drive %q: %v", finalDriveID, err))
 		}
 
+		var driveType string
+		if rootItem.ParentReference != nil {
+			driveType = rootItem.ParentReference.DriveType
+		}
+		if driveType == "" && finalDriveID == opt.DriveID {
+			driveType = opt.DriveType
+		}
+		if driveType == "" {
+			return nil, errors.New("drive root did not include a drive type, please set drive_type")
+		}
 		m.Set(configDriveID, finalDriveID)
-		m.Set(configDriveType, rootItem.ParentReference.DriveType)
+		m.Set(configDriveType, driveType)
 
-		return fs.ConfigConfirm("driveid_final_end", true, "config_drive_ok", fmt.Sprintf("Drive OK?\n\nFound drive %q of type %q\nURL: %s\n", rootItem.Name, rootItem.ParentReference.DriveType, rootItem.WebURL))
+		return fs.ConfigConfirm("driveid_final_end", true, "config_drive_ok", fmt.Sprintf("Drive OK?\n\nFound drive %q of type %q\nURL: %s\n", rootItem.Name, driveType, rootItem.WebURL))
 	case "driveid_final_end":
 		if conf.Result == "true" {
 			return nil, nil
@@ -826,6 +892,10 @@ type Options struct {
 	RootFolderID            string               `config:"root_folder_id"`
 	DisableSitePermission   bool                 `config:"disable_site_permission"`
 	ClientCredentials       bool                 `config:"client_credentials"`
+	ClientCertificatePath   string               `config:"client_certificate_path"`
+	ClientCertificateKey    string               `config:"client_certificate_key"`
+	ClientCertificateTPM    bool                 `config:"client_certificate_tpm"`
+	TPMKeyHandle            string               `config:"client_certificate_tpm_handle"`
 	AccessScopes            fs.SpaceSepList      `config:"access_scopes"`
 	Tenant                  string               `config:"tenant"`
 	ExposeOneNoteFiles      bool                 `config:"expose_onenote_files"`
@@ -864,8 +934,9 @@ type Fs struct {
 
 // sharePointClients holds the clients authenticated for SharePoint hosts
 type sharePointClients struct {
-	mu    sync.Mutex
-	hosts map[string]sharePointAuth
+	certificateClient *rest.Client // one transport selects the token for each host
+	mu                sync.Mutex
+	hosts             map[string]sharePointAuth
 }
 
 // sharePointAuth is a client authenticated for a SharePoint host
@@ -1150,10 +1221,17 @@ func (f *Fs) apiHost() string {
 // authenticated.
 func (f *Fs) urlAuthFor(rawURL string) urlAuth {
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || u.Query().Has("tempauth") {
+	if err != nil {
 		return urlAuthNone
 	}
-	if apiHost := f.apiHost(); apiHost != "" && strings.EqualFold(u.Host, apiHost) {
+	return urlAuthForHost(u, f.apiHost())
+}
+
+func urlAuthForHost(u *url.URL, apiHost string) urlAuth {
+	if u.Scheme != "https" || u.Query().Has("tempauth") {
+		return urlAuthNone
+	}
+	if apiHost != "" && strings.EqualFold(u.Host, apiHost) {
 		return urlAuthAPI
 	}
 	if isSharePointHost(u.Hostname()) {
@@ -1192,6 +1270,9 @@ func (f *Fs) clientForURL(ctx context.Context, rawURL string) (*rest.Client, err
 	case urlAuthAPI:
 		return f.srv, nil
 	case urlAuthSharePoint:
+		if f.sharePoint != nil && f.sharePoint.certificateClient != nil {
+			return f.sharePoint.certificateClient, nil
+		}
 		u, _ := url.Parse(rawURL)
 		return f.sharePointClient(ctx, u.Host)
 	}
@@ -1293,14 +1374,20 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		rootURL = tenantAPIEndpoint(opt.TenantURL, opt.TenantAPIVersion) + "/drives/" + opt.DriveID
 	}
 
-	oauthConfig, err := makeOauthConfig(ctx, opt)
-	if err != nil {
-		return nil, err
+	var client, oAuthClient *http.Client
+	var ts *oauthutil.TokenSource
+	if opt.useClientCertificate() {
+		client = certificateBaseClient(ctx)
+		oAuthClient, err = newCertificateClient(client, m, opt)
+	} else {
+		oauthConfig, configErr := makeOauthConfig(ctx, opt)
+		if configErr != nil {
+			return nil, configErr
+		}
+		client = fshttp.NewClient(ctx)
+		oAuthClient, ts, err = oauthutil.NewClientWithBaseClient(ctx, name, m, oauthConfig, client)
 	}
-
-	client := fshttp.NewClient(ctx)
 	root = parsePath(root)
-	oAuthClient, ts, err := oauthutil.NewClientWithBaseClient(ctx, name, m, oauthConfig, client)
 	if err != nil {
 		return nil, fmt.Errorf("failed to configure OneDrive: %w", err)
 	}
@@ -1352,11 +1439,16 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		f.features.ChangeNotify = nil
 	}
 
-	// Renew the token in the background
-	f.tokenRenewer = oauthutil.NewRenew(f.String(), ts, func() error {
-		_, _, err := f.readMetaDataForPath(ctx, "")
-		return err
-	})
+	if ts != nil {
+		f.tokenRenewer = oauthutil.NewRenew(f.String(), ts, func() error {
+			_, _, err := f.readMetaDataForPath(ctx, "")
+			return err
+		})
+	} else {
+		sharePointClient := *oAuthClient
+		sharePointClient.CheckRedirect = checkSharePointRedirect
+		f.sharePoint.certificateClient = rest.NewClient(&sharePointClient)
+	}
 
 	// Get rootID
 	rootID := opt.RootFolderID
