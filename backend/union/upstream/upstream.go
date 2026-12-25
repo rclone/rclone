@@ -382,10 +382,7 @@ func (o *Object) Writeback(ctx context.Context) (*Object, error) {
 		fs.Errorf(o, "nil Object returned from operations.Copy")
 		return nil, nil
 	}
-	return &Object{
-		Object: newObj,
-		f:      o.f,
-	}, err
+	return o.f.writebackFs.WrapObject(newObj), nil
 }
 
 // About gets quota information from the Fs
