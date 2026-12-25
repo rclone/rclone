@@ -205,11 +205,10 @@ Here are [some hints](https://github.com/rclone/rclone/blob/bc23bf11db1c78c6ebbf
 
 ### Using OAuth Client Credential flow
 
-OAuth Client Credential flow will allow rclone to use permissions
-directly associated with the Azure AD Enterprise application, rather
-that adopting the context of an Azure AD user account.
-
-This flow can be enabled by following the steps below:
+The client credentials flow uses the application's permissions without
+signing in a user. For SharePoint Online, you can authenticate with
+[a certificate](#using-a-client-certificate). To use a client secret,
+follow these steps.
 
 1. Create the Enterprise App registration in the Azure AD portal and obtain a
    Client ID and Client Secret as described above.
@@ -227,7 +226,7 @@ correct drive ID type it in manually with the "driveid" option.
 
 To back up any user's data using this flow, grant your Azure AD
 application the necessary Microsoft Graph *Application permissions*
-(such as `Files.Read.All`, `Sites.Read.All` and/or `Sites.Selected`).
+(such as `Files.Read.All` or `Sites.Read.All`).
 With these permissions, rclone can access drives across the tenant,
 but it needs to know *which user or drive* you want. Supply a specific
 `drive_id` corresponding to that user's OneDrive, or a SharePoint site
@@ -240,6 +239,57 @@ credentials.
 **NOTE** Assigning permissions directly to the application means that
 anyone with the *Client ID* and *Client Secret* can access your
 OneDrive files. Take care to safeguard these credentials.
+
+#### Using a client certificate
+
+For unattended access to a SharePoint document library, register the
+[public certificate](https://learn.microsoft.com/en-us/entra/identity-platform/certificate-credentials)
+with your Microsoft Entra application. Put the certificate and matching
+unencrypted RSA private key (PKCS#1 or PKCS#8) in one PEM file. Restrict
+read access to the account running rclone. Encrypted PEM keys and
+password-protected PFX files are unsupported.
+
+For a read-only copy through Microsoft Graph, the application can use
+[`Sites.Selected`](https://learn.microsoft.com/en-us/graph/permissions-selected-overview)
+with admin consent and an explicit `read` grant for the target site.
+The grant covers the whole site. The drive ID selects a document library
+within that site. You can use its ID directly without site search or
+tenant-wide file permissions.
+
+```ini
+[spcert]
+type = onedrive
+region = global
+tenant = <tenant-id>
+client_id = <application-client-id>
+client_credentials = true
+client_certificate_path = /etc/rclone/spcert.pem
+drive_id = <library-drive-id>
+drive_type = documentLibrary
+```
+
+In `rclone config`, leave the client secret blank and set
+`client_credentials` and `client_certificate_path` in the advanced options.
+Enter the drive ID when prompted. Leave `tenant_url` unset.
+The global `--client-cert` and `--client-key` options configure mutual TLS
+and are unrelated to application authentication.
+
+```sh
+rclone lsd spcert:
+rclone copy spcert:Testdaten /srv/backup/Testdaten
+```
+
+Rclone ignores stored user tokens in this mode. The Azure SDK obtains
+and renews tokens in memory for the regional Graph endpoint and each
+SharePoint host separately. Rclone disables HTTP dumps for this remote
+to protect the signed assertions and tokens. Restart long-running
+commands after replacing the certificate file.
+
+When an operation makes an authenticated request directly to SharePoint,
+the application also needs [SharePoint `Sites.Selected`](https://devblogs.microsoft.com/microsoft365dev/updates-on-controlling-app-specific-access-on-specific-sharepoint-sites-sites-selected/)
+with admin consent for that API. The same site grant applies to both
+APIs. Graph-only requests and pre-authenticated downloads do not need
+this additional permission. See [pre-authenticated URLs](#pre-authenticated-urls).
 
 ### Non-admin access to Business OneDrive
 
@@ -1263,9 +1313,10 @@ this case rclone uploads files smaller than 250 MiB in a single
 request instead and copies files by downloading and uploading them,
 but bigger files can't be uploaded and downloads may fail.
 
-SharePoint does not accept tokens from the client credentials flow
-which were got with a client secret, so this affects
-`client_credentials` users.
+SharePoint does not accept app-only tokens obtained with a client secret.
+For `client_credentials` remotes that need direct SharePoint access, use
+[a client certificate](#using-a-client-certificate) with the appropriate
+SharePoint application permissions.
 
 ### Excessive throttling or blocked on SharePoint
 
