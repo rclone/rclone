@@ -77,19 +77,6 @@ func (f *Fs) String() string {
 	return fmt.Sprintf("FileLu root '%s'", f.root)
 }
 
-// isFileCode checks if a string looks like a file code
-func isFileCode(s string) bool {
-	if len(s) != 12 {
-		return false
-	}
-	for _, c := range s {
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-			return false
-		}
-	}
-	return true
-}
-
 func shouldRetry(err error) bool {
 	return fserrors.ShouldRetry(err)
 }
