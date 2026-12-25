@@ -71,6 +71,7 @@ type Item struct {
 	beingReset      bool                     // cache cleaner is resetting the cache file, access not allowed
 	graceTimer      *time.Timer              // timer for delayed close after grace period
 	closing         chan struct{}            // non-nil while a grace-period close is tearing the handle down, closed when done
+	renameSeq       uint64                   // incremented by each rename, protected by mu
 }
 
 // Info is persisted to backing store
@@ -635,6 +636,10 @@ func unlockMutexForCall(mu *sync.Mutex, f func()) {
 	f()
 }
 
+// maxStoreRenameRetries is how many times _store tries the upload
+// again when the item is renamed while it is being uploaded.
+const maxStoreRenameRetries = 3
+
 // Store stores the local cache file to the remote object, returning
 // the new remote object. objOld is the old object if known.
 //
@@ -642,18 +647,36 @@ func unlockMutexForCall(mu *sync.Mutex, f func()) {
 func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	// defer log.Trace(item.name, "item=%p", item)("err=%v", &err)
 
-	// Transfer the temp file to the remote
-	cacheObj, err := item.c.fcache.NewObject(ctx, item.name)
-	if err != nil && err != fs.ErrorObjectNotFound {
-		return fmt.Errorf("vfs cache: failed to find cache file: %w", err)
-	}
+	for attempt := 1; ; attempt++ {
+		// Transfer the temp file to the remote
+		cacheObj, err := item.c.fcache.NewObject(ctx, item.name)
+		if err != nil && err != fs.ErrorObjectNotFound {
+			return fmt.Errorf("vfs cache: failed to find cache file: %w", err)
+		}
 
-	// Object has disappeared if cacheObj == nil
-	if cacheObj != nil {
-		o, name := item.o, item.name
+		// Object has disappeared if cacheObj == nil
+		if cacheObj == nil {
+			break
+		}
+		o, name, seq := item.o, item.name, item.renameSeq
 		unlockMutexForCall(&item.mu, func() {
 			o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
 		})
+		if item.renameSeq != seq {
+			// Renamed during the upload so the upload is under the
+			// old name. Remove it and try again under the new name.
+			if err == nil && o != nil && name != item.name {
+				unlockMutexForCall(&item.mu, func() {
+					if rmErr := o.Remove(ctx); rmErr != nil {
+						fs.Errorf(name, "vfs cache: failed to remove stale upload after rename: %v", rmErr)
+					}
+				})
+			}
+			if attempt >= maxStoreRenameRetries {
+				return fmt.Errorf("vfs cache: %q renamed during upload %d times, giving up", name, attempt)
+			}
+			continue
+		}
 		if err != nil {
 			if errors.Is(err, fs.ErrorCantUploadEmptyFiles) {
 				fs.Errorf(name, "Writeback failed: %v", err)
@@ -663,6 +686,7 @@ func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 		}
 		item.o = o
 		item._updateFingerprint()
+		break
 	}
 
 	// Write the object back to the VFS layer before we mark it as
@@ -1574,6 +1598,7 @@ func (item *Item) rename(name string, newName string, newObj fs.Object) (err err
 	// Set internal state
 	item.name = newName
 	item.o = newObj
+	item.renameSeq++
 	item._updateFingerprint()
 
 	// Rename cache file if it exists
