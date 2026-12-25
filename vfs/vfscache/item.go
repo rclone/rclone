@@ -871,21 +871,20 @@ func (item *Item) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// close the file to execute the writeback if needed
-	err = item.Close(nil)
-	if err != nil {
-		return err
-	}
-	// put the file into the directory listings
+	// put the file into the directory listings before starting the
+	// writeback so that storeFn can find it
 	size, err := item._getSize()
 	if err != nil {
-		return fmt.Errorf("reload: failed to read size: %w", err)
+		err = fmt.Errorf("reload: failed to read size: %w", err)
+	} else if err = item.c.AddVirtual(item.name, size, false); err != nil {
+		err = fmt.Errorf("reload: failed to add virtual dir entry: %w", err)
 	}
-	err = item.c.AddVirtual(item.name, size, false)
-	if err != nil {
-		return fmt.Errorf("reload: failed to add virtual dir entry: %w", err)
+	// close the file to execute the writeback if needed
+	closeErr := item.Close(item.c.storeFn)
+	if closeErr != nil {
+		return closeErr
 	}
-	return nil
+	return err
 }
 
 // check the fingerprint of an object and update the item or delete

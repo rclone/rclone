@@ -375,7 +375,7 @@ func (vfs *VFS) SetCacheMode(cacheMode vfscommon.CacheMode) {
 	vfs.cache = nil
 	if cacheMode > vfscommon.CacheModeOff {
 		ctx, cancel := context.WithCancel(vfs.ctx)
-		cache, err := vfscache.New(ctx, vfs.f, &vfs.Opt, vfs.AddVirtual)
+		cache, err := vfscache.New(ctx, vfs.f, &vfs.Opt, vfs.AddVirtual, vfs.setObject)
 		if err != nil {
 			fs.Errorf(nil, "Failed to create vfs cache - disabling: %v", err)
 			vfs.Opt.CacheMode = vfscommon.CacheModeOff
@@ -928,6 +928,18 @@ func (vfs *VFS) WriteFile(name string, data []byte, perm os.FileMode) (err error
 	defer fs.CheckClose(fh, &err)
 	_, err = fh.Write(data)
 	return err
+}
+
+// setObject updates the File which o was uploaded from, if it is in the
+// directory cache.
+func (vfs *VFS) setObject(o fs.Object) {
+	remote := o.Remote()
+	if vfs.Opt.Links {
+		remote = strings.TrimSuffix(remote, fs.LinkSuffix)
+	}
+	if file, ok := vfs.root.cachedNode(remote).(*File); ok {
+		file.setObject(o)
+	}
 }
 
 // AddVirtual adds the object (file or dir) to the directory cache
