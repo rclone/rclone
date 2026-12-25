@@ -251,12 +251,25 @@ Set this if using
 			Sensitive: true,
 		}, {
 			Name: "client_certificate_path",
-			Help: `Path to a PEM file containing a certificate and its unencrypted RSA private key.
+			Help: `Path to a PEM file containing the registered certificate.
 
+Include the matching unencrypted RSA private key unless signing with a TPM.
 For application access, set client_credentials, tenant and client_id
-and leave client_secret blank. The certificate must be registered with
-the Microsoft Entra application.`,
+and leave client_secret blank.`,
 			IsPath:   true,
+			Advanced: true,
+		}, {
+			Name: "client_certificate_tpm",
+			Help: `Sign with a dedicated TPM 2.0 RSA key on Linux.
+
+Use an unrestricted signing-only key with empty authorization and noDA.
+Restrict access to /dev/tpmrm0. Set client_certificate_tpm_handle and
+supply only the public certificate in client_certificate_path.`,
+			Default:  false,
+			Advanced: true,
+		}, {
+			Name:     "client_certificate_tpm_handle",
+			Help:     "Persistent handle of the TPM signing key, for example 0x81000001. Requires client_certificate_tpm.",
 			Advanced: true,
 		}, {
 			Name: "disable_site_permission",
@@ -663,7 +676,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, conf fs.Config
 	_, graphURL := getRegionURL(m)
 
 	// Check to see if this is the start of the state machine execution
-	if conf.State == "" && opt.ClientCertificatePath == "" {
+	if conf.State == "" && !opt.useClientCertificate() {
 		conf, err := makeOauthConfig(ctx, opt)
 		if err != nil {
 			return nil, err
@@ -674,7 +687,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, conf fs.Config
 	}
 
 	var oAuthClient *http.Client
-	if opt.ClientCertificatePath != "" {
+	if opt.useClientCertificate() {
 		oAuthClient, err = newCertificateClient(certificateBaseClient(ctx), m, opt)
 		// App-only access has no /me and may be limited to a single site.
 		switch conf.State {
@@ -827,7 +840,7 @@ Examples:
 		var rootItem api.Item
 		_, err = srv.CallJSON(ctx, &opts, nil, &rootItem)
 		if err != nil {
-			if opt.ClientCertificatePath != "" && fs.GetConfig(ctx).AutoConfirm {
+			if opt.useClientCertificate() && fs.GetConfig(ctx).AutoConfirm {
 				return nil, fmt.Errorf("failed to query root for drive %q: %w", finalDriveID, err)
 			}
 			return fs.ConfigError("choose_type", fmt.Sprintf("Failed to query root for drive %q: %v", finalDriveID, err))
@@ -869,6 +882,8 @@ type Options struct {
 	DisableSitePermission   bool                 `config:"disable_site_permission"`
 	ClientCredentials       bool                 `config:"client_credentials"`
 	ClientCertificatePath   string               `config:"client_certificate_path"`
+	ClientCertificateTPM    bool                 `config:"client_certificate_tpm"`
+	TPMKeyHandle            string               `config:"client_certificate_tpm_handle"`
 	AccessScopes            fs.SpaceSepList      `config:"access_scopes"`
 	Tenant                  string               `config:"tenant"`
 	ExposeOneNoteFiles      bool                 `config:"expose_onenote_files"`
@@ -1349,7 +1364,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 
 	var client, oAuthClient *http.Client
 	var ts *oauthutil.TokenSource
-	if opt.ClientCertificatePath != "" {
+	if opt.useClientCertificate() {
 		client = certificateBaseClient(ctx)
 		oAuthClient, err = newCertificateClient(client, m, opt)
 	} else {

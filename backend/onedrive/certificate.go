@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/rclone/rclone/fs"
@@ -21,8 +22,13 @@ import (
 // certificateTransport shares the SDK's in-memory token cache across resources.
 type certificateTransport struct {
 	base      http.RoundTripper
-	cred      *azidentity.ClientCertificateCredential
+	cred      azcore.TokenCredential
 	graphHost string
+}
+
+// Treat incomplete TPM settings as certificate errors before considering user OAuth.
+func (opt *Options) useClientCertificate() bool {
+	return opt.ClientCertificatePath != "" || opt.ClientCertificateTPM || opt.TPMKeyHandle != ""
 }
 
 // certificateBaseClient keeps assertions, token responses and pre-authenticated
@@ -39,6 +45,10 @@ func newCertificateClient(base *http.Client, m configmap.Getter, opt *Options) (
 	switch {
 	case !opt.ClientCredentials:
 		return nil, errors.New("client_certificate_path requires client_credentials = true")
+	case opt.ClientCertificatePath == "":
+		return nil, errors.New("TPM authentication requires client_certificate_path")
+	case !opt.ClientCertificateTPM && opt.TPMKeyHandle != "":
+		return nil, errors.New("client_certificate_tpm_handle requires client_certificate_tpm = true")
 	case strings.TrimSpace(opt.Tenant) == "":
 		return nil, errors.New("client_certificate_path requires tenant")
 	case strings.TrimSpace(clientID) == "":
@@ -55,15 +65,21 @@ func newCertificateClient(base *http.Client, m configmap.Getter, opt *Options) (
 	if err != nil {
 		return nil, fmt.Errorf("failed to read client certificate: %w", err)
 	}
-	certs, key, err := azidentity.ParseCertificates(data, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse client certificate: %w", err)
-	}
-	var options azidentity.ClientCertificateCredentialOptions
+	var options azcore.ClientOptions
 	options.Cloud.ActiveDirectoryAuthorityHost = authEndpoint[opt.Region]
 	// Never replay a signed assertion on a redirect.
 	options.Transport = rest.ClientWithNoRedirects(base)
-	cred, err := azidentity.NewClientCertificateCredential(opt.Tenant, clientID, certs, key, &options)
+	var cred azcore.TokenCredential
+	if opt.ClientCertificateTPM {
+		cred, err = newTPMCredential(data, opt, clientID, options)
+	} else {
+		certs, key, parseErr := azidentity.ParseCertificates(data, nil)
+		if parseErr != nil {
+			return nil, fmt.Errorf("failed to parse client certificate: %w", parseErr)
+		}
+		cred, err = azidentity.NewClientCertificateCredential(opt.Tenant, clientID, certs, key,
+			&azidentity.ClientCertificateCredentialOptions{ClientOptions: options})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("invalid client certificate credentials: %w", err)
 	}
@@ -96,7 +112,11 @@ func (t *certificateTransport) RoundTrip(req *http.Request) (*http.Response, err
 		case errors.As(err, &failed) && failed.RawResponse != nil:
 			err = fmt.Errorf("Entra ID returned HTTP %d", failed.RawResponse.StatusCode)
 		default:
-			err = errors.New("Entra ID token request failed, check connectivity and application credentials")
+			if _, ok := t.cred.(*azidentity.ClientAssertionCredential); ok {
+				err = errors.New("Entra ID token request failed, check connectivity, TPM authorization and PS256 support")
+			} else {
+				err = errors.New("Entra ID token request failed, check connectivity and application credentials")
+			}
 		}
 		if auth == urlAuthSharePoint {
 			return nil, fmt.Errorf("%w: failed to get a SharePoint token: %w", errPreauthRetired, err)

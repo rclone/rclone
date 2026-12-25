@@ -244,7 +244,7 @@ OneDrive files. Take care to safeguard these credentials.
 
 For unattended access to a SharePoint document library, register the
 [public certificate](https://learn.microsoft.com/en-us/entra/identity-platform/certificate-credentials)
-with your Microsoft Entra application. Put the certificate and matching
+with your Microsoft Entra application. For a file-based key, put the certificate and matching
 unencrypted RSA private key (PKCS#1 or PKCS#8) in one PEM file. Restrict
 read access to the account running rclone. Encrypted PEM keys and
 password-protected PFX files are unsupported.
@@ -290,6 +290,35 @@ the application also needs [SharePoint `Sites.Selected`](https://devblogs.micros
 with admin consent for that API. The same site grant applies to both
 APIs. Graph-only requests and pre-authenticated downloads do not need
 this additional permission. See [pre-authenticated URLs](#pre-authenticated-urls).
+
+#### Signing with a TPM 2.0 key on Linux
+
+To keep the private key in a TPM, register its public certificate in
+Entra and use these settings in the certificate remote above.
+
+```ini
+client_certificate_path = /etc/rclone/public.pem
+client_certificate_tpm = true
+client_certificate_tpm_handle = 0x81000001
+```
+
+The PEM file must contain only the matching public X.509 certificate.
+Replace the example handle with the persistent handle of a dedicated
+signing key created on that machine. Rclone uses the existing key at
+`/dev/tpmrm0` and verifies each signature locally before sending it to
+Entra. It does not create, replace or evict TPM objects.
+
+Use an unrestricted, signing-only RSA key of at least 2048 bits with
+`fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `userWithAuth`,
+`sign` and `noDA`. The key must support RSA-PSS with SHA-256 and a
+32-byte salt. This mode uses empty key authorization. It rejects keys
+subject to dictionary attack protection to avoid triggering TPM lockout.
+PINs and policy sessions are unsupported.
+
+**Restrict access to the TPM device.** Any process with access to the
+device can use this key to sign. Use a separate key per client and
+register a replacement certificate before retiring a device. Software
+TPMs are useful for testing but their state can be copied.
 
 ### Non-admin access to Business OneDrive
 

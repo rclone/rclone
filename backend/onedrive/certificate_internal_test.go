@@ -65,6 +65,8 @@ func testCertificate(t *testing.T, mismatch bool) (string, *rsa.PublicKey) {
 // through a local server. The access token identifies its intended host.
 func certificateTestConfig(t *testing.T, region string, handler http.HandlerFunc, token func(http.ResponseWriter, string)) (context.Context, configmap.Simple) {
 	t.Helper()
+	t.Setenv("AZURE_REGIONAL_AUTHORITY_NAME", "")
+	t.Setenv("MSAL_FORCE_REGION", "")
 	path, publicKey := testCertificate(t, false)
 	m := certificateConfig(path)
 	m["region"] = region
@@ -180,6 +182,37 @@ func TestCertificateConfigErrors(t *testing.T) {
 	} {
 		t.Run(tc.option, func(t *testing.T) {
 			m := certificateConfig(path)
+			m[tc.option] = tc.value
+			m["root_folder_id"] = "root"
+			m["token"] = `{"access_token":"stored","expiry":"2099-01-01T00:00:00Z"}`
+			_, err := Config(t.Context(), "test", m, fs.ConfigIn{})
+			assert.ErrorContains(t, err, tc.want)
+			f, err := NewFs(t.Context(), "test", "", m)
+			if f != nil {
+				require.NoError(t, f.(*Fs).Shutdown(t.Context()))
+			}
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestCertificateTPMConfigErrors(t *testing.T) {
+	path, _ := testCertificate(t, false)
+	for _, tc := range []struct{ option, value, want string }{
+		{"client_certificate_path", "", "client_certificate_path"},
+		{"client_certificate_tpm", "false", "client_certificate_tpm"},
+		{"client_certificate_tpm_handle", "", "client_certificate_tpm_handle"},
+		{"client_certificate_tpm_handle", "0x40000001", "persistent"},
+		{"client_certificate_tpm_handle", "0x181000001", "persistent"},
+		{"client_certificate_tpm_handle", "invalid", "persistent"},
+		{"client_secret", "forbidden", "client_secret"},
+		{"client_credentials", "false", "client_credentials"},
+		{"client_certificate_path", path, "public certificate"},
+	} {
+		t.Run(tc.option, func(t *testing.T) {
+			m := certificateConfig(path)
+			m["client_certificate_tpm"] = "true"
+			m["client_certificate_tpm_handle"] = "0x81000001"
 			m[tc.option] = tc.value
 			m["root_folder_id"] = "root"
 			m["token"] = `{"access_token":"stored","expiry":"2099-01-01T00:00:00Z"}`
