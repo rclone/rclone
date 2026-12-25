@@ -1427,15 +1427,14 @@ func rcatSrc(ctx context.Context, fdst fs.Fs, dstFileName string, in io.ReadClos
 		return sums
 	}
 
-	// Read the start of the input and check if it is small enough for direct upload
+	// ReadFull can't distinguish a short file from a source returning io.ErrUnexpectedEOF.
 	buf := make([]byte, ci.StreamingUploadCutoff)
-	fileIsSmall := false
-	if n, err := io.ReadFull(trackingIn, buf); err == io.EOF || err == io.ErrUnexpectedEOF {
-		fileIsSmall = true
-		buf = buf[:n]
-	} else if err != nil {
+	n, err := readers.ReadFill(trackingIn, buf)
+	if err != nil && err != io.EOF {
 		return nil, fmt.Errorf("failed to read upload input: %w", err)
 	}
+	fileIsSmall := n < len(buf)
+	buf = buf[:n]
 
 	// Read the data we have already read in buf and any further unread
 	streamIn = io.MultiReader(bytes.NewReader(buf), trackingIn)
