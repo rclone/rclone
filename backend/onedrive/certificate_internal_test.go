@@ -227,6 +227,38 @@ func TestCertificateTPMConfigErrors(t *testing.T) {
 	}
 }
 
+func TestCertificateKeyConfigErrors(t *testing.T) {
+	path, _ := testCertificate(t, false)
+	for _, tc := range []struct{ option, value, want string }{
+		{"client_certificate_path", "", "client_certificate_path"},
+		{"client_certificate_key", "windows-tpm:service:example", "scope"},
+		{"client_certificate_key", "windows-tpm:user:", "name"},
+		{"client_certificate_key", "macos-keychain: ", "label"},
+		{"client_certificate_key", "linux-tpm:0x40000001", "persistent"},
+		{"client_certificate_key", "unknown:example", "client_certificate_key"},
+		{"client_certificate_tpm", "true", "client_certificate_key"},
+		{"client_certificate_tpm_handle", "0x81000001", "client_certificate_key"},
+		{"client_secret", "conflict", "client_secret"},
+		{"client_credentials", "false", "client_credentials"},
+		{"client_certificate_path", path, "public certificate"},
+	} {
+		t.Run(tc.option, func(t *testing.T) {
+			m := certificateConfig(path)
+			m["client_certificate_key"] = "macos-keychain:example"
+			m[tc.option] = tc.value
+			m["root_folder_id"] = "root"
+			m["token"] = `{"access_token":"stored","expiry":"2099-01-01T00:00:00Z"}`
+			_, err := Config(t.Context(), "test", m, fs.ConfigIn{})
+			assert.ErrorContains(t, err, tc.want)
+			f, err := NewFs(t.Context(), "test", "", m)
+			if f != nil {
+				require.NoError(t, f.(*Fs).Shutdown(t.Context()))
+			}
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
 func TestCertificateCopy(t *testing.T) {
 	const drive = "/v1.0/drives/library"
 	var downloads atomic.Int32

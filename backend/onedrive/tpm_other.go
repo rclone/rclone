@@ -7,6 +7,6 @@ import (
 	"errors"
 )
 
-func newTPMSigner(uint32, *rsa.PublicKey) (tpmSignFunc, error) {
-	return nil, errors.New("client_certificate_tpm requires Linux")
+func newTPMSigner(uint32, *rsa.PublicKey) (certificateSignFunc, error) {
+	return nil, errors.New("linux-tpm requires Linux")
 }

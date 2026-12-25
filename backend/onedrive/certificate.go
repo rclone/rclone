@@ -28,7 +28,7 @@ type certificateTransport struct {
 
 // Treat incomplete TPM settings as certificate errors before considering user OAuth.
 func (opt *Options) useClientCertificate() bool {
-	return opt.ClientCertificatePath != "" || opt.ClientCertificateTPM || opt.TPMKeyHandle != ""
+	return opt.ClientCertificatePath != "" || opt.ClientCertificateKey != "" || opt.ClientCertificateTPM || opt.TPMKeyHandle != ""
 }
 
 // certificateBaseClient keeps assertions, token responses and pre-authenticated
@@ -46,7 +46,9 @@ func newCertificateClient(base *http.Client, m configmap.Getter, opt *Options) (
 	case !opt.ClientCredentials:
 		return nil, errors.New("client_certificate_path requires client_credentials = true")
 	case opt.ClientCertificatePath == "":
-		return nil, errors.New("TPM authentication requires client_certificate_path")
+		return nil, errors.New("platform signing requires client_certificate_path")
+	case opt.ClientCertificateKey != "" && (opt.ClientCertificateTPM || opt.TPMKeyHandle != ""):
+		return nil, errors.New("client_certificate_key cannot be combined with client_certificate_tpm or client_certificate_tpm_handle")
 	case !opt.ClientCertificateTPM && opt.TPMKeyHandle != "":
 		return nil, errors.New("client_certificate_tpm_handle requires client_certificate_tpm = true")
 	case strings.TrimSpace(opt.Tenant) == "":
@@ -70,8 +72,8 @@ func newCertificateClient(base *http.Client, m configmap.Getter, opt *Options) (
 	// Never replay a signed assertion on a redirect.
 	options.Transport = rest.ClientWithNoRedirects(base)
 	var cred azcore.TokenCredential
-	if opt.ClientCertificateTPM {
-		cred, err = newTPMCredential(data, opt, clientID, options)
+	if opt.ClientCertificateKey != "" || opt.ClientCertificateTPM {
+		cred, err = newPlatformCredential(data, opt, clientID, options)
 	} else {
 		certs, key, parseErr := azidentity.ParseCertificates(data, nil)
 		if parseErr != nil {
@@ -113,7 +115,7 @@ func (t *certificateTransport) RoundTrip(req *http.Request) (*http.Response, err
 			err = fmt.Errorf("Entra ID returned HTTP %d", failed.RawResponse.StatusCode)
 		default:
 			if _, ok := t.cred.(*azidentity.ClientAssertionCredential); ok {
-				err = errors.New("Entra ID token request failed, check connectivity, TPM authorization and PS256 support")
+				err = errors.New("Entra ID token request failed, check connectivity, signing key access and PS256 support")
 			} else {
 				err = errors.New("Entra ID token request failed, check connectivity and application credentials")
 			}

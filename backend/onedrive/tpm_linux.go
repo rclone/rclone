@@ -61,7 +61,7 @@ func checkTPMKey(public *tpm2.TPMTPublic, key *rsa.PublicKey) error {
 	return nil
 }
 
-func newTPMSigner(handle uint32, key *rsa.PublicKey) (tpmSignFunc, error) {
+func newTPMSigner(handle uint32, key *rsa.PublicKey) (certificateSignFunc, error) {
 	t, err := openTPM()
 	if err != nil {
 		return nil, fmt.Errorf("failed to open TPM: %w", err)

@@ -291,27 +291,45 @@ with admin consent for that API. The same site grant applies to both
 APIs. Graph-only requests and pre-authenticated downloads do not need
 this additional permission. See [pre-authenticated URLs](#pre-authenticated-urls).
 
-#### Signing with a TPM 2.0 key on Linux
+#### Signing with an operating system key
 
-To keep the private key in a TPM, register its public certificate in
-Entra and use these settings in the certificate remote above.
+To keep the private key outside the PEM file, register the public
+certificate with Entra and set `client_certificate_key` to an existing
+RSA signing key. Choose the setting for the system running rclone.
+
+| Platform | Example value for `client_certificate_key` |
+| --- | --- |
+| Linux TPM 2.0 | `linux-tpm:0x81000001` |
+| Windows TPM, current user | `windows-tpm:user:rclone-backup` |
+| Windows TPM, local machine | `windows-tpm:machine:rclone-backup` |
+| macOS Keychain | `macos-keychain:rclone-backup` |
+
+For example, replace the certificate settings in the remote above
+with the following lines on Linux.
 
 ```ini
 client_certificate_path = /etc/rclone/public.pem
-client_certificate_tpm = true
-client_certificate_tpm_handle = 0x81000001
+client_certificate_key = linux-tpm:0x81000001
 ```
 
 The PEM file must contain only the matching public X.509 certificate.
-Replace the example handle with the persistent handle of a dedicated
-signing key created on that machine. Rclone uses the existing key at
-`/dev/tpmrm0` and verifies each signature locally before sending it to
-Entra. It does not create, replace or evict TPM objects.
+Use an RSA key of at least 2048 bits supporting RSA-PSS with SHA-256
+and a 32-byte salt. Rclone checks each signature locally before
+sending it to Entra. It never creates or removes platform keys.
+A missing key, unsupported platform or invalid signature stops
+authentication. Rclone does not fall back to another credential.
 
-Use an unrestricted, signing-only RSA key of at least 2048 bits with
+##### Linux TPM 2.0
+
+Replace the example handle with the persistent handle of a dedicated
+signing key created on that machine. Rclone uses `/dev/tpmrm0`.
+The alternative settings `client_certificate_tpm = true` and
+`client_certificate_tpm_handle = 0x81000001` select the same key.
+Leave both settings unset when using `client_certificate_key`.
+
+Use an unrestricted, signing-only RSA key with
 `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `userWithAuth`,
-`sign` and `noDA`. The key must support RSA-PSS with SHA-256 and a
-32-byte salt. This mode uses empty key authorization. It rejects keys
+`sign` and `noDA`. This mode uses empty key authorization. It rejects keys
 subject to dictionary attack protection to avoid triggering TPM lockout.
 PINs and policy sessions are unsupported.
 
@@ -319,6 +337,26 @@ PINs and policy sessions are unsupported.
 device can use this key to sign. Use a separate key per client and
 register a replacement certificate before retiring a device. Software
 TPMs are useful for testing but their state can be copied.
+
+##### Windows TPM
+
+Use the CNG key name in the [Microsoft Platform Crypto Provider](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptopenstorageprovider).
+The certificate thumbprint and the display name of the certificate
+are different from the key name. Select `user` for the current
+account's key or `machine` for a machine key accessible to the service
+account. The provider must allow signing without an interactive
+prompt. Rclone requests only the public key and signatures.
+
+##### macOS Keychain
+
+Use the unique label of an RSA private key in the account's Keychain
+search list. The key must be accessible without user interaction.
+A locked keychain or a key requiring approval can prevent unattended
+operation. The macOS implementation checks that it can disable
+interaction for the selected key and fails if this is unavailable.
+
+This mode uses the Keychain. Apple's [Secure Enclave](https://developer.apple.com/documentation/security/protecting-keys-with-the-secure-enclave)
+does not provide the RSA signing operation used for these assertions.
 
 ### Non-admin access to Business OneDrive
 

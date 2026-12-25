@@ -253,11 +253,22 @@ Set this if using
 			Name: "client_certificate_path",
 			Help: `Path to a PEM file containing the registered certificate.
 
-Include the matching unencrypted RSA private key unless signing with a TPM.
+Include the matching unencrypted RSA private key unless using a platform key.
 For application access, set client_credentials, tenant and client_id
 and leave client_secret blank.`,
 			IsPath:   true,
 			Advanced: true,
+		}, {
+			Name: "client_certificate_key",
+			Help: `Select an existing RSA signing key for app-only certificate authentication.
+
+Use linux-tpm:0x81000001 for a persistent Linux TPM handle,
+windows-tpm:user:NAME or windows-tpm:machine:NAME for a Windows TPM
+key in the Microsoft Platform Crypto Provider, or macos-keychain:LABEL
+for a macOS Keychain key. Supply only the matching public certificate
+in client_certificate_path. Leave blank for a combined PEM file.`,
+			Advanced:  true,
+			Sensitive: true,
 		}, {
 			Name: "client_certificate_tpm",
 			Help: `Sign with a dedicated TPM 2.0 RSA key on Linux.
@@ -882,6 +893,7 @@ type Options struct {
 	DisableSitePermission   bool                 `config:"disable_site_permission"`
 	ClientCredentials       bool                 `config:"client_credentials"`
 	ClientCertificatePath   string               `config:"client_certificate_path"`
+	ClientCertificateKey    string               `config:"client_certificate_key"`
 	ClientCertificateTPM    bool                 `config:"client_certificate_tpm"`
 	TPMKeyHandle            string               `config:"client_certificate_tpm_handle"`
 	AccessScopes            fs.SpaceSepList      `config:"access_scopes"`

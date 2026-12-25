@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -20,7 +21,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestTPMAssertion(t *testing.T) {
+func TestCertificateKeySelector(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		os    string
+		want  certificateKey
+	}{
+		{"linux-tpm:0x81000001", "linux", certificateKey{provider: "linux-tpm", handle: 0x81000001}},
+		{"windows-tpm:user:Test", "windows", certificateKey{provider: "windows-tpm", name: "Test"}},
+		{"windows-tpm:machine:App:01", "windows", certificateKey{provider: "windows-tpm", name: "App:01", machine: true}},
+		{"macos-keychain:Test Ü:02", "darwin", certificateKey{provider: "macos-keychain", name: "Test Ü:02"}},
+	} {
+		k, err := parseCertificateKey(tc.value)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, k)
+		if runtime.GOOS != tc.os {
+			_, err = k.signer(&rsa.PublicKey{})
+			assert.ErrorContains(t, err, "requires")
+		}
+	}
+	for _, value := range []string{"", "pem", "linux-tpm:", "linux-tpm:0x82000000",
+		"windows-tpm:system:app", "windows-tpm:machine", "windows-tpm:user:key\x00name",
+		"macos-keychain:", "macos-keychain:bad\nlabel", "windows-tpm:user:  "} {
+		_, err := parseCertificateKey(value)
+		assert.Error(t, err, value)
+	}
+}
+
+func TestCertificateAssertion(t *testing.T) {
 	path, public := testCertificate(t, false)
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -35,7 +63,7 @@ func TestTPMAssertion(t *testing.T) {
 	signer := func(digest []byte) ([]byte, error) {
 		return rsa.SignPSS(rand.Reader, key, crypto.SHA256, digest, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
 	}
-	get := tpmAssertion(clientID, audience, cert.Bytes, public, signer)
+	get := certificateAssertion(clientID, audience, cert.Bytes, public, signer)
 	var seen sync.Map
 	var wg sync.WaitGroup
 	for range 8 {
@@ -70,7 +98,7 @@ func TestTPMAssertion(t *testing.T) {
 	assert.Empty(t, raw)
 	assert.ErrorIs(t, err, context.Canceled)
 
-	for name, sign := range map[string]tpmSignFunc{
+	for name, sign := range map[string]certificateSignFunc{
 		"device error":      func([]byte) ([]byte, error) { return nil, errors.New("unavailable") },
 		"invalid signature": func([]byte) ([]byte, error) { return []byte("invalid"), nil },
 		"wrong salt length": func(digest []byte) ([]byte, error) {
@@ -78,7 +106,7 @@ func TestTPMAssertion(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			raw, err := tpmAssertion(clientID, audience, cert.Bytes, public, sign)(t.Context())
+			raw, err := certificateAssertion(clientID, audience, cert.Bytes, public, sign)(t.Context())
 			assert.Error(t, err)
 			assert.Empty(t, raw)
 		})
