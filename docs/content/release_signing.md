@@ -14,6 +14,30 @@ to verify that the release has not been tampered with before the new
 update is installed. This checks the SHA256 hash and the signature
 with a public key compiled into the rclone binary.
 
+## Verify Docker images
+
+Starting with tagged releases, the multi-platform Docker images are signed
+with [Cosign](https://docs.sigstore.dev/cosign/overview/) using GitHub's
+OpenID Connect identity. The signatures are stored alongside the images
+in Docker Hub and GitHub Container Registry.
+
+Install Cosign, then verify an image by replacing `<version>` with the
+release version:
+
+```console
+cosign verify rclone/rclone:<version> \
+  --certificate-identity-regexp '^https://github.com/rclone/rclone/.github/workflows/build_publish_docker_image.yml@refs/tags/' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+
+cosign verify ghcr.io/rclone/rclone:<version> \
+  --certificate-identity-regexp '^https://github.com/rclone/rclone/.github/workflows/build_publish_docker_image.yml@refs/tags/' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+```
+
+These checks verify that the image digest was signed by the rclone release
+workflow. They complement the PGP signatures used for the downloadable
+binary artefacts; they do not replace them.
+
 ## Release signing key
 
 You may obtain the release signing key from:
