@@ -2445,16 +2445,17 @@ func TestRcatInputFailurePreservesDestination(t *testing.T) {
 		calls++
 		return original(ctx, in, src, opts...)
 	}
-	inputErr := errors.New("source interrupted")
-	for _, name := range []string{"target", "missing"} {
-		_, err = operations.Rcat(ctx, f, name, io.NopCloser(io.MultiReader(strings.NewReader("prefix"), rcatFailedInput{inputErr})), time.Now(), nil)
-		require.ErrorIs(t, err, inputErr)
-		require.Zero(t, calls)
-		b, readErr := os.ReadFile(root + "/target")
-		require.NoError(t, readErr)
-		require.Equal(t, "original", string(b))
-		_, statErr := os.Stat(root + "/missing")
-		require.True(t, os.IsNotExist(statErr))
+	for _, inputErr := range []error{errors.New("source interrupted"), io.ErrUnexpectedEOF} {
+		for _, name := range []string{"target", "missing"} {
+			_, err = operations.Rcat(ctx, f, name, io.NopCloser(io.MultiReader(strings.NewReader("prefix"), rcatFailedInput{inputErr})), time.Now(), nil)
+			require.ErrorIs(t, err, inputErr)
+			require.Zero(t, calls)
+			b, readErr := os.ReadFile(root + "/target")
+			require.NoError(t, readErr)
+			require.Equal(t, "original", string(b))
+			_, statErr := os.Stat(root + "/missing")
+			require.True(t, os.IsNotExist(statErr))
+		}
 	}
 }
 
