@@ -124,6 +124,13 @@ func TestMetadataMapper(t *testing.T) {
 			"key2": "sausage",
 		}, metadata)
 	})
+	t.Run("Directory", func(t *testing.T) {
+		dir := fs.NewDir("folder", now)
+		options := []fs.OpenOption{fs.MetadataOption{"key1": "potato"}}
+		metadata, err := fs.GetMetadataOptions(ctx, f, dir, options)
+		require.NoError(t, err)
+		assert.Equal(t, fs.Metadata{"key0": "cabbage", "key1": "two potato"}, metadata)
+	})
 
 	t.Run("ExecDisable", func(t *testing.T) {
 		gci := fs.GetConfig(context.Background())

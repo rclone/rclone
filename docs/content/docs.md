@@ -2379,7 +2379,7 @@ some context for the `Metadata` which may be important.
 - `DstFsType` is the name of the destination backend.
 - `Remote` is the path of the object relative to the root.
 - `Size`, `MimeType`, `ModTime` are attributes of the object.
-- `IsDir` is `true` if this is a directory (not yet implemented).
+- `IsDir` is `true` if this is a directory.
 - `ID` is the source `ID` of the object if known.
 - `Metadata` is the backend specific metadata as described in the backend docs.
 
