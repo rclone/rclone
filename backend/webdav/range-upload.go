@@ -10,11 +10,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
-	"github.com/rclone/rclone/lib/random"
 	"github.com/rclone/rclone/lib/readers"
 	"github.com/rclone/rclone/lib/rest"
 )
@@ -24,6 +24,21 @@ func (o *Object) shouldUseRangeUpload(src fs.ObjectInfo) bool {
 	return !o.fs.canTus && !o.fs.canChunk && chunkSize > 0 && src.Size() > chunkSize
 }
 
+// rangeTempRemote returns the name of the temporary file which src is
+// uploaded to before it is moved to o.
+//
+// It is made from the name and fingerprint of the file, as operations.Copy
+// does for its partial files, so uploading the same file again uses the
+// same name. A temporary file which couldn't be removed, for example
+// because the connection was lost, is then overwritten and moved into place
+// by the next upload of that file instead of being left on the server.
+func (o *Object) rangeTempRemote(ctx context.Context, src fs.ObjectInfo) string {
+	hasher := crc32.NewIEEE()
+	_, _ = hasher.Write([]byte(o.remote))
+	_, _ = hasher.Write([]byte(fs.Fingerprint(ctx, src, true)))
+	return fmt.Sprintf("%s.%08x%s", o.remote, hasher.Sum32(), fs.GetConfig(ctx).PartialSuffix)
+}
+
 // updateRange uploads in to a temporary file next to o, one chunk per
 // partial PUT request, then moves it over o.
 //
@@ -31,7 +46,7 @@ func (o *Object) shouldUseRangeUpload(src fs.ObjectInfo) bool {
 func (o *Object) updateRange(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (err error) {
 	part := &Object{
 		fs:     o.fs,
-		remote: fmt.Sprintf("%s.%s%s", o.remote, random.String(8), fs.GetConfig(ctx).PartialSuffix),
+		remote: o.rangeTempRemote(ctx, src),
 	}
 	defer func() {
 		if err != nil {
@@ -63,7 +78,10 @@ func (o *Object) updateRange(ctx context.Context, in io.Reader, src fs.ObjectInf
 }
 
 // putRange writes chunk at offset in o. The first chunk creates o, or
-// truncates it.
+// truncates it. The others need o to be there: another upload of the same
+// file uses the same o, and may have moved or removed it. Writing at an
+// offset in a new file would leave a hole at its start, which
+// checkRangeSize can't see.
 //
 // The chunk is retried in place, so a transient failure doesn't make the
 // caller send the chunks already written again.
@@ -87,6 +105,7 @@ func (o *Object) putRange(ctx context.Context, chunk *readers.RepeatableReader, 
 	if offset > 0 {
 		opts.ExtraHeaders = map[string]string{
 			"Content-Range": fmt.Sprintf("bytes %d-%d/%d", offset, offset+length-1, size),
+			"If-Match":      "*",
 		}
 	}
 	err := o.fs.pacer.Call(func() (bool, error) {

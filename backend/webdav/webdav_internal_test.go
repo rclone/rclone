@@ -627,18 +627,31 @@ type rangeServer struct {
 	mu           sync.Mutex
 	files        map[string][]byte
 	puts         []string // path and Content-Range of each PUT
+	refuse       bool     // refuse to MOVE and DELETE
+	removeBefore int      // remove the file before this PUT, counted from 1
 }
 
 func (s *rangeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	name := r.URL.Path
+	if s.refuse && (r.Method == "MOVE" || r.Method == "DELETE") {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	switch r.Method {
 	case http.MethodPut:
 		body, err := io.ReadAll(r.Body)
 		assert.NoError(s.t, err)
 		contentRange := r.Header.Get("Content-Range")
 		s.puts = append(s.puts, strings.TrimSpace(name+" "+contentRange))
+		if len(s.puts) == s.removeBefore {
+			delete(s.files, name)
+		}
+		if _, ok := s.files[name]; !ok && r.Header.Get("If-Match") == "*" {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
 		if contentRange == "" || !s.acceptRanges {
 			s.files[name] = body
 		} else {
@@ -684,7 +697,16 @@ func (s *rangeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // rangeUpload uploads body as remote to a new rangeServer holding
 // "/file.bin", with range_upload_chunk_size set to 4 bytes.
 func rangeUpload(t *testing.T, acceptRanges bool, remote string, body []byte) (*rangeServer, error) {
-	s := &rangeServer{t: t, acceptRanges: acceptRanges, files: map[string][]byte{"/file.bin": []byte("old")}}
+	s := newRangeServer(t, acceptRanges)
+	return s, s.upload(remote, body, time.Now())
+}
+
+func newRangeServer(t *testing.T, acceptRanges bool) *rangeServer {
+	return &rangeServer{t: t, acceptRanges: acceptRanges, files: map[string][]byte{"/file.bin": []byte("old")}}
+}
+
+// upload uploads body as remote, with range_upload_chunk_size set to 4 bytes.
+func (s *rangeServer) upload(remote string, body []byte, modTime time.Time) error {
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	configfile.Install()
@@ -694,10 +716,10 @@ func rangeUpload(t *testing.T, acceptRanges bool, remote string, body []byte) (*
 		"url":                     ts.URL,
 		"range_upload_chunk_size": "4B",
 	})
-	require.NoError(t, err)
-	src := object.NewStaticObjectInfo(remote, time.Now(), int64(len(body)), true, nil, f)
+	require.NoError(s.t, err)
+	src := object.NewStaticObjectInfo(remote, modTime, int64(len(body)), true, nil, nil)
 	_, err = f.Put(ctx, bytes.NewReader(body), src)
-	return s, err
+	return err
 }
 
 func TestRangeUploadWritesChunksThenMoves(t *testing.T) {
@@ -723,4 +745,35 @@ func TestRangeUploadStopsWhenRangesAreIgnored(t *testing.T) {
 	assert.Contains(t, err.Error(), "doesn't support partial PUT requests")
 	assert.Len(t, s.puts, 2, "should stop after the first chunk with a Content-Range")
 	assert.Equal(t, map[string][]byte{"/file.bin": []byte("old")}, s.files, "should keep the old file and remove the temporary one")
+}
+
+func TestRangeUploadAgainReplacesTheTemporaryFileLeftBehind(t *testing.T) {
+	s := newRangeServer(t, true)
+	modTime := time.Now()
+	s.refuse = true
+	require.Error(t, s.upload("file.bin", []byte("abcdefghij"), modTime))
+	part, _, _ := strings.Cut(s.puts[0], " ")
+	assert.Equal(t, map[string][]byte{"/file.bin": []byte("old"), part: []byte("abcdefghij")}, s.files, "should not have been able to remove it")
+
+	s.refuse, s.puts = false, nil
+	require.NoError(t, s.upload("file.bin", []byte("abcdefghij"), modTime))
+	assert.Equal(t, part, s.puts[0])
+	assert.Equal(t, map[string][]byte{"/file.bin": []byte("abcdefghij")}, s.files)
+}
+
+func TestRangeUploadOfAnotherVersionUsesAnotherTemporaryFile(t *testing.T) {
+	s := newRangeServer(t, true)
+	modTime := time.Now()
+	require.NoError(t, s.upload("file.bin", []byte("abcdefgh"), modTime))
+	require.NoError(t, s.upload("file.bin", []byte("ABCDEFGH"), modTime.Add(time.Second)))
+	require.Len(t, s.puts, 4)
+	assert.NotEqual(t, s.puts[0], s.puts[2])
+}
+
+func TestRangeUploadStopsWhenTheTemporaryFileIsGone(t *testing.T) {
+	s := newRangeServer(t, true)
+	s.removeBefore = 2
+	require.Error(t, s.upload("file.bin", []byte("abcdefghij"), time.Now()))
+	assert.Len(t, s.puts, 2)
+	assert.Equal(t, map[string][]byte{"/file.bin": []byte("old")}, s.files, "should not have made one with a hole")
 }
