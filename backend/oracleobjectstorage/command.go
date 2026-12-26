@@ -114,17 +114,17 @@ rclone backend restore --include "*.txt" oos:bucket/path -o hours=72
 ` + "```" + `
 
 It returns a list of status dictionaries with Object Name and Status keys.
-The Status will be "RESTORED"" if it was successful or an error message if not.
+The Status will be "RESTORED" if it was successful or an error message if not.
 
 ` + "```json" + `
 [
     {
-        "Object": "test.txt"
-        "Status": "RESTORED",
+        "Object": "test.txt",
+        "Status": "RESTORED"
     },
     {
-        "Object": "test/file4.txt"
-        "Status": "RESTORED",
+        "Object": "test/file4.txt",
+        "Status": "RESTORED"
     }
 ]
 ` + "```",
