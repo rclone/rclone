@@ -677,6 +677,7 @@ type Handle struct {
 	stopCancel func() bool
 }
 
+// Close stops the PUT cancellation callback once the upload finishes.
 func (h Handle) Close() (err error) {
 	if h.stopCancel != nil {
 		defer func() {
