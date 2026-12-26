@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/rclone/rclone/fs"
@@ -190,4 +191,227 @@ func TestOptionsSet(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to write options")
 
+	// options which run a program are refused, and nothing is set
+	execOptions := struct {
+		Command string
+	}{}
+	fs.RegisterGlobalOptions(fs.OptionsInfo{Name: "exectest", Opt: &execOptions, Options: fs.Options{{
+		Name:    "command",
+		Default: "",
+		Exec:    true,
+	}}})
+	for _, key := range []string{"Command", "command"} {
+		in = Params{
+			"potato":   Params{"Int": 99},
+			"exectest": Params{key: "sh"},
+		}
+		_, err = call.Fn(context.Background(), in)
+		assert.ErrorContains(t, err, `"command" runs a program so can't be set with options/set`)
+		assert.Equal(t, "", execOptions.Command)
+		assert.NotEqual(t, 99, testOptions.Int)
+	}
+
+}
+
+// options/set refuses Exec options however their field name is
+// spelt, as JSON matches field names with Unicode case folding
+func TestOptionsSetExecCaseFold(t *testing.T) {
+	ci := fs.GetConfig(context.Background())
+	require.False(t, ci.ExecDisable)
+	call := Calls.Get("options/set")
+	_, err := call.Fn(context.Background(), Params{
+		"main": Params{"ExecDiſable": true},
+	})
+	assert.ErrorContains(t, err, `"exec_disable" runs a program`)
+	assert.False(t, ci.ExecDisable)
+	ci.ExecDisable = false
+}
+
+// options/set accepts the whole main block from options/get with an
+// option which can't be set over the rc left unchanged
+func TestOptionsSetUnchanged(t *testing.T) {
+	ci := fs.GetConfig(context.Background())
+	old := *ci
+	t.Cleanup(func() { *ci = old })
+	ci.MetadataMapper = fs.SpaceSepList{"sh"}
+	out, err := Calls.Get("options/get").Fn(context.Background(), Params{"blocks": "main"})
+	require.NoError(t, err)
+	var main Params
+	require.NoError(t, out.GetStruct("main", &main))
+	main["Transfers"] = ci.Transfers + 1
+	_, err = Calls.Get("options/set").Fn(context.Background(), Params{"main": main})
+	require.NoError(t, err)
+	assert.Equal(t, old.Transfers+1, ci.Transfers)
+
+	main["MetadataMapper"] = []string{"bash"}
+	_, err = Calls.Get("options/set").Fn(context.Background(), Params{"main": main})
+	assert.ErrorContains(t, err, `"metadata_mapper" runs a program`)
+}
+
+// options/set changes every block or none of them
+func TestOptionsSetAllOrNothing(t *testing.T) {
+	defer clearOptionBlock()()
+	type sliceOptions struct {
+		List []string
+		Int  int
+	}
+	var (
+		reloadErr    error
+		reloads      []string
+		potatoList   = []string{"a", "b", "c"}
+		sliceOptsVal = sliceOptions{List: potatoList, Int: 1}
+	)
+	oldTestOptions := testOptions
+	t.Cleanup(func() { testOptions = oldTestOptions })
+	registerTestOptionsReload(func(ctx context.Context) error {
+		reloads = append(reloads, fmt.Sprintf("potato Int=%d", testOptions.Int))
+		return nil
+	})
+	fs.RegisterGlobalOptions(fs.OptionsInfo{Name: "slice", Opt: &sliceOptsVal, Options: fs.Options{{
+		Name:    "list",
+		Default: []string{},
+	}, {
+		Name:    "int",
+		Default: 0,
+	}}, Reload: func(ctx context.Context) error {
+		reloads = append(reloads, fmt.Sprintf("slice Int=%d", sliceOptsVal.Int))
+		return reloadErr
+	}})
+	call := Calls.Get("options/set")
+	// Registering sets the defaults, so set the starting values after
+	testOptions.String, testOptions.Int = "hello", 1
+	sliceOptsVal = sliceOptions{List: potatoList, Int: 1}
+	reloads = nil
+
+	unchanged := func(t *testing.T) {
+		assert.Equal(t, 1, testOptions.Int)
+		assert.Equal(t, "hello", testOptions.String)
+		assert.Equal(t, sliceOptions{List: []string{"a", "b", "c"}, Int: 1}, sliceOptsVal)
+		// The slice the options had must not have been written to
+		assert.Equal(t, []string{"a", "b", "c"}, potatoList)
+	}
+
+	t.Run("BadBlock", func(t *testing.T) {
+		_, err := call.Fn(context.Background(), Params{
+			"potato": Params{"Int": 2},
+			"slice":  Params{"List": []string{"x"}, "Int": "not a number"},
+		})
+		require.Error(t, err)
+		unchanged(t)
+		assert.Empty(t, reloads)
+	})
+
+	t.Run("BadValueInBlock", func(t *testing.T) {
+		_, err := call.Fn(context.Background(), Params{
+			"potato": Params{"Int": 2, "String": 3},
+		})
+		require.Error(t, err)
+		unchanged(t)
+		assert.Empty(t, reloads)
+	})
+
+	t.Run("ReloadFails", func(t *testing.T) {
+		reloadErr = errors.New("reload failed")
+		defer func() { reloadErr = nil }()
+		_, err := call.Fn(context.Background(), Params{
+			"potato": Params{"Int": 2},
+			"slice":  Params{"List": []string{"x"}, "Int": 2},
+		})
+		require.ErrorContains(t, err, "reload failed")
+		unchanged(t)
+		// potato is reloaded with the new values, then slice fails,
+		// then both are reloaded with the old values
+		assert.Equal(t, []string{"potato Int=2", "slice Int=2", "potato Int=1", "slice Int=1"}, reloads)
+		reloads = nil
+	})
+
+	t.Run("OK", func(t *testing.T) {
+		_, err := call.Fn(context.Background(), Params{
+			"potato": Params{"Int": 2},
+			"slice":  Params{"List": []string{"x"}, "Int": 2},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2, testOptions.Int)
+		assert.Equal(t, []string{"x"}, sliceOptsVal.List)
+		assert.Equal(t, []string{"a", "b", "c"}, potatoList)
+		assert.Equal(t, []string{"potato Int=2", "slice Int=2"}, reloads)
+	})
+}
+
+// options/set checks the main options before changing them
+func TestOptionsSetMainCheck(t *testing.T) {
+	ci := fs.GetConfig(context.Background())
+	require.Empty(t, ci.CompareDest)
+	require.Empty(t, ci.CopyDest)
+	call := Calls.Get("options/set")
+	_, err := call.Fn(context.Background(), Params{
+		"main": Params{"CompareDest": []string{"a"}, "CopyDest": []string{"b"}},
+	})
+	assert.ErrorContains(t, err, "compare-dest")
+	assert.Empty(t, ci.CompareDest)
+	assert.Empty(t, ci.CopyDest)
+}
+
+// options/set can't turn on interactive as the rc has no terminal
+func TestOptionsSetInteractive(t *testing.T) {
+	ci := fs.GetConfig(context.Background())
+	require.False(t, ci.Interactive)
+	call := Calls.Get("options/set")
+	_, err := call.Fn(context.Background(), Params{
+		"main": Params{"Interactive": true},
+	})
+	assert.ErrorIs(t, err, fs.ErrInteractiveRC)
+	assert.False(t, ci.Interactive)
+	ci.Interactive = false
+}
+
+// options/set can't set a name transform which runs a program
+func TestOptionsSetNameTransformCommand(t *testing.T) {
+	ci := fs.GetConfig(context.Background())
+	require.Empty(t, ci.NameTransform)
+	call := Calls.Get("options/set")
+	_, err := call.Fn(context.Background(), Params{
+		"main": Params{"NameTransform": []string{"all,command=sh"}},
+	})
+	assert.ErrorContains(t, err, `"all,command=sh" runs a program`)
+	assert.Empty(t, ci.NameTransform)
+	ci.NameTransform = nil
+
+	// One which doesn't is fine
+	_, err = call.Fn(context.Background(), Params{
+		"main": Params{"NameTransform": []string{"prefix=x"}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"prefix=x"}, ci.NameTransform)
+	ci.NameTransform = nil
+}
+
+func TestDeepCopy(t *testing.T) {
+	type inner struct {
+		List []string
+	}
+	type outer struct {
+		Inner  inner
+		Map    map[string][]int
+		Ptr    *inner
+		Nil    []string
+		hidden []string
+	}
+	in := outer{
+		Inner:  inner{List: []string{"a"}},
+		Map:    map[string][]int{"k": {1}},
+		Ptr:    &inner{List: []string{"p"}},
+		hidden: []string{"h"},
+	}
+	out := deepCopy(reflect.ValueOf(in)).Interface().(outer)
+	assert.Equal(t, in, out)
+
+	out.Inner.List[0] = "changed"
+	out.Map["k"][0] = 2
+	out.Map["new"] = nil
+	out.Ptr.List[0] = "changed"
+	assert.Equal(t, []string{"a"}, in.Inner.List)
+	assert.Equal(t, map[string][]int{"k": {1}}, in.Map)
+	assert.Equal(t, []string{"p"}, in.Ptr.List)
+	assert.Nil(t, out.Nil)
 }

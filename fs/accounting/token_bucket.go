@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -31,11 +32,83 @@ type buckets [TokenBucketSlots]*rate.Limiter
 
 // tokenBucket holds info about the rate limiters in use
 type tokenBucket struct {
-	mu         sync.RWMutex // protects the token bucket variables
-	curr       buckets
-	prev       buckets
-	toggledOff bool
-	currLimit  fs.BwTimeSlot
+	mu            sync.RWMutex // protects the token bucket variables
+	curr          buckets
+	prev          buckets
+	toggledOff    bool
+	currLimit     fs.BwTimeSlot
+	started       bool           // set once StartTokenBucket has run
+	bwLimit       fs.BwTimetable // the --bwlimit being followed
+	tickerRunning bool           // set if the timetable ticker is running
+}
+
+func init() {
+	fs.AddReloadHook(TokenBucket.reload)
+}
+
+// reload applies a changed --bwlimit, as set with the rc options/set.
+//
+// A limit set with core/bwlimit is left alone unless --bwlimit
+// changes. This does nothing before StartTokenBucket, which reads
+// --bwlimit itself.
+func (tb *tokenBucket) reload(ci *fs.ConfigInfo) error {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	if !tb.started || slices.Equal(tb.bwLimit, ci.BwLimit) {
+		return nil
+	}
+	tb.bwLimit = slices.Clone(ci.BwLimit)
+	tb._setLimit(tb.bwLimit.LimitAt(time.Now()), "Bandwidth limit changed")
+	tb._startTicker()
+	return nil
+}
+
+// _setLimit applies limit, logging why it changed.
+//
+// If the limit is toggled off, the change only becomes active on the
+// next toggle, which exchanges tb.curr and tb.prev.
+//
+// Call with lock held
+func (tb *tokenBucket) _setLimit(limit fs.BwTimeSlot, why string) {
+	targetBucket := &tb.curr
+	if tb.toggledOff {
+		targetBucket = &tb.prev
+	}
+	if limit.Bandwidth.IsSet() {
+		*targetBucket = newTokenBucket(limit.Bandwidth)
+		if tb.toggledOff {
+			fs.Logf(nil, "%s. Limit will be set to %v Byte/s when toggled on again.", why, &limit.Bandwidth)
+		} else {
+			fs.Logf(nil, "%s. Limit set to %v Byte/s", why, &limit.Bandwidth)
+		}
+	} else {
+		targetBucket._setOff()
+		fs.Logf(nil, "%s. Bandwidth limits disabled", why)
+	}
+	tb.currLimit = limit
+}
+
+// _startTicker starts a ticker to follow the --bwlimit timetable, if
+// it has more than one entry and the ticker isn't running.
+//
+// Call with lock held
+func (tb *tokenBucket) _startTicker() {
+	// A single entry needs no ticker to update the bandwidth.
+	if len(tb.bwLimit) <= 1 || tb.tickerRunning {
+		return
+	}
+	tb.tickerRunning = true
+	ticker := time.NewTicker(time.Minute)
+	go func() {
+		for range ticker.C {
+			tb.mu.Lock()
+			limitNow := tb.bwLimit.LimitAt(time.Now())
+			if tb.currLimit.Bandwidth != limitNow.Bandwidth {
+				tb._setLimit(limitNow, "Scheduled bandwidth change")
+			}
+			tb.mu.Unlock()
+		}
+	}()
 }
 
 // Return true if limit is disabled
@@ -111,7 +184,9 @@ func (tb *tokenBucket) StartTokenBucket(ctx context.Context) {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 	ci := fs.GetConfig(ctx)
-	tb.currLimit = ci.BwLimit.LimitAt(time.Now())
+	tb.started = true
+	tb.bwLimit = slices.Clone(ci.BwLimit)
+	tb.currLimit = tb.bwLimit.LimitAt(time.Now())
 	if tb.currLimit.Bandwidth.IsSet() {
 		tb.curr = newTokenBucket(tb.currLimit.Bandwidth)
 		fs.Infof(nil, "Starting bandwidth limiter at %v Byte/s", &tb.currLimit.Bandwidth)
@@ -122,52 +197,12 @@ func (tb *tokenBucket) StartTokenBucket(ctx context.Context) {
 	tb.startSignalHandler()
 }
 
-// StartTokenTicker creates a ticker to update the bandwidth limiter every minute.
-func (tb *tokenBucket) StartTokenTicker(ctx context.Context) {
-	ci := fs.GetConfig(ctx)
-	// If the timetable has a single entry or was not specified, we don't need
-	// a ticker to update the bandwidth.
-	if len(ci.BwLimit) <= 1 {
-		return
-	}
-
-	ticker := time.NewTicker(time.Minute)
-	go func() {
-		for range ticker.C {
-			limitNow := ci.BwLimit.LimitAt(time.Now())
-			tb.mu.Lock()
-
-			if tb.currLimit.Bandwidth != limitNow.Bandwidth {
-				// If bwlimit is toggled off, the change should only
-				// become active on the next toggle, which causes
-				// an exchange of tb.curr <-> tb.prev
-				var targetBucket *buckets
-				if tb.toggledOff {
-					targetBucket = &tb.prev
-				} else {
-					targetBucket = &tb.curr
-				}
-
-				// Set new bandwidth. If unlimited, set tokenbucket to nil.
-				if limitNow.Bandwidth.IsSet() {
-					*targetBucket = newTokenBucket(limitNow.Bandwidth)
-					if tb.toggledOff {
-						fs.Logf(nil, "Scheduled bandwidth change. "+
-							"Limit will be set to %v Byte/s when toggled on again.", &limitNow.Bandwidth)
-					} else {
-						fs.Logf(nil, "Scheduled bandwidth change. Limit set to %v Byte/s", &limitNow.Bandwidth)
-					}
-				} else {
-					targetBucket._setOff()
-					fs.Logf(nil, "Scheduled bandwidth change. Bandwidth limits disabled")
-				}
-
-				tb.currLimit = limitNow
-			}
-
-			tb.mu.Unlock()
-		}
-	}()
+// StartTokenTicker creates a ticker to update the bandwidth limiter every
+// minute if --bwlimit is a timetable.
+func (tb *tokenBucket) StartTokenTicker(_ context.Context) {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	tb._startTicker()
 }
 
 // LimitBandwidth sleeps for the correct amount of time for the passage
@@ -246,8 +281,17 @@ func init() {
 		Fn:    TokenBucket.rcBwlimit,
 		Title: "Set the bandwidth limit.",
 		Help: `
-This sets the bandwidth limit to the string passed in. This should be
-a single bandwidth limit entry or a pair of upload:download bandwidth.
+This sets the bandwidth limit in force to the string passed in, or
+returns it if no rate is passed. This should be a single bandwidth
+limit entry or a pair of upload:download bandwidth.
+
+This overrides the limit without changing the --bwlimit option, so a
+--bwlimit timetable stays in place and replaces the override at its
+next change. Changing --bwlimit itself with options/set also replaces
+it. To change --bwlimit, including setting a timetable, use
+options/set instead, eg
+
+    rclone rc options/set --json '{"main": {"BwLimit": "08:00,512k 19:00,off"}}'
 
 Eg
 
@@ -274,7 +318,10 @@ Eg
     }
 
 
-If the rate parameter is not supplied then the bandwidth is queried
+If the rate parameter is not supplied then the bandwidth limit in
+force is returned. This takes into account the --bwlimit timetable,
+any override and toggling the limit with SIGUSR2, unlike options/get
+which returns the --bwlimit option.
 
     rclone rc core/bwlimit
     {

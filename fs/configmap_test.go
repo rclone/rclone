@@ -134,3 +134,28 @@ func TestSetConfigFileUndefinedKey(t *testing.T) {
 
 	assert.Equal(t, map[string]string{"remote.token": "value", "remote.anything": "value"}, saved)
 }
+
+// TestSetConfigFileWritten checks that a running backend saving a key
+// whose option isn't marked Written is caught.
+func TestSetConfigFileWritten(t *testing.T) {
+	oldHasSection, oldSet := ConfigFileHasSection, ConfigFileSet
+	t.Cleanup(func() { ConfigFileHasSection, ConfigFileSet = oldHasSection, oldSet })
+	ConfigFileHasSection = func(section string) bool { return true }
+	saved := map[string]string{}
+	ConfigFileSet = func(section, key, value string) error {
+		saved[section+"."+key] = value
+		return nil
+	}
+	options := Options{{Name: "token", Written: true}, {Name: "user"}}
+
+	running := setConfigFile{section: "remote", options: options, running: true}
+	running.Set("token", "value")
+	assert.PanicsWithValue(t, `internal error: saving config "user" in section "remote" whose option isn't marked Written`, func() {
+		running.Set("user", "value")
+	})
+
+	// The config wizard may save any option
+	setConfigFile{section: "remote", options: options}.Set("user", "value")
+
+	assert.Equal(t, map[string]string{"remote.token": "value", "remote.user": "value"}, saved)
+}

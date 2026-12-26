@@ -203,3 +203,10 @@ func TestRedirectRefusesHTTPSDowngrade(t *testing.T) {
 	require.ErrorIs(t, err, rest.ErrHTTPSDowngrade)
 	assert.Equal(t, int32(0), targetHits.Load())
 }
+
+// A secret which isn't obscured gives an error rather than ending the
+// process
+func TestNewFsBadSecret(t *testing.T) {
+	_, err := NewFs(context.Background(), "test", "", configmap.Simple{"host": "example.com/123", "account": "a", "secret": "not obscured"})
+	assert.ErrorContains(t, err, "secret")
+}

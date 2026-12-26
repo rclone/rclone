@@ -250,3 +250,27 @@ func TestGetFsAndRemote(t *testing.T) {
 		})
 	})
 }
+
+// A remote given as a map in an rc call can't set options which run a
+// program, as they would be in its connection string.
+func TestGetFsNamedStructExec(t *testing.T) {
+	oldRegistry := fs.Registry
+	t.Cleanup(func() { fs.Registry = oldRegistry })
+	fs.Register(&fs.RegInfo{
+		Name:  "exectest",
+		NewFs: mockfs.NewFs,
+		Options: []fs.Option{{
+			Name: "command",
+			Exec: true,
+		}},
+	})
+	ctx := fs.WithRCRequest(context.Background())
+	in := Params{
+		"potato": Params{
+			"type":    "exectest",
+			"command": "sh",
+		},
+	}
+	_, err := GetFsNamed(ctx, in, "potato")
+	assert.ErrorContains(t, err, `"command" runs a program`)
+}

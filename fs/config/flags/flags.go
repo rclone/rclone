@@ -4,7 +4,6 @@ package flags
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -150,10 +149,14 @@ func installFlag(flags *pflag.FlagSet, name string, groupsString string) {
 		if isOption {
 			_, isStringArray = opt.Default.([]string)
 		}
-		// redact renders v for the log, hiding it if the option is a password or sensitive
+		// Only string flags which aren't options can hold a secret
+		// which isn't marked as such
+		showPlain := !isOption && !strings.HasPrefix(flag.Value.Type(), "string")
+		// redact renders v for the log, hiding it unless it is known
+		// not to be a password or sensitive
 		redact := func(v string) string {
-			if !isOption {
-				return fmt.Sprintf("%q", v)
+			if showPlain {
+				return v
 			}
 			return fs.RedactOptionValue(fs.GetConfig(context.Background()), opt, v)
 		}
