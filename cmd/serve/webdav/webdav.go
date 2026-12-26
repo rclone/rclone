@@ -4,6 +4,7 @@ package webdav
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"mime"
 	"net"
@@ -437,7 +438,38 @@ func (w *WebDAV) postprocess(r *http.Request, remote string) {
 	}
 }
 
+type uploadSizeKey struct{}
+
+var errPutLength = errors.New("invalid or inconsistent upload length")
+
+// WebDAVFS can terminate a cancelled sequential write with a valid chunked
+// EOF. Its expected length describes the whole file, not the HTTP framing.
+func putExpectedLength(r *http.Request) (int64, error) {
+	values := r.Header.Values("X-Expected-Entity-Length")
+	if len(values) == 0 {
+		return r.ContentLength, nil
+	}
+	if len(values) != 1 {
+		return 0, errPutLength
+	}
+	n, err := strconv.ParseUint(values[0], 10, 63)
+	if err != nil || (r.ContentLength >= 0 && int64(n) != r.ContentLength) {
+		return 0, errPutLength
+	}
+	return int64(n), nil
+}
+
 func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	if r.Method == "PUT" {
+		expected, err := putExpectedLength(r)
+		if err != nil {
+			http.Error(rw, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			return
+		}
+		if expected >= 0 {
+			r = r.WithContext(context.WithValue(r.Context(), uploadSizeKey{}, expected))
+		}
+	}
 	urlPath := r.URL.Path
 	err := checkPath(urlPath)
 	// COPY and MOVE also take a path from the Destination header.
@@ -611,6 +643,11 @@ func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.F
 	f, err := VFS.OpenFile(name, flags, perm)
 	if err != nil {
 		return nil, err
+	}
+	if stream, ok := f.(*vfs.WriteFileHandle); ok {
+		if size, ok := ctx.Value(uploadSizeKey{}).(int64); ok {
+			stream.SetUploadSizeHint(size)
+		}
 	}
 	return Handle{Handle: f, w: w, ctx: ctx}, nil
 }
