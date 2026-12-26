@@ -233,7 +233,8 @@ func init() {
 				return nil, fmt.Errorf("couldn't parse config into struct: %w", err)
 			}
 
-			switch configIn.State {
+			params, state := fs.StatePop(configIn.State)
+			switch state {
 			case "":
 				// Fill in the scopes
 				driveConfig.Scopes = driveScopes(opt.Scope)
@@ -296,16 +297,21 @@ func init() {
 				if len(teamDrives) == 0 {
 					return fs.ConfigError("", "No Shared Drives found in your account")
 				}
-				return fs.ConfigChoose("teamdrive_final", "config_team_drive", "Shared Drive", len(teamDrives), func(i int) (string, string) {
+				nextState, err := f.teamDriveState(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return fs.ConfigChoose(nextState, "config_team_drive", "Shared Drive", len(teamDrives), func(i int) (string, string) {
 					teamDrive := teamDrives[i]
 					return teamDrive.Id, teamDrive.Name
 				})
 			case "teamdrive_final":
+				checkedRoot, rootDrive := fs.StatePop(params)
 				driveID := configIn.Result
+				if checkedRoot != "" && checkedRoot == opt.RootFolderID && checkedRoot != driveID && rootDrive != driveID {
+					m.Set("root_folder_id", "")
+				}
 				m.Set("team_drive", driveID)
-				m.Set("root_folder_id", "")
-				opt.TeamDriveID = driveID
-				opt.RootFolderID = ""
 				return nil, nil
 			}
 			return nil, fmt.Errorf("unknown state %q", configIn.State)
@@ -3537,6 +3543,34 @@ func (f *Fs) makeShortcut(ctx context.Context, srcPath string, dstFs *Fs, dstPat
 		return nil, nil
 	}
 	return dstFs.newObjectWithInfo(ctx, dstPath, info)
+}
+
+// teamDriveState carries verified root membership across the Shared Drive prompt.
+func (f *Fs) teamDriveState(ctx context.Context) (string, error) {
+	const state = "teamdrive_final"
+	rootID := f.opt.RootFolderID
+	if rootID == "" {
+		return state, nil
+	}
+	get := f.svc.Files.Get(rootID).SupportsAllDrives(true).Fields("driveId,mimeType")
+	if f.opt.ResourceKey != "" {
+		get.Header().Set("X-Goog-Drive-Resource-Keys", rootID+"/"+f.opt.ResourceKey)
+	}
+	var info *drive.File
+	err := f.pacer.CallNoRetry(func() (bool, error) {
+		var err error
+		info, err = get.Context(ctx).Do()
+		return f.shouldRetry(ctx, err)
+	})
+	if err != nil {
+		// Even a 404 can indicate insufficient permissions.
+		return "", fmt.Errorf("failed to check root folder %q: %w", rootID, err)
+	}
+	if info.MimeType != driveFolderType {
+		return "", fmt.Errorf("root_folder_id %q does not identify a folder", rootID)
+	}
+	// My Drive folders have an empty driveId.
+	return fs.StatePush("", state, info.DriveId, rootID), nil
 }
 
 // List all team drives

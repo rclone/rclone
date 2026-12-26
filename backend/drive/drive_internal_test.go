@@ -21,6 +21,7 @@ import (
 
 	_ "github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/hash"
@@ -53,6 +54,65 @@ func newPermissionTestFs(t *testing.T, handler http.Handler) *Fs {
 		pacer:         fs.NewPacer(context.Background(), pacer.NewGoogleDrive()),
 		permissionsMu: new(stdsync.Mutex),
 		permissions:   make(map[string]*drive.Permission),
+	}
+}
+
+func TestConfigureTeamDrive(t *testing.T) {
+	ri, err := fs.Find("drive")
+	require.NoError(t, err)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, state, want string
+	}{
+		{"explicit root", "teamdrive_final", "folder"},
+		{"same drive", fs.StatePush("", "teamdrive_final", "new", "folder"), "folder"},
+		{"foreign drive", fs.StatePush("", "teamdrive_final", "old", "folder"), ""},
+		{"my drive", fs.StatePush("", "teamdrive_final", "", "folder"), ""},
+		{"changed root", fs.StatePush("", "teamdrive_final", "old", "previous"), "folder"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := configmap.Simple{"root_folder_id": "folder"}
+			out, err := ri.Config(ctx, "test", m, fs.ConfigIn{State: tc.state, Result: "new"})
+			require.NoError(t, err)
+			assert.Nil(t, out)
+			assert.Equal(t, "new", m["team_drive"])
+			assert.Equal(t, tc.want, m["root_folder_id"])
+		})
+	}
+}
+
+func TestTeamDriveState(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		file   drive.File
+		want   string
+	}{
+		{"folder", 200, drive.File{DriveId: "new", MimeType: driveFolderType}, "teamdrive_final,new,folder"},
+		{"my drive", 200, drive.File{MimeType: driveFolderType}, "teamdrive_final,,folder"},
+		{"incomplete", 200, drive.File{}, ""},
+		{"forbidden", 403, drive.File{}, ""},
+		{"inaccessible", 404, drive.File{}, ""},
+		{"unavailable", 503, drive.File{}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPermissionTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.True(t, strings.HasSuffix(r.URL.Path, "/files/folder"))
+				assert.Equal(t, "true", r.URL.Query().Get("supportsAllDrives"))
+				assert.Equal(t, "folder/key", r.Header.Get("X-Goog-Drive-Resource-Keys"))
+				w.WriteHeader(tc.status)
+				assert.NoError(t, json.NewEncoder(w).Encode(tc.file))
+			}))
+			f.opt.RootFolderID = "folder"
+			f.opt.ResourceKey = "key"
+			state, err := f.teamDriveState(context.Background())
+			if tc.want == "" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, state)
+		})
 	}
 }
 
