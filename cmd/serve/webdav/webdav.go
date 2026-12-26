@@ -438,6 +438,9 @@ func (w *WebDAV) postprocess(r *http.Request, remote string) {
 }
 
 func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	if r.Method == "PROPFIND" {
+		r = r.WithContext(context.WithValue(r.Context(), propfindNodesKey{}, &propfindNodes{nodes: make(map[string]vfs.Node)}))
+	}
 	urlPath := r.URL.Path
 	err := checkPath(urlPath)
 	// COPY and MOVE also take a path from the Destination header.
@@ -608,10 +611,16 @@ func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.F
 	if err != nil {
 		return nil, err
 	}
-	f, err := VFS.OpenFile(name, flags, perm)
+	var f vfs.Handle
+	if node := propfindNode(ctx, name); node != nil && flags == os.O_RDONLY {
+		f, err = node.Open(flags)
+	} else {
+		f, err = VFS.OpenFile(name, flags, perm)
+	}
 	if err != nil {
 		return nil, err
 	}
+	rememberPropfindNode(ctx, name, f.Node())
 	return Handle{Handle: f, w: w, ctx: ctx}, nil
 }
 
@@ -645,6 +654,9 @@ func (w *WebDAV) Rename(ctx context.Context, oldName, newName string) (err error
 
 // Stat returns info about the file or directory
 func (w *WebDAV) Stat(ctx context.Context, name string) (fi os.FileInfo, err error) {
+	if node := propfindNode(ctx, name); node != nil {
+		return FileInfo{FileInfo: node, w: w}, nil
+	}
 	// defer log.Trace(name, "")("fi=%+v, err = %v", &fi, &err)
 	VFS, err := w.getVFS(ctx)
 	if err != nil {
@@ -653,6 +665,9 @@ func (w *WebDAV) Stat(ctx context.Context, name string) (fi os.FileInfo, err err
 	fi, err = VFS.Stat(name)
 	if err != nil {
 		return nil, err
+	}
+	if node, ok := fi.(vfs.Node); ok {
+		rememberPropfindNode(ctx, name, node)
 	}
 	return FileInfo{FileInfo: fi, w: w}, nil
 }
@@ -672,6 +687,9 @@ func (h Handle) Readdir(count int) (fis []os.FileInfo, err error) {
 	}
 	// Wrap each FileInfo
 	for i := range fis {
+		if node, ok := fis[i].(vfs.Node); ok {
+			rememberPropfindNode(h.ctx, node.Path(), node)
+		}
 		fis[i] = FileInfo{FileInfo: fis[i], w: h.w}
 	}
 	return fis, nil
