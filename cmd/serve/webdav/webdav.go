@@ -4,7 +4,9 @@ package webdav
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -437,7 +439,51 @@ func (w *WebDAV) postprocess(r *http.Request, remote string) {
 	}
 }
 
+type transferInputKey struct{}
+
+type transferInput struct {
+	method string
+	input  *putBody
+}
+
+var errPutLength = errors.New("invalid or inconsistent upload length")
+
+// putBody tracks source completion separately from the VFS upload stream.
+// x/net/webdav closes destinations even after PUT or COPY input failed.
+type putBody struct {
+	io.ReadCloser
+	expected, received int64
+	complete           bool
+	err                error
+}
+
+func (b *putBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.received += int64(n)
+	if b.expected >= 0 {
+		if b.received > b.expected {
+			n, err = 0, errPutLength
+		} else if err == io.EOF && b.received < b.expected {
+			err = errPutLength
+		}
+	}
+	if err == io.EOF {
+		b.complete = true
+	} else if err != nil {
+		b.err = err
+	}
+	return n, err
+}
+
 func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	if r.Method == "PUT" || r.Method == "COPY" {
+		requestResult := &transferInput{method: r.Method}
+		r = r.WithContext(context.WithValue(r.Context(), transferInputKey{}, requestResult))
+		if r.Method == "PUT" {
+			requestResult.input = &putBody{ReadCloser: r.Body, expected: r.ContentLength}
+			r.Body = requestResult.input
+		}
+	}
 	urlPath := r.URL.Path
 	err := checkPath(urlPath)
 	// COPY and MOVE also take a path from the Destination header.
@@ -612,7 +658,21 @@ func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.F
 	if err != nil {
 		return nil, err
 	}
-	return Handle{Handle: f, w: w, ctx: ctx}, nil
+	result, _ := ctx.Value(transferInputKey{}).(*transferInput)
+	h := Handle{Handle: f, w: w, ctx: ctx}
+	if result == nil {
+		return h, nil
+	}
+	if result.method == "COPY" && flags&(os.O_WRONLY|os.O_RDWR) == 0 {
+		// x/net/webdav opens each source before its destination.
+		if !f.Node().IsDir() {
+			result.input = &putBody{ReadCloser: f, expected: f.Node().Size()}
+			h.copyReader = result.input
+		}
+		return h, nil
+	}
+	h.input = result.input
+	return h, nil
 }
 
 // RemoveAll removes a file or a directory and its contents
@@ -660,8 +720,37 @@ func (w *WebDAV) Stat(ctx context.Context, name string) (fi os.FileInfo, err err
 // Handle represents an open file
 type Handle struct {
 	vfs.Handle
-	w   *WebDAV
-	ctx context.Context
+	w          *WebDAV
+	ctx        context.Context
+	copyReader *putBody
+	input      *putBody
+}
+
+// Read tracks COPY source failures for the corresponding destination handle.
+func (h Handle) Read(p []byte) (int, error) {
+	if h.copyReader != nil {
+		return h.copyReader.Read(p)
+	}
+	return h.Handle.Read(p)
+}
+
+// Close rejects interrupted PUT and COPY input before allowing VFS publication.
+func (h Handle) Close() error {
+	if body := h.input; body != nil {
+		reason := body.err
+		if reason == nil {
+			reason = h.ctx.Err()
+		}
+		if reason == nil && !body.complete {
+			reason = io.ErrUnexpectedEOF
+		}
+		if reason != nil {
+			if closer, ok := h.Handle.(interface{ CloseWithError(error) error }); ok {
+				return closer.CloseWithError(reason)
+			}
+		}
+	}
+	return h.Handle.Close()
 }
 
 // Readdir reads directory entries from the handle
