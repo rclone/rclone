@@ -437,7 +437,12 @@ func (w *WebDAV) postprocess(r *http.Request, remote string) {
 	}
 }
 
+type putContextKey struct{}
+
 func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	if r.Method == "PUT" {
+		r = r.WithContext(context.WithValue(r.Context(), putContextKey{}, true))
+	}
 	urlPath := r.URL.Path
 	err := checkPath(urlPath)
 	// COPY and MOVE also take a path from the Destination header.
@@ -612,7 +617,14 @@ func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.F
 	if err != nil {
 		return nil, err
 	}
-	return Handle{Handle: f, w: w, ctx: ctx}, nil
+	h := Handle{Handle: f, w: w, ctx: ctx}
+	if stream, ok := f.(*vfs.WriteFileHandle); ok && ctx.Value(putContextKey{}) == true {
+		// Cancellation may arrive after EOF while the backend is uploading.
+		h.stopCancel = context.AfterFunc(ctx, func() {
+			_ = stream.CloseWithError(ctx.Err())
+		})
+	}
+	return h, nil
 }
 
 // RemoveAll removes a file or a directory and its contents
@@ -660,8 +672,23 @@ func (w *WebDAV) Stat(ctx context.Context, name string) (fi os.FileInfo, err err
 // Handle represents an open file
 type Handle struct {
 	vfs.Handle
-	w   *WebDAV
-	ctx context.Context
+	w          *WebDAV
+	ctx        context.Context
+	stopCancel func() bool
+}
+
+// Close stops the PUT cancellation callback once the upload finishes.
+func (h Handle) Close() (err error) {
+	if h.stopCancel != nil {
+		defer func() {
+			// If cancellation closed the handle first, report the cause
+			// instead of the second close. Preserve any backend error.
+			if !h.stopCancel() && err == vfs.ECLOSED && h.ctx.Err() != nil {
+				err = h.ctx.Err()
+			}
+		}()
+	}
+	return h.Handle.Close()
 }
 
 // Readdir reads directory entries from the handle
