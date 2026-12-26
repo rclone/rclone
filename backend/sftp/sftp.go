@@ -1713,6 +1713,13 @@ func NewFsWithConnection(ctx context.Context, f *Fs, name string, root string, m
 	if err != nil {
 		return nil, fmt.Errorf("NewFs: %w", err)
 	}
+	// posix-rename replaces the destination atomically. Not used with
+	// hardlinks as renaming one link over another leaves both in place.
+	_, posixRename := c.sftpClient.HasExtension("posix-rename@openssh.com")
+	if posixRename && !opt.CopyIsHardlink {
+		f.features.MoveOverwrites = true
+		f.features.DisableList(fs.GetConfig(ctx).DisableFeatures)
+	}
 	// Check remote shell type, try to auto-detect if not configured and save to config for later
 	if f.opt.ShellType != "" {
 		f.shellType = f.opt.ShellType
