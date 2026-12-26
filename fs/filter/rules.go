@@ -53,6 +53,7 @@ type rules struct {
 	byDirectory     map[string][]int
 	foldedDirectory map[string][]int
 	otherRules      []int
+	ignoreCase      bool
 }
 
 // Small rule sets are faster to scan without maintaining an index.
@@ -125,7 +126,7 @@ func (rs *rules) index(i int) {
 
 // Add adds a filter rule with include or exclude status indicated
 func (rs *rules) Add(Include bool, glob string) error {
-	re, err := GlobPathToRegexp(glob, false /* f.Opt.IgnoreCase */)
+	re, err := GlobPathToRegexp(glob, rs.ignoreCase)
 	if err != nil {
 		return err
 	}

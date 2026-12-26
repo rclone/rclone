@@ -735,6 +735,33 @@ func TestNewFilterMetadataExclude(t *testing.T) {
 	assert.False(t, f.InActive())
 }
 
+func TestNewFilterMetadataIgnoreCase(t *testing.T) {
+	for _, ignoreCase := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ignoreCase=%t", ignoreCase), func(t *testing.T) {
+			t.Run("include", func(t *testing.T) {
+				opt := Opt
+				opt.IgnoreCase = ignoreCase
+				opt.MetaRules.IncludeRule = []string{"THING=THANG"}
+				f, err := NewFilter(&opt)
+				require.NoError(t, err)
+				testIncludeMetadata(t, f, []includeTestMetadata{
+					{"file", fs.Metadata{"thing": "thang"}, ignoreCase},
+				})
+			})
+			t.Run("exclude", func(t *testing.T) {
+				opt := Opt
+				opt.IgnoreCase = ignoreCase
+				opt.MetaRules.ExcludeRule = []string{"THING=THANG"}
+				f, err := NewFilter(&opt)
+				require.NoError(t, err)
+				testIncludeMetadata(t, f, []includeTestMetadata{
+					{"file", fs.Metadata{"thing": "thang"}, !ignoreCase},
+				})
+			})
+		})
+	}
+}
+
 func TestFilterAddDirRuleOrFileRule(t *testing.T) {
 	for _, test := range []struct {
 		included bool
@@ -1085,6 +1112,9 @@ func TestAddConfigRulesIndependent(t *testing.T) {
 			assert.True(t, original.IncludeRemote("new/file"))
 			assert.False(t, cloned.metaRules.include("new/file"))
 			assert.True(t, original.metaRules.include("new/file"))
+			require.NoError(t, cloned.metaRules.Add(false, "THING=THANG"))
+			assert.Equal(t, !ignoreCase, cloned.metaRules.include("thing=thang"))
+			assert.True(t, original.metaRules.include("thing=thang"))
 			include := original.IncludeDirectory(ctx, nil)
 			got, err := include("new")
 			require.NoError(t, err)
