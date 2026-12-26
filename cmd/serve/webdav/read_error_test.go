@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	_ "github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/cmd/serve/proxy"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/vfs/vfscommon"
