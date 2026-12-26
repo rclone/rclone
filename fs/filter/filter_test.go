@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -282,6 +283,65 @@ Maximum size is: 1000 KiB
 - ^.*$`
 	assert.Equal(t, want, got)
 	assert.False(t, f.InActive())
+}
+
+// TestNewFilterImplicitExclude checks when include rules imply a trailing exclude-all rule.
+func TestNewFilterImplicitExclude(t *testing.T) {
+	t.Run("Reset", func(t *testing.T) {
+		opt := Opt
+		opt.IncludeRule = []string{"*.txt"}
+		opt.FilterRule = []string{"!"}
+		f, err := NewFilter(&opt)
+		require.NoError(t, err)
+		assert.True(t, f.InActive())
+		assert.True(t, f.IncludeRemote("photo.jpg"))
+	})
+
+	t.Run("ResetFromFile", func(t *testing.T) {
+		dir := t.TempDir()
+		include := filepath.Join(dir, "include")
+		filter := filepath.Join(dir, "filter")
+		require.NoError(t, os.WriteFile(include, []byte("*.txt\n"), 0600))
+		require.NoError(t, os.WriteFile(filter, []byte("!\n"), 0600))
+
+		opt := Opt
+		opt.IncludeFrom = []string{include}
+		opt.FilterFrom = []string{filter}
+		f, err := NewFilter(&opt)
+		require.NoError(t, err)
+		assert.True(t, f.InActive())
+		assert.True(t, f.IncludeRemote("photo.jpg"))
+	})
+
+	t.Run("RuleAfterReset", func(t *testing.T) {
+		opt := Opt
+		opt.IncludeRule = []string{"*.tmp"}
+		opt.FilterRule = []string{"!", "- *.tmp"}
+		f, err := NewFilter(&opt)
+		require.NoError(t, err)
+		assert.False(t, f.IncludeRemote("file.tmp"))
+		assert.True(t, f.IncludeRemote("photo.jpg"))
+	})
+
+	t.Run("MetadataReset", func(t *testing.T) {
+		opt := Opt
+		opt.MetaRules.IncludeRule = []string{"tag=work"}
+		opt.MetaRules.FilterRule = []string{"!"}
+		f, err := NewFilter(&opt)
+		require.NoError(t, err)
+		assert.True(t, f.InActive())
+		assert.True(t, f.Include("photo.jpg", 0, time.Time{}, fs.Metadata{"tag": "home"}))
+	})
+
+	t.Run("NoReset", func(t *testing.T) {
+		opt := Opt
+		opt.IncludeRule = []string{"*.txt"}
+		opt.FilterRule = []string{"- *.tmp"}
+		f, err := NewFilter(&opt)
+		require.NoError(t, err)
+		assert.True(t, f.IncludeRemote("file.txt"))
+		assert.False(t, f.IncludeRemote("photo.jpg"))
+	})
 }
 
 type includeTest struct {

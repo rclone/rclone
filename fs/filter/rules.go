@@ -362,15 +362,19 @@ func parseRules(opt *RulesOpt, add addFn, clear clearFn) (err error) {
 		fs.Errorf(nil, "Using --filter is recommended instead of both --include and --exclude as the order they are parsed in is indeterminate")
 	}
 
+	clearAndReset := func() {
+		clear()
+		addImplicitExclude = false
+	}
 	for _, rule := range opt.FilterRule {
-		err = addRule(rule, add, clear)
+		err = addRule(rule, add, clearAndReset)
 		if err != nil {
 			return err
 		}
 	}
 	for _, rule := range opt.FilterFrom {
 		err := forEachLine(rule, false, false, func(rule string) error {
-			return addRule(rule, add, clear)
+			return addRule(rule, add, clearAndReset)
 		})
 		if err != nil {
 			return err
