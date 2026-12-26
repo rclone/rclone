@@ -255,6 +255,25 @@ func (fh *WriteFileHandle) Close() error {
 	return fh.close()
 }
 
+// SetUploadSizeHint lets an opt-in backend budget a single streaming upload.
+// The context must remain a child of the upload context. Rcat and PutStream
+// retain their usual semantics, including reading to EOF and handling errors.
+func (fh *WriteFileHandle) SetUploadSizeHint(size int64) {
+	if size < 0 {
+		return
+	}
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	if fh.opened || fh.closed {
+		return
+	}
+	if f, ok := fh.file.Fs().(interface {
+		WithUploadSizeHint(context.Context, string, int64) context.Context
+	}); ok {
+		fh.ctx = f.WithUploadSizeHint(fh.ctx, fh.remote, size)
+	}
+}
+
 // CloseWithError closes the file handle, abandoning the write.
 //
 // The streaming upload to the backend is failed with reason rather than
