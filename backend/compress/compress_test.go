@@ -4,6 +4,7 @@ package compress
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -300,4 +301,75 @@ func TestNewFsRCRefusesWrappedExec(t *testing.T) {
 	_, err := fs.NewFs(ctx, `:compress,remote=":sftp,host=127.0.0.1,ssh=false:":`)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "runs a program")
+}
+
+// oldMetadata rewrites the metadata of the object at remote to the
+// layout used before v1.72, which stored the gzip metadata under the
+// CompressionMetadata key.
+func oldMetadata(t *testing.T, f *Fs, remote string) {
+	ctx := context.Background()
+	mo, err := f.Fs.NewObject(ctx, makeMetadataName(remote))
+	require.NoError(t, err)
+	rc, err := mo.Open(ctx)
+	require.NoError(t, err)
+	data, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+
+	var meta map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &meta))
+	require.Contains(t, meta, "CompressionMetadataGzip")
+	meta["CompressionMetadata"] = meta["CompressionMetadataGzip"]
+	delete(meta, "CompressionMetadataGzip")
+	delete(meta, "CompressionMetadataZstd")
+	data, err = json.Marshal(meta)
+	require.NoError(t, err)
+
+	src := object.NewStaticObjectInfo(mo.Remote(), time.Now(), int64(len(data)), true, nil, f.Fs)
+	require.NoError(t, mo.Update(ctx, bytes.NewReader(data), src))
+}
+
+// TestOldGzipMetadata checks that files written before the gzip
+// metadata was renamed in v1.72 can still be read.
+func TestOldGzipMetadata(t *testing.T) {
+	ctx := context.Background()
+	for _, test := range []struct {
+		name     string
+		content  []byte
+		wantMode int
+	}{
+		{
+			name:     "compressed",
+			content:  bytes.Repeat([]byte("the quick brown fox jumps over the lazy dog "), 30000),
+			wantMode: Gzip,
+		},
+		{
+			name:     "uncompressed",
+			content:  []byte("hi"),
+			wantMode: Uncompressed,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, err := newTestCompressFs(t, "old-metadata-"+test.name, "gzip", "")
+			require.NoError(t, err)
+			o := putAndRead(t, f, test.content)
+			require.Equal(t, test.wantMode, o.meta.Mode)
+			oldMetadata(t, f, "file.txt")
+
+			newO, err := f.NewObject(ctx, "file.txt")
+			require.NoError(t, err)
+			assert.Equal(t, int64(len(test.content)), newO.Size())
+
+			// Read the whole file, then a range which starts after the
+			// first gzip block in the compressed case
+			for _, offset := range []int64{0, newO.Size() * 9 / 10} {
+				rc, err := newO.Open(ctx, &fs.SeekOption{Offset: offset})
+				require.NoError(t, err)
+				got, err := io.ReadAll(rc)
+				require.NoError(t, err)
+				require.NoError(t, rc.Close())
+				assert.Equal(t, test.content[offset:], got)
+			}
+		})
+	}
 }
