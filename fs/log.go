@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/rclone/rclone/lib/caller"
 )
@@ -251,8 +252,12 @@ func panicIfRcJob(o any, text string, args []any) {
 	if !caller.Present("(*Job).run") {
 		return
 	}
+	panic("fatal error: " + fatalMessage(o, text, args))
+}
+
+// fatalMessage formats the message from Fatal or Fatalf
+func fatalMessage(o any, text string, args []any) string {
 	var errTxt strings.Builder
-	_, _ = errTxt.WriteString("fatal error: ")
 	if o != nil {
 		_, _ = fmt.Fprintf(&errTxt, "%v: ", o)
 	}
@@ -261,27 +266,57 @@ func panicIfRcJob(o any, text string, args []any) {
 	} else {
 		_, _ = errTxt.WriteString(text)
 	}
-	panic(errTxt.String())
+	return errTxt.String()
 }
 
-// Fatal writes critical log output for this Object or Fs and calls os.Exit(1).
-// It should always be seen by the user.
+var fatalHandler atomic.Pointer[func(msg string)]
+
+// SetFatalHandler sets the function which Fatal and Fatalf call with
+// the message after logging it. A nil fn restores the default, which
+// exits the process with status 1.
+//
+// The handler must not return: it may panic, call runtime.Goexit or
+// shut down the process itself. If it returns, the process exits with
+// status 1, as callers rely on Fatal and Fatalf not returning.
+//
+// A panic on a goroutine with no recover still ends the process, so
+// this is a safety net for programs which use rclone as a library,
+// not a way of making fatal errors recoverable.
+func SetFatalHandler(fn func(msg string)) {
+	if fn == nil {
+		fatalHandler.Store(nil)
+	} else {
+		fatalHandler.Store(&fn)
+	}
+}
+
+// fatal ends the current operation after a Fatal or Fatalf
+func fatal(o any, text string, args []any) {
+	panicIfRcJob(o, text, args)
+	if fn := fatalHandler.Load(); fn != nil {
+		(*fn)(fatalMessage(o, text, args))
+	}
+	os.Exit(1)
+}
+
+// Fatal writes critical log output for this Object or Fs and calls
+// the handler set with SetFatalHandler, which by default exits the
+// process with status 1. It should always be seen by the user.
 func Fatal(o any, text string) {
 	if GetConfig(context.TODO()).LogLevel >= LogLevelCritical {
 		LogPrint(LogLevelCritical, o, text)
 	}
-	panicIfRcJob(o, text, nil)
-	os.Exit(1)
+	fatal(o, text, nil)
 }
 
-// Fatalf writes critical log output for this Object or Fs and calls os.Exit(1).
-// It should always be seen by the user.
+// Fatalf writes critical log output for this Object or Fs and calls
+// the handler set with SetFatalHandler, which by default exits the
+// process with status 1. It should always be seen by the user.
 func Fatalf(o any, text string, args ...any) {
 	if GetConfig(context.TODO()).LogLevel >= LogLevelCritical {
 		LogPrintf(LogLevelCritical, o, text, args...)
 	}
-	panicIfRcJob(o, text, args)
-	os.Exit(1)
+	fatal(o, text, args)
 }
 
 // Error writes error log output for this Object or Fs.  It

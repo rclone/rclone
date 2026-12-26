@@ -4,6 +4,7 @@ package webdav
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -14,6 +15,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	chi "github.com/go-chi/chi/v5"
@@ -240,6 +242,11 @@ type WebDAV struct {
 	webdavhandler *webdav.Handler
 	ctx           context.Context // for global config
 	etagHashType  hash.Type
+
+	// With an auth proxy each user gets their own handler so that
+	// locks are kept apart as the users' files are.
+	userHandlersMu sync.Mutex
+	userHandlers   map[string]*webdav.Handler
 }
 
 func webDAVCompressMiddleware() func(http.Handler) http.Handler {
@@ -267,6 +274,7 @@ func newWebDAV(ctx context.Context, f fs.Fs, opt *Options, vfsOpt *vfscommon.Opt
 		opt:          *opt,
 		provider:     proxy.NewProvider(ctx, f, vfsOpt, proxyOpt),
 		etagHashType: hash.None,
+		userHandlers: make(map[string]*webdav.Handler),
 	}
 	defer func() {
 		if err != nil {
@@ -338,6 +346,39 @@ func newWebDAV(ctx context.Context, f fs.Fs, opt *Options, vfsOpt *vfscommon.Opt
 	return w, nil
 }
 
+// handler returns the webdav handler for the backend serving the request.
+//
+// When using an auth proxy each backend gets its own lock system, as
+// lock names and tokens from one user's backend must not apply to
+// another's.
+func (w *WebDAV) handler(r *http.Request) *webdav.Handler {
+	if !w.provider.IsProxy() {
+		return w.webdavhandler
+	}
+	VFS, err := w.getVFS(r.Context())
+	if err != nil {
+		// No locks can be kept without a VFS as every file
+		// operation will fail, so the shared handler is safe here.
+		return w.webdavhandler
+	}
+	// The proxy names the backend after the user, credentials and
+	// client IP, so this is stable across VFS cache expiry.
+	key := fs.ConfigString(VFS.Fs())
+	w.userHandlersMu.Lock()
+	defer w.userHandlersMu.Unlock()
+	h := w.userHandlers[key]
+	if h == nil {
+		h = &webdav.Handler{
+			Prefix:     w.webdavhandler.Prefix,
+			FileSystem: w.webdavhandler.FileSystem,
+			LockSystem: webdav.NewMemLS(),
+			Logger:     w.webdavhandler.Logger,
+		}
+		w.userHandlers[key] = h
+	}
+	return h
+}
+
 // Gets the VFS in use for this request
 func (w *WebDAV) getVFS(ctx context.Context) (VFS *vfs.VFS, err error) {
 	return w.provider.Get(ctx)
@@ -398,38 +439,50 @@ func (w *WebDAV) postprocess(r *http.Request, remote string) {
 	}
 }
 
-type copyRequestKey struct{}
+type transferInputKey struct{}
 
-type copyRequest struct {
-	input *copyBody
+type transferInput struct {
+	method string
+	input  *putBody
 }
 
-type copyBody struct {
+var errPutLength = errors.New("invalid or inconsistent upload length")
+
+// putBody tracks source completion separately from the VFS upload stream.
+// x/net/webdav closes destinations even after PUT or COPY input failed.
+type putBody struct {
 	io.ReadCloser
 	expected, received int64
 	complete           bool
 	err                error
 }
 
-func (b *copyBody) Read(p []byte) (int, error) {
+func (b *putBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	b.received += int64(n)
-	if err == io.EOF {
-		if b.received != b.expected {
-			err = io.ErrUnexpectedEOF
-		} else {
-			b.complete = true
+	if b.expected >= 0 {
+		if b.received > b.expected {
+			n, err = 0, errPutLength
+		} else if err == io.EOF && b.received < b.expected {
+			err = errPutLength
 		}
 	}
-	if err != nil && err != io.EOF {
+	if err == io.EOF {
+		b.complete = true
+	} else if err != nil {
 		b.err = err
 	}
 	return n, err
 }
 
 func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
-	if r.Method == "COPY" {
-		r = r.WithContext(context.WithValue(r.Context(), copyRequestKey{}, new(copyRequest)))
+	if r.Method == "PUT" || r.Method == "COPY" {
+		requestResult := &transferInput{method: r.Method}
+		r = r.WithContext(context.WithValue(r.Context(), transferInputKey{}, requestResult))
+		if r.Method == "PUT" {
+			requestResult.input = &putBody{ReadCloser: r.Body, expected: r.ContentLength}
+			r.Body = requestResult.input
+		}
 	}
 	urlPath := r.URL.Path
 	err := checkPath(urlPath)
@@ -466,7 +519,7 @@ func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	// return absolute references.
 	r.URL.Path = w.opt.HTTP.BaseURL + r.URL.Path
 	wrw := &webdavRW{ResponseWriter: rw}
-	w.webdavhandler.ServeHTTP(wrw, r)
+	w.handler(r).ServeHTTP(wrw, r)
 
 	if wrw.isSuccessfull() {
 		w.postprocess(r, remote)
@@ -605,15 +658,20 @@ func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.F
 	if err != nil {
 		return nil, err
 	}
+	result, _ := ctx.Value(transferInputKey{}).(*transferInput)
 	h := Handle{Handle: f, w: w, ctx: ctx}
-	if copying, ok := ctx.Value(copyRequestKey{}).(*copyRequest); ok {
-		if flags&(os.O_WRONLY|os.O_RDWR) != 0 {
-			h.copyInput = copying.input
-		} else if !f.Node().IsDir() {
-			copying.input = &copyBody{ReadCloser: f, expected: f.Node().Size()}
-			h.copyReader = copying.input
-		}
+	if result == nil {
+		return h, nil
 	}
+	if result.method == "COPY" && flags&(os.O_WRONLY|os.O_RDWR) == 0 {
+		// x/net/webdav opens each source before its destination.
+		if !f.Node().IsDir() {
+			result.input = &putBody{ReadCloser: f, expected: f.Node().Size()}
+			h.copyReader = result.input
+		}
+		return h, nil
+	}
+	h.input = result.input
 	return h, nil
 }
 
@@ -664,11 +722,11 @@ type Handle struct {
 	vfs.Handle
 	w          *WebDAV
 	ctx        context.Context
-	copyReader *copyBody
-	copyInput  *copyBody
+	copyReader *putBody
+	input      *putBody
 }
 
-// Read reads from the handle and tracks COPY source completion.
+// Read tracks COPY source failures for the corresponding destination handle.
 func (h Handle) Read(p []byte) (int, error) {
 	if h.copyReader != nil {
 		return h.copyReader.Read(p)
@@ -676,9 +734,9 @@ func (h Handle) Read(p []byte) (int, error) {
 	return h.Handle.Read(p)
 }
 
-// Close closes the handle, abandoning a destination whose COPY source failed.
+// Close rejects interrupted PUT and COPY input before allowing VFS publication.
 func (h Handle) Close() error {
-	if body := h.copyInput; body != nil {
+	if body := h.input; body != nil {
 		reason := body.err
 		if reason == nil {
 			reason = h.ctx.Err()

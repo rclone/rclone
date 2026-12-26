@@ -903,13 +903,37 @@ func (f *Fs) listDir(ctx context.Context, container, directory, prefix string, a
 	return nil
 }
 
-// listContainers lists the containers
-func (f *Fs) listContainers(ctx context.Context) (entries fs.DirEntries, err error) {
-	var containers []swift.Container
+// containersAll returns the containers in the account.
+//
+// If listing the account is forbidden it returns the container named
+// after the user if that exists, otherwise the error from the listing.
+func (f *Fs) containersAll(ctx context.Context) (containers []swift.Container, err error) {
 	err = f.pacer.Call(func() (bool, error) {
 		containers, err = f.c.ContainersAll(ctx, nil)
 		return shouldRetry(ctx, err)
 	})
+	var swiftError *swift.Error
+	if !errors.As(err, &swiftError) || swiftError.StatusCode != http.StatusForbidden || f.c.UserName == "" {
+		return containers, err
+	}
+	// Some providers (eg Blomp) forbid listing the account and give
+	// each user one container named after their login.
+	var container swift.Container
+	containerErr := f.pacer.Call(func() (bool, error) {
+		var err error
+		container, _, err = f.c.Container(ctx, f.c.UserName)
+		return shouldRetry(ctx, err)
+	})
+	if containerErr != nil {
+		return nil, err
+	}
+	fs.Debugf(f, "Listing the account is forbidden so using container %q", f.c.UserName)
+	return []swift.Container{container}, nil
+}
+
+// listContainers lists the containers
+func (f *Fs) listContainers(ctx context.Context) (entries fs.DirEntries, err error) {
+	containers, err := f.containersAll(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("container listing failed: %w", err)
 	}
@@ -1056,11 +1080,7 @@ func (f *Fs) About(ctx context.Context) (usage *fs.Usage, err error) {
 			}
 		}
 	} else {
-		var containers []swift.Container
-		err = f.pacer.Call(func() (bool, error) {
-			containers, err = f.c.ContainersAll(ctx, nil)
-			return shouldRetry(ctx, err)
-		})
+		containers, err := f.containersAll(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("container listing failed: %w", err)
 		}
@@ -1302,7 +1322,7 @@ func (su *segmentedUpload) onFail() {
 		return
 	}
 	ctx := context.Background()
-	fs.Debugf(f, "Segment operation failed: bulk deleting failed segments")
+	fs.Debugf(f, "Segment operation failed: deleting failed segments")
 	if len(su.container) == 0 {
 		fs.Debugf(f, "Invalid segments container")
 		return
@@ -1311,9 +1331,9 @@ func (su *segmentedUpload) onFail() {
 		fs.Debugf(f, "No segments to delete")
 		return
 	}
-	_, err := f.c.BulkDelete(ctx, su.container, su.segments)
+	err := f.deleteSegments(ctx, su.container, su.segments)
 	if err != nil {
-		fs.Errorf(f, "Failed to bulk delete failed segments: %v", err)
+		fs.Errorf(f, "Failed to delete failed segments: %v", err)
 	}
 }
 
@@ -1601,11 +1621,41 @@ func (o *Object) removeSegmentsLargeObject(ctx context.Context, container string
 	if len(segments) == 0 {
 		return nil
 	}
-	_, err := o.fs.c.BulkDelete(ctx, container, segments)
+	err := o.fs.deleteSegments(ctx, container, segments)
 	if err != nil {
-		return fmt.Errorf("failed to delete bulk segments: %w", err)
+		return fmt.Errorf("failed to delete segments: %w", err)
 	}
 	return nil
+}
+
+// deleteSegments deletes segments from container with a bulk delete,
+// deleting them one by one if the server doesn't support that.
+//
+// It returns the first error encountered.
+func (f *Fs) deleteSegments(ctx context.Context, container string, segments []string) error {
+	_, err := f.c.BulkDelete(ctx, container, segments)
+	if err != swift.Forbidden {
+		return err
+	}
+	fs.Debugf(f, "Bulk delete not supported, deleting %d segments one by one", len(segments))
+	var firstErr error
+	for _, segment := range segments {
+		err = f.pacer.Call(func() (bool, error) {
+			err = f.c.ObjectDelete(ctx, container, segment)
+			// A bulk delete doesn't fail on missing segments either
+			if err == swift.ObjectNotFound {
+				err = nil
+			}
+			return shouldRetry(ctx, err)
+		})
+		if err != nil {
+			fs.Debugf(f, "Failed to delete segment %q: %v", segment, err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
 }
 
 // urlEncode encodes a string so that it is a valid URL

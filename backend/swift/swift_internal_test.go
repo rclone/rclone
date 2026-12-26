@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/fserrors"
-	"github.com/rclone/rclone/fs/fshttp"
+	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/rest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -192,11 +193,6 @@ func TestRedirectRefusesHTTPSDowngrade(t *testing.T) {
 	}))
 	defer origin.Close()
 
-	// The transport is a process wide singleton so it has to be
-	// rebuilt to trust the httptest certificate, and rebuilt again
-	// afterwards so later tests don't inherit that.
-	fshttp.ResetTransport()
-	t.Cleanup(fshttp.ResetTransport)
 	ctx, ci := fs.AddConfig(context.Background())
 	ci.InsecureSkipVerify = true
 	f := newTestFs(ctx, t, origin.URL)
@@ -273,4 +269,129 @@ func TestAuthRedirectRefusesToResendPassword(t *testing.T) {
 			assert.Equal(t, int32(0), otherHits.Load())
 		})
 	}
+}
+
+func TestInternalDeleteSegmentsWithoutBulkDelete(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu          sync.Mutex
+		bulkDeletes int
+		deleted     []string
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1.0":
+			w.Header().Set("X-Storage-Url", "http://"+r.Host+"/v1/AUTH_test")
+			w.Header().Set("X-Auth-Token", "token")
+		case r.URL.Query().Get("bulk-delete") == "1":
+			mu.Lock()
+			bulkDeletes++
+			mu.Unlock()
+			// Swift returns this when the bulk middleware isn't in the pipeline
+			w.WriteHeader(http.StatusForbidden)
+		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/missing"):
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			deleted = append(deleted, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	f := &Fs{
+		c: &swift.Connection{
+			UserName: "test",
+			ApiKey:   "test",
+			AuthUrl:  ts.URL + "/v1.0",
+		},
+		pacer: fs.NewPacer(ctx, pacer.NewS3(pacer.MinSleep(minSleep))),
+	}
+	segments := []string{"file/00000000", "file/00000001"}
+	want := []string{
+		"/v1/AUTH_test/segments/file/00000000",
+		"/v1/AUTH_test/segments/file/00000001",
+	}
+	check := func(t *testing.T) {
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, 1, bulkDeletes)
+		assert.Equal(t, want, deleted)
+		bulkDeletes, deleted = 0, nil
+	}
+
+	t.Run("RemoveLargeObject", func(t *testing.T) {
+		o := &Object{fs: f}
+		require.NoError(t, o.removeSegmentsLargeObject(ctx, "segments", segments))
+		check(t)
+	})
+
+	t.Run("FailedUpload", func(t *testing.T) {
+		su := &segmentedUpload{f: f, container: "segments", segments: segments}
+		su.onFail()
+		check(t)
+	})
+
+	t.Run("MissingSegment", func(t *testing.T) {
+		o := &Object{fs: f}
+		require.NoError(t, o.removeSegmentsLargeObject(ctx, "segments", append(segments, "file/missing")))
+		check(t)
+	})
+}
+
+// newForbiddenAccountFs makes an Fs for the root of a server which
+// forbids listing the account and has one container called container.
+func newForbiddenAccountFs(ctx context.Context, t *testing.T, user, container string) *Fs {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/AUTH_test":
+			http.Error(w, "<html><h1>Forbidden</h1></html>", http.StatusForbidden)
+		case "/v1/AUTH_test/" + container:
+			w.Header().Set("X-Container-Bytes-Used", "123")
+			w.Header().Set("X-Container-Object-Count", "4")
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	f, err := NewFs(ctx, "swift-test", "", configmap.Simple{
+		"user":        user,
+		"storage_url": srv.URL + "/v1/AUTH_test",
+		"auth_token":  testToken,
+		"chunk_size":  "5Gi",
+	})
+	require.NoError(t, err)
+	return f.(*Fs)
+}
+
+func TestInternalForbiddenAccountUsesUserContainer(t *testing.T) {
+	const user = "user@example.com"
+	ctx := context.Background()
+	f := newForbiddenAccountFs(ctx, t, user, user)
+
+	entries, err := f.List(ctx, "")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, user, entries[0].Remote())
+	assert.Equal(t, int64(123), entries[0].Size())
+
+	usage, err := f.About(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(123), *usage.Used)
+	assert.Equal(t, int64(4), *usage.Objects)
+}
+
+func TestInternalForbiddenAccountWithoutUserContainer(t *testing.T) {
+	ctx := context.Background()
+	f := newForbiddenAccountFs(ctx, t, "user@example.com", "other")
+
+	_, err := f.List(ctx, "")
+	require.ErrorContains(t, err, "Operation forbidden")
+
+	_, err = f.About(ctx)
+	require.ErrorContains(t, err, "Operation forbidden")
 }

@@ -763,6 +763,8 @@ backends:
    listretries: 5
  - backend: "kdrive"
    remote: "TestKdrive:"
+   # Deleted files go to the trash which counts against the quota
+   cleanup: true
    ignore:
      # The bisync normalization test fails as the kDrive server normalizes file names to NFC
      - TestBisyncRemoteRemote/normalization

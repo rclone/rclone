@@ -159,7 +159,7 @@ filter will prevent rclone from using [directory filter rules](#directory_filter
 as it will instead check every path against
 the supplied regular expression(s).
 
-Here is how the `{{regexp}}` is transformed into an full regular
+Here is how the `{{regexp}}` is transformed into a full regular
 expression to match the entire path:
 
 ```text
@@ -222,7 +222,7 @@ them into regular expressions.
 |             |         | `/dir/file.345` | `/dir/file.def` |
 | Regexp      | `*.{{jpe?g}}` | `/file.jpeg`     | `/file.png`    |
 |             |         | `/dir/file.jpg` | `/dir/file.jpeeg` |
-| Rooted Regexp | `/{{.*\.jpe?g}}` | `/file.jpeg`  | `/file.png`    |
+| Rooted Regexp | `/{{[^/]*\.jpe?g}}` | `/file.jpeg`  | `/file.png`    |
 |             |                  | `/file.jpg`   | `/dir/file.jpg` |
 
 ## How filter rules are applied to files {#how-filter-rules-work}

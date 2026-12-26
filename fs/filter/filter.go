@@ -40,16 +40,19 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read list of source-file names from file (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "files_from_raw",
 	Default: []string{},
 	Help:    "Read list of source-file names from file without any processing of lines (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "files_from0",
 	Default: []string{},
 	Help:    "Read list of source-file names from file using NUL as separator (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "min_age",
 	Default: fs.DurationOff,
@@ -91,6 +94,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read file filtering patterns from a file (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "exclude",
 	Default: []string{},
@@ -101,6 +105,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read file exclude patterns from file (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "include",
 	Default: []string{},
@@ -111,6 +116,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read file include patterns from file (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "metadata_filter",
 	Default: []string{},
@@ -121,6 +127,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read metadata filtering patterns from a file (use - to read from stdin)",
 	Groups:  "Filter,Metadata",
+	IsPath:  true,
 }, {
 	Name:    "metadata_exclude",
 	Default: []string{},
@@ -131,6 +138,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read metadata exclude patterns from file (use - to read from stdin)",
 	Groups:  "Filter,Metadata",
+	IsPath:  true,
 }, {
 	Name:    "metadata_include",
 	Default: []string{},
@@ -141,6 +149,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read metadata include patterns from file (use - to read from stdin)",
 	Groups:  "Filter,Metadata",
+	IsPath:  true,
 }}
 
 // Options configures the filter

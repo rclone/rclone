@@ -119,6 +119,7 @@ func init() {
 			Name:     "bearer_token_command",
 			Help:     "Command to run to get a bearer token.",
 			Advanced: true,
+			Exec:     true,
 		}, {
 			Name:     config.ConfigEncoding,
 			Help:     configEncodingHelp,
@@ -143,8 +144,9 @@ redirect chain. The exception is the directory listing and file
 download requests when auth_redirect is set, as that keeps all
 credentials across redirects.
 `,
-			Default:  fs.CommaSepList{},
-			Advanced: true,
+			Default:   fs.CommaSepList{},
+			Advanced:  true,
+			Sensitive: true,
 		}, {
 			Name:     "pacer_min_sleep",
 			Help:     "Minimum time to sleep between API calls.",
@@ -502,7 +504,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if len(opt.Headers)%2 != 0 {
 		return nil, errors.New("odd number of headers supplied")
 	}
-	fs.Debugf(nil, "found headers: %v", opt.Headers)
+	fs.Debugf(nil, "found headers: %s", fs.RedactValue(fs.GetConfig(ctx), opt.Headers.String()))
 
 	rootIsDir := strings.HasSuffix(root, "/")
 	root = strings.Trim(root, "/")
@@ -641,6 +643,9 @@ func (f *Fs) fetchBearerToken(cmd fs.SpaceSepList) (string, error) {
 		stderr bytes.Buffer
 		c      = exec.Command(cmd[0], cmd[1:]...)
 	)
+	if err := fs.CheckExec(c); err != nil {
+		return "", fmt.Errorf("bearer_token_command: %w", err)
+	}
 	c.Stdout = &stdout
 	c.Stderr = &stderr
 	var (

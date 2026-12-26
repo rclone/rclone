@@ -675,7 +675,7 @@ separators.) To address this particular issue, an additional `{MacFriendlyTime}`
 (or just `{mac}`) option is supported, which results in `2006-01-02 0304PM`.
 
 Note that `--conflict-suffix` is entirely separate from rclone's main
-[`--sufix`](/docs/#suffix-string) flag. This is intentional, as users may wish
+[`--suffix`](/docs/#suffix-string) flag. This is intentional, as users may wish
 to use both flags simultaneously, if also using
 [`--backup-dir`](#backup-dir1-and-backup-dir2).
 
@@ -1608,7 +1608,7 @@ personal files between one's home network, one's personal notebook when on the
 road, and with one's work computer. The routine data is not sensitive.
 For the sensitive data, configure an rclone [crypt remote](/crypt/) to point to
 a subdirectory within the local disk tree that is bisync'd to Dropbox,
-and then set up an bisync for this local crypt directory to a directory
+and then set up a bisync for this local crypt directory to a directory
 outside of the main sync tree.
 
 ### Linux server setup

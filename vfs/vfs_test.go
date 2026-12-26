@@ -13,6 +13,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -538,6 +539,10 @@ func TestFillInMissingSizes(t *testing.T) {
 			wantTotal: 20, wantFree: 5, wantUsed: 15,
 		},
 		{
+			total: 20, free: -1, used: 25,
+			wantTotal: 20, wantFree: 0, wantUsed: 25,
+		},
+		{
 			total: 20, free: -1, used: -1,
 			wantTotal: 20, wantFree: 20, wantUsed: 0,
 		},
@@ -579,4 +584,20 @@ func TestVFSIsMetadataFile(t *testing.T) {
 	rawName, found = vfs.isMetadataFile("leaf.metadata")
 	assert.Equal(t, "leaf", rawName)
 	assert.Equal(t, true, found)
+}
+
+// Check CreateSymlink reports a failure to write the link
+func TestVFSCreateSymlinkError(t *testing.T) {
+	ctx := context.Background()
+	f, err := mockfs.NewFs(ctx, "mock", "root", nil)
+	require.NoError(t, err)
+	opt := vfscommon.Opt
+	opt.Links = true
+	vfs := New(ctx, f, &opt)
+	defer vfs.Shutdown()
+
+	_, err = vfs.CreateSymlink("target", "link")
+	require.ErrorIs(t, err, mockfs.ErrNotImplemented)
+	_, err = vfs.Stat("link")
+	assert.ErrorIs(t, err, ENOENT)
 }

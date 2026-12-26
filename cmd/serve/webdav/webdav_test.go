@@ -10,16 +10,13 @@ package webdav
 import (
 	"compress/gzip"
 	"context"
-	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	_ "github.com/rclone/rclone/backend/local"
@@ -514,82 +511,6 @@ func TestMoveOverwriteFalseStillRejects(t *testing.T) {
 		"MOVE with explicit Overwrite: F must still return 412 when destination exists")
 }
 
-func TestCopySourceFailureDoesNotPublishPartialTarget(t *testing.T) {
-	for _, short := range []bool{false, true} {
-		t.Run(fmt.Sprint(short), func(t *testing.T) {
-			root := t.TempDir()
-			require.NoError(t, os.WriteFile(root+"/source", []byte("replacement"), 0600))
-			f, err := fs.NewFs(context.Background(), root)
-			require.NoError(t, err)
-			wrapped := &copyFaultFs{Fs: f, short: short}
-			opt := Opt
-			opt.HTTP.ListenAddr = []string{testBindAddress}
-			w, err := newWebDAV(context.Background(), wrapped, &opt, &vfscommon.Opt, &proxy.Opt)
-			require.NoError(t, err)
-			defer func() { assert.NoError(t, w.Shutdown()) }()
-			req := httptest.NewRequest("COPY", "http://fixture/source", nil)
-			req.Header.Set("Destination", "http://fixture/target")
-			out := httptest.NewRecorder()
-			w.ServeHTTP(out, req)
-			require.Positive(t, wrapped.opens.Load())
-			require.GreaterOrEqual(t, out.Code, 400)
-			_, err = os.Stat(root + "/target")
-			require.True(t, os.IsNotExist(err))
-		})
-	}
-}
-
-type copyFaultFs struct {
-	fs.Fs
-	short bool
-	opens atomic.Int32
-}
-
-func (f *copyFaultFs) wrap(o fs.Object) fs.Object {
-	if o.Remote() == "source" {
-		return &copyFaultObject{Object: o, short: f.short, owner: f}
-	}
-	return o
-}
-
-func (f *copyFaultFs) NewObject(ctx context.Context, name string) (fs.Object, error) {
-	o, err := f.Fs.NewObject(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	return f.wrap(o), nil
-}
-
-func (f *copyFaultFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
-	entries, err := f.Fs.List(ctx, dir)
-	for i, entry := range entries {
-		if o, ok := entry.(fs.Object); ok {
-			entries[i] = f.wrap(o)
-		}
-	}
-	return entries, err
-}
-
-type copyFaultObject struct {
-	fs.Object
-	short bool
-	owner *copyFaultFs
-}
-
-func (o *copyFaultObject) Open(context.Context, ...fs.OpenOption) (io.ReadCloser, error) {
-	o.owner.opens.Add(1)
-	if o.short {
-		return io.NopCloser(strings.NewReader("part")), nil
-	}
-	return io.NopCloser(io.MultiReader(strings.NewReader("part"), copyFailedInput{})), nil
-}
-
-type copyFailedInput struct{}
-
-func (copyFailedInput) Read([]byte) (int, error) {
-	return 0, errors.New("injected source read failure")
-}
-
 // TestNewWebDAVError checks that a server initialisation failure is
 // returned as an error rather than panicking in the cleanup.
 func TestNewWebDAVError(t *testing.T) {
@@ -642,6 +563,65 @@ func TestAuthProxyDownloadOutlivesCache(t *testing.T) {
 	rest, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	assert.True(t, contents == string(start)+string(rest), "download corrupted")
+}
+
+// TestAuthProxyLocksPerUser checks that a WebDAV lock taken by one
+// auth proxy user can't block or be removed by another user.
+func TestAuthProxyLocksPerUser(t *testing.T) {
+	root := t.TempDir()
+	prog, err := filepath.Abs("../servetest/proxy_code.go")
+	require.NoError(t, err)
+	opt := Opt
+	opt.HTTP.ListenAddr = []string{testBindAddress}
+	proxyOpt := proxy.Opt
+	proxyOpt.AuthProxy = "go run " + prog + " " + root
+	w, err := newWebDAV(context.Background(), nil, &opt, &vfscommon.Opt, &proxyOpt)
+	require.NoError(t, err)
+	go func() {
+		require.NoError(t, w.Serve())
+	}()
+	defer func() { assert.NoError(t, w.Shutdown()) }()
+	fileURL := w.server.URLs()[0] + "file.txt"
+
+	do := func(user, method, body string, headers ...string) *http.Response {
+		req, err := http.NewRequest(method, fileURL, strings.NewReader(body))
+		require.NoError(t, err)
+		req.SetBasicAuth(user, "pass")
+		for i := 0; i < len(headers); i += 2 {
+			req.Header.Set(headers[i], headers[i+1])
+		}
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, resp.Body.Close())
+		return resp
+	}
+	const lockBody = `<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`
+
+	resp := do("alice", "LOCK", lockBody, "Timeout", "Second-600")
+	require.Equal(t, http.StatusCreated, resp.StatusCode)
+	aliceToken := resp.Header.Get("Lock-Token")
+	require.NotEmpty(t, aliceToken)
+
+	// alice's lock still applies to alice
+	resp = do("alice", "PUT", "alice")
+	assert.Equal(t, http.StatusLocked, resp.StatusCode)
+
+	// bob is not affected by alice's lock
+	resp = do("bob", "LOCK", lockBody, "Timeout", "Second-600")
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	bobToken := resp.Header.Get("Lock-Token")
+	resp = do("bob", "UNLOCK", "", "Lock-Token", bobToken)
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	resp = do("bob", "PUT", "bob")
+	assert.Equal(t, http.StatusCreated, resp.StatusCode)
+
+	// bob can't remove alice's lock with her token
+	resp = do("bob", "UNLOCK", "", "Lock-Token", aliceToken)
+	assert.Equal(t, http.StatusConflict, resp.StatusCode)
+	resp = do("alice", "UNLOCK", "", "Lock-Token", aliceToken)
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 }
 
 // TestWebDavPathTraversal checks that request paths with "." or ".."

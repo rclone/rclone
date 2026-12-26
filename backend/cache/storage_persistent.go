@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/walk"
+	"github.com/rclone/rclone/lib/encoder"
 	bolt "go.etcd.io/bbolt"
 	"go.etcd.io/bbolt/errors"
 )
@@ -116,13 +118,20 @@ func (b *Persistent) String() string {
 func (b *Persistent) connect() error {
 	var err error
 
-	err = os.MkdirAll(b.dataPath, os.ModePerm)
+	err = os.MkdirAll(b.dataPath, 0700)
 	if err != nil {
 		return fmt.Errorf("failed to create a data directory %q: %w", b.dataPath, err)
 	}
-	b.db, err = bolt.Open(b.dbPath, 0644, &bolt.Options{Timeout: b.features.DbWaitTime})
+	// Caches created by older versions may be readable by other users
+	if err := os.Chmod(b.dataPath, 0700); err != nil {
+		fs.Logf(b, "Failed to make data directory private: %v", err)
+	}
+	b.db, err = bolt.Open(b.dbPath, 0600, &bolt.Options{Timeout: b.features.DbWaitTime})
 	if err != nil {
 		return fmt.Errorf("failed to open a cache connection to %q: %w", b.dbPath, err)
+	}
+	if err := os.Chmod(b.dbPath, 0600); err != nil {
+		fs.Logf(b, "Failed to make cache database private: %v", err)
 	}
 	if b.features.PurgeDb {
 		b.Purge()
@@ -138,6 +147,33 @@ func (b *Persistent) connect() error {
 
 	b.open = true
 	return nil
+}
+
+// diskPath returns the path on disk of the cached data for the remote path fp
+//
+// This is always inside the data directory. Leading ".." segments, which the
+// root of the Fs may have, are encoded. The names in fp come from the wrapped
+// remote so can't be trusted.
+func (b *Persistent) diskPath(fp string) string {
+	// cleaning leaves ".." segments only at the start of the path
+	segments := strings.Split(path.Clean(filepath.ToSlash(fp)), "/")
+	for i, segment := range segments {
+		if segment == ".." {
+			segments[i] = encoder.EncodeDot.Encode(segment)
+		}
+	}
+	return path.Join(b.dataPath, path.Join(segments...))
+}
+
+// chunkPath returns the path on disk of the chunk at offset of the remote path fp
+func (b *Persistent) chunkPath(fp string, offset int64) string {
+	return path.Join(b.diskPath(fp), strconv.FormatInt(offset, 10))
+}
+
+// removeData removes all the chunks on disk for the remote path fp
+func (b *Persistent) removeData(fp string) {
+	// safe to ignore errors as the files might not have been open
+	_ = os.RemoveAll(b.diskPath(fp))
 }
 
 // getBucket prepares and cleans a specific path of the form: /var/tmp and will iterate through each path component
@@ -328,10 +364,9 @@ func (b *Persistent) RemoveDir(fp string) error {
 	}
 
 	// delete chunks on disk
-	// safe to ignore as the files might not have been open
 	if err == nil {
-		_ = os.RemoveAll(path.Join(b.dataPath, fp))
-		_ = os.MkdirAll(b.dataPath, os.ModePerm)
+		b.removeData(fp)
+		_ = os.MkdirAll(b.dataPath, 0700)
 	}
 
 	return err
@@ -419,8 +454,7 @@ func (b *Persistent) RemoveObject(fp string) error {
 			fs.Debugf(fp, "couldn't delete obj from storage: %v", err)
 		}
 		// delete chunks on disk
-		// safe to ignore as the file might not have been open
-		_ = os.RemoveAll(path.Join(b.dataPath, fp))
+		b.removeData(fp)
 		return nil
 	})
 }
@@ -430,7 +464,7 @@ func (b *Persistent) ExpireObject(co *Object, withData bool) error {
 	co.CacheTs = time.Now().Add(time.Duration(-co.CacheFs.opt.InfoAge))
 	err := b.AddObject(co)
 	if withData {
-		_ = os.RemoveAll(path.Join(b.dataPath, co.abs()))
+		b.removeData(co.abs())
 	}
 	return err
 }
@@ -460,7 +494,7 @@ func (b *Persistent) HasEntry(remote string) bool {
 
 // HasChunk confirms the existence of a single chunk of an object
 func (b *Persistent) HasChunk(cachedObject *Object, offset int64) bool {
-	fp := path.Join(b.dataPath, cachedObject.abs(), strconv.FormatInt(offset, 10))
+	fp := b.chunkPath(cachedObject.abs(), offset)
 	if _, err := os.Stat(fp); !os.IsNotExist(err) {
 		return true
 	}
@@ -469,9 +503,7 @@ func (b *Persistent) HasChunk(cachedObject *Object, offset int64) bool {
 
 // GetChunk will retrieve a single chunk which belongs to a cached object or an error if it doesn't find it
 func (b *Persistent) GetChunk(cachedObject *Object, offset int64) ([]byte, error) {
-	var data []byte
-
-	fp := path.Join(b.dataPath, cachedObject.abs(), strconv.FormatInt(offset, 10))
+	fp := b.chunkPath(cachedObject.abs(), offset)
 	data, err := os.ReadFile(fp)
 	if err != nil {
 		return nil, err
@@ -482,10 +514,10 @@ func (b *Persistent) GetChunk(cachedObject *Object, offset int64) ([]byte, error
 
 // AddChunk adds a new chunk of a cached object
 func (b *Persistent) AddChunk(fp string, data []byte, offset int64) error {
-	_ = os.MkdirAll(path.Join(b.dataPath, fp), os.ModePerm)
+	filePath := b.chunkPath(fp, offset)
+	_ = os.MkdirAll(path.Dir(filePath), 0700)
 
-	filePath := path.Join(b.dataPath, fp, strconv.FormatInt(offset, 10))
-	err := os.WriteFile(filePath, data, os.ModePerm)
+	err := os.WriteFile(filePath, data, 0600)
 	if err != nil {
 		return err
 	}
@@ -580,7 +612,7 @@ func (b *Persistent) CleanChunksBySize(maxSize int64) {
 					fs.Errorf(ci.Path, "failed deleting chunk ts during cleanup (%v): %v", ci.Offset, err)
 					continue
 				}
-				err = os.Remove(path.Join(b.dataPath, ci.Path, strconv.FormatInt(ci.Offset, 10)))
+				err = os.Remove(b.chunkPath(ci.Path, ci.Offset))
 				if err == nil {
 					cntChunks++
 					needToClean -= ci.Size
@@ -704,7 +736,7 @@ func (b *Persistent) Purge() {
 	if err != nil {
 		fs.Errorf(b, "issue removing data folder: %v", err)
 	}
-	err = os.MkdirAll(b.dataPath, os.ModePerm)
+	err = os.MkdirAll(b.dataPath, 0700)
 	if err != nil {
 		fs.Errorf(b, "issue removing data folder: %v", err)
 	}
