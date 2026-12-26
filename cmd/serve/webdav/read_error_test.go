@@ -43,7 +43,7 @@ func TestReadMetadataErrorStatus(t *testing.T) {
 				opt.HTTP.ListenAddr = []string{"127.0.0.1:0"}
 				w, err := newWebDAV(context.Background(), f, &opt, &vfscommon.Opt, &proxy.Opt)
 				require.NoError(t, err)
-				defer w.Shutdown()
+				t.Cleanup(func() { require.NoError(t, w.Shutdown()) })
 				out := httptest.NewRecorder()
 				w.ServeHTTP(out, httptest.NewRequest(method, "http://fixture/existing", nil))
 				require.Positive(t, f.calls, "must actually exercise failed metadata lookup")

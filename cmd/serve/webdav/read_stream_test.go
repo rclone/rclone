@@ -66,7 +66,7 @@ func TestReadOpenFailureDoesNotSendSuccess(t *testing.T) {
 			vopt.ReadWait = 0
 			w, err := newWebDAV(context.Background(), f, &opt, &vopt, &proxy.Opt)
 			require.NoError(t, err)
-			defer w.Shutdown()
+			t.Cleanup(func() { require.NoError(t, w.Shutdown()) })
 			request := func() *httptest.ResponseRecorder {
 				r := httptest.NewRequest("GET", "http://fixture/file.bin", nil)
 				r.Header.Set("Range", span)
@@ -103,7 +103,7 @@ func TestDeferredReadHeadersPreserveBodylessResponses(t *testing.T) {
 	opt.HTTP.ListenAddr = []string{"127.0.0.1:0"}
 	w, err := newWebDAV(context.Background(), f, &opt, &vfscommon.Opt, &proxy.Opt)
 	require.NoError(t, err)
-	defer w.Shutdown()
+	t.Cleanup(func() { require.NoError(t, w.Shutdown()) })
 	for _, tc := range []struct {
 		method, path, span string
 		status             int
