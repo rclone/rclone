@@ -165,6 +165,7 @@ func NewFs(ctx context.Context, fsname, rpath string, cmap configmap.Mapper) (fs
 	}
 
 	stubFeatures := &fs.Features{
+		CaseInsensitive:          true,
 		CanHaveEmptyDirectories:  true,
 		IsLocal:                  true,
 		ReadMimeType:             true,
