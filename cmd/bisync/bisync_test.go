@@ -439,10 +439,10 @@ func (b *bisyncTest) cleanupAll() {
 		return
 	}
 	ctx := context.Background()
-	if b.parent1 != nil && !isLocal(b.parent1.Root()) {
+	if b.parent1 != nil && !b.parent1.Features().IsLocal {
 		_ = operations.Purge(ctx, b.parent1, "")
 	}
-	if b.parent2 != nil && !isLocal(b.parent2.Root()) {
+	if b.parent2 != nil && !b.parent2.Features().IsLocal {
 		_ = operations.Purge(ctx, b.parent2, "")
 	}
 	_ = os.RemoveAll(b.tempDir)
@@ -501,11 +501,11 @@ func (b *bisyncTest) runTestCase(ctx context.Context, t *testing.T, testCase str
 
 	// Prepare initial content
 	b.cleanupCase(ctx)
-	if isLocal(b.path1) {
-		b.mkdir(b.path1)
+	if b.fs1.Features().IsLocal {
+		b.mkdir(b.fs1.Root())
 	}
-	if isLocal(b.path2) {
-		b.mkdir(b.path2)
+	if b.fs2.Features().IsLocal {
+		b.mkdir(b.fs2.Root())
 	}
 	ctx = accounting.WithStatsGroup(ctx, random.String(8))
 	fstest.CheckListingWithPrecision(b.t, b.fs1, []fstest.Item{}, []string{}, b.fs1.Precision()) // verify starting from empty
@@ -695,17 +695,17 @@ func (b *bisyncTest) makeTempRemote(ctx context.Context, remote, subdir string) 
 
 func (b *bisyncTest) cleanupCase(ctx context.Context) {
 	if b.fs1 != nil {
-		if !isLocal(b.path1) {
+		if !b.fs1.Features().IsLocal {
 			_ = operations.Purge(ctx, b.fs1, "")
 		} else {
-			_ = os.RemoveAll(b.path1)
+			_ = os.RemoveAll(b.fs1.Root())
 		}
 	}
 	if b.fs2 != nil {
-		if !isLocal(b.path2) {
+		if !b.fs2.Features().IsLocal {
 			_ = operations.Purge(ctx, b.fs2, "")
 		} else {
-			_ = os.RemoveAll(b.path2)
+			_ = os.RemoveAll(b.fs2.Root())
 		}
 	}
 	_ = os.RemoveAll(b.workDir)
