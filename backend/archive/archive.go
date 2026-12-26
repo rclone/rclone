@@ -617,7 +617,7 @@ func (o *Object) SetTier(tier string) error {
 	if doer, ok := o.Object.(fs.SetTierer); ok {
 		return doer.SetTier(tier)
 	}
-	return errors.New("SetTier not supported")
+	return fs.ErrorNotImplemented
 }
 
 // MimeType returns the MIME type of the underlying object if known
