@@ -63,6 +63,9 @@ func TestPutLengthFraming(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPut, "http://fixture/item", body)
 			req.Header.Set("Expect", "100-continue")
 			req.ContentLength = tc.length
+			if tc.length < 0 {
+				req.TransferEncoding = []string{"chunked"}
+			}
 			if tc.hint != "" {
 				req.Header.Set("X-Expected-Entity-Length", tc.hint)
 			}
@@ -95,7 +98,9 @@ func TestStreamingPutSizeHint(t *testing.T) {
 		hint   string
 		want   int64
 	}{
-		{"known", 2 << 20, "", 2 << 20}, {"unknown", -1, "", -1}, {"chunked", -1, "6310512927", 6310512927},
+		{"known", 2 << 20, "", 2 << 20},
+		{"unknown", -1, "", -1},
+		{"chunked", -1, "2097152", 2 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			observed := make(chan int64, 1)
@@ -109,6 +114,9 @@ func TestStreamingPutSizeHint(t *testing.T) {
 			})
 			req := httptest.NewRequest(http.MethodPut, "http://fixture/sized.bin", strings.NewReader(strings.Repeat("a", 2<<20)))
 			req.ContentLength = tc.length
+			if tc.length < 0 {
+				req.TransferEncoding = []string{"chunked"}
+			}
 			if tc.hint != "" {
 				req.Header.Set("X-Expected-Entity-Length", tc.hint)
 			}
@@ -139,4 +147,13 @@ func TestInvalidUploadLength(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, out.Code)
 		require.Equal(t, 6, body.Len())
 	}
+}
+
+func TestLargeUploadSizeHint(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPut, "http://fixture/large.bin", nil)
+	req.ContentLength = -1
+	req.Header.Set("X-Expected-Entity-Length", "6310512927")
+	size, err := putExpectedLength(req)
+	require.NoError(t, err)
+	require.Equal(t, int64(6310512927), size)
 }
