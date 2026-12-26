@@ -48,7 +48,7 @@ func checkPropfindListings(t *testing.T, directory string) {
 	vopt.DirCacheTime = 0
 	w, err := newWebDAV(context.Background(), f, &opt, &vopt, &proxy.Opt)
 	require.NoError(t, err)
-	defer w.Shutdown()
+	t.Cleanup(func() { require.NoError(t, w.Shutdown()) })
 	query := func() string {
 		f.calls.Store(0)
 		req := httptest.NewRequest("PROPFIND", "http://fixture/"+directory, nil)
