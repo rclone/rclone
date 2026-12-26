@@ -84,14 +84,16 @@ func (fh *WriteFileHandle) openPending() (err error) {
 		// process would die, and if it were recovered without reporting then
 		// whoever is waiting on the result would wait forever.
 		defer func() {
-			// Close the pipeReader so the pipeWriter fails with ErrClosedPipe
-			_ = pipeReader.Close()
+			// Preserve early backend rejections for callers still writing the
+			// request body. io.Copy reports the write error before Close.
+			_ = pipeReader.CloseWithError(err)
 			fh.o = o
 			fh.result <- err
 		}()
 		defer vfscommon.RecoverPanic(fh.remote, &err)
-		// NB Rcat deals with Stats.Transferring, etc.
-		o, err = operations.Rcat(fh.ctx, fh.file.Fs(), fh.remote, pipeReader, time.Now(), nil)
+		// Rcat closes its input before returning. Retain ownership of the
+		// pipe so that the first Close can include the actual upload error.
+		o, err = operations.Rcat(fh.ctx, fh.file.Fs(), fh.remote, io.NopCloser(pipeReader), time.Now(), nil)
 		if err != nil {
 			fs.Errorf(fh.remote, "WriteFileHandle.New Rcat failed: %v", err)
 		}
