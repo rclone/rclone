@@ -25,6 +25,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/flags"
 	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/rc"
 	libhttp "github.com/rclone/rclone/lib/http"
 	"github.com/rclone/rclone/lib/http/serve"
@@ -449,7 +450,12 @@ func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		var u *url.URL
 		u, err = url.Parse(r.Header.Get("Destination"))
 		if err == nil {
-			err = checkPath(strings.TrimPrefix(u.Path, w.opt.HTTP.BaseURL))
+			dst := strings.TrimPrefix(u.Path, w.opt.HTTP.BaseURL)
+			err = checkPath(dst)
+			if err == nil && w.overlappingTrees(r.Context(), urlPath, dst) {
+				http.Error(rw, "Overlapping source and destination", http.StatusForbidden)
+				return
+			}
 		}
 	}
 	if err != nil {
@@ -613,6 +619,21 @@ func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.F
 		return nil, err
 	}
 	return Handle{Handle: f, w: w, ctx: ctx}, nil
+}
+
+// Reject overlapping paths even for missing destinations. A recursive COPY
+// could otherwise create its own child, or an overwrite erase its source.
+func (w *WebDAV) overlappingTrees(ctx context.Context, source, destination string) bool {
+	v, err := w.getVFS(ctx)
+	if err != nil {
+		return true
+	}
+	fold := v.Opt.CaseInsensitive || v.Fs().Features().CaseInsensitive
+	key := func(name string) string {
+		return operations.ToNormal(strings.TrimPrefix(path.Clean("/"+name), "/"), true, fold)
+	}
+	src, dst := key(source), key(destination)
+	return src == "" || dst == "" || strings.HasPrefix(src+"/", dst+"/") || strings.HasPrefix(dst+"/", src+"/")
 }
 
 // RemoveAll removes a file or a directory and its contents
