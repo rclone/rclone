@@ -370,6 +370,35 @@ only useful for reading.
 				}},
 			},
 			{
+				Name: "change_notify",
+				Help: `Notice changes made to the files by other programs.
+
+Normally rclone mount and rclone serve only notice changes made to the
+files outside of rclone when ` + "`--dir-cache-time`" + ` expires. If you set this
+flag then most changes will be noticed within ` + "`--poll-interval`" + `.
+
+Rclone looks at all the files and directories when it starts, including
+those on other file systems unless ` + "`--one-file-system`" + ` is set. It needs
+one inotify watch for each directory, however many files are in it. If
+there are more directories than the ` + "`fs.inotify.max_user_watches`" + `
+sysctl allows then changes in the rest aren't noticed any sooner.
+
+Other changes which aren't noticed any sooner include:
+
+- changes to a file which is still open for writing
+- changes made without opening the file, such as by ` + "`truncate(2)`" + `
+- changes to a file made through another hard link to it
+- changes made by other computers to a network file system
+- changes in file systems mounted after rclone started
+- changes in a directory which is mounted in two places, which are only
+  noticed in one of them
+- changes in directories which are symlinks with ` + "`--copy-links`" + `
+
+This is only supported on Linux.`,
+				Default:  false,
+				Advanced: true,
+			},
+			{
 				Name:     "hashes",
 				Help:     `Comma separated list of supported checksum types.`,
 				Default:  fs.CommaSepList{},
@@ -403,6 +432,7 @@ type Options struct {
 	NoSetModTime           bool                 `config:"no_set_modtime"`
 	FatalIfNoSpace         bool                 `config:"fatal_if_no_space"`
 	TimeType               timeType             `config:"time_type"`
+	ChangeNotify           bool                 `config:"change_notify"`
 	Hashes                 fs.CommaSepList      `config:"hashes"`
 	Enc                    encoder.MultiEncoder `config:"encoding"`
 	NoClone                bool                 `config:"no_clone"`
@@ -509,6 +539,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if opt.NoClone {
 		// Disable server-side copy when --local-no-clone is set
 		f.features.Copy = nil
+	}
+	if !opt.ChangeNotify {
+		f.features.ChangeNotify = nil
 	}
 
 	// Check to see if this points to a file
