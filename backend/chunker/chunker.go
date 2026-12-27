@@ -1820,7 +1820,7 @@ func (f *Fs) okForServerSide(ctx context.Context, src fs.Object, opName string) 
 		_ = obj.readMetadata(ctx)
 	}
 	requireMetaHash := obj.isComposite() && f.opt.MetaFormat == "simplejson"
-	if !requireMetaHash && !f.hashAll {
+	if (!f.useMD5 && !f.useSHA1) || (!requireMetaHash && !f.hashAll) {
 		ok = true // hash is not required for metadata
 		return
 	}
