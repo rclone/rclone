@@ -215,14 +215,19 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 			}
 		}
 	}
-	if sOff == 0 && eOff < 0 {
-		return o.fs.client.FilesGet(o.fs.mountID, o.fullPath())
+	var span *koofrclient.FileSpan // stays nil to get the whole file
+	if sOff != 0 || eOff >= 0 {
+		span = &koofrclient.FileSpan{
+			Start: sOff,
+			End:   eOff,
+		}
 	}
-	span := &koofrclient.FileSpan{
-		Start: sOff,
-		End:   eOff,
-	}
-	return o.fs.client.FilesGetRange(o.fs.mountID, o.fullPath(), span)
+	var in io.ReadCloser
+	err := o.fs.call(ctx, func() (err error) {
+		in, err = o.fs.client.FilesGetRange(o.fs.mountID, o.fullPath(), span)
+		return err
+	})
+	return in, err
 }
 
 // Update updates the Object contents
@@ -241,7 +246,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	if err != nil {
 		return err
 	}
-	info, err := o.fs.client.FilesPutWithOptions(o.fs.mountID, dirPath, name, in, putopts)
+	info, err := o.fs.filesPut(ctx, dirPath, name, in, putopts)
 	if err != nil {
 		return err
 	}
@@ -251,7 +256,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 
 // Remove deletes the remote Object
 func (o *Object) Remove(ctx context.Context) error {
-	return o.fs.client.FilesDelete(o.fs.mountID, o.fullPath())
+	return o.fs.call(ctx, func() error {
+		return o.fs.client.FilesDelete(o.fs.mountID, o.fullPath())
+	})
 }
 
 // Name returns the name of the Fs
@@ -437,7 +444,7 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 	if err != nil {
 		return nil, err
 	}
-	info, err := f.client.FilesPutWithOptions(f.mountID, dirPath, name, in, putopts)
+	info, err := f.filesPut(ctx, dirPath, name, in, putopts)
 	if err != nil {
 		return nil, translateErrorsObject(err)
 	}
@@ -457,8 +464,8 @@ func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 // retried. It returns the err as a convenience.
 //
 // Rate limiting (429) and service unavailable (503) are retried, honouring
-// any Retry-After header, as well as errors fserrors.ShouldRetry considers
-// transient.
+// any Retry-After header. Network errors are not, because that can cause a
+// significant delay when the connection is down.
 func shouldRetry(ctx context.Context, err error) (bool, error) {
 	if fserrors.ContextError(ctx, &err) {
 		return false, err
@@ -469,7 +476,7 @@ func shouldRetry(ctx context.Context, err error) (bool, error) {
 		}
 		return true, err
 	}
-	return fserrors.ShouldRetry(err), err
+	return false, err
 }
 
 // filesInfo calls client.FilesInfo with retries
@@ -488,6 +495,17 @@ func (f *Fs) filesList(ctx context.Context, fullPath string) (files []koofrclien
 		return shouldRetry(ctx, err)
 	})
 	return files, err
+}
+
+// filesPut calls client.FilesPutWithOptions without retries, because the
+// data to upload can only be read once. After a 429 or 503 it returns an
+// error that tells the caller to open the file again and retry.
+func (f *Fs) filesPut(ctx context.Context, dirPath, name string, in io.Reader, putopts *koofrclient.PutOptions) (info *koofrclient.FileInfo, err error) {
+	err = f.pacer.CallNoRetry(func() (bool, error) {
+		info, err = f.client.FilesPutWithOptions(f.mountID, dirPath, name, in, putopts)
+		return shouldRetry(ctx, err)
+	})
+	return info, err
 }
 
 // call runs fn with retries
