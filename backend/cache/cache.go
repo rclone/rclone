@@ -322,7 +322,7 @@ type Options struct {
 // Fs represents a wrapped fs.Fs
 type Fs struct {
 	fs.Fs
-	wrapper fs.Fs
+	wrapper fs.WeakFs
 
 	name     string
 	root     string
@@ -1821,20 +1821,17 @@ func (f *Fs) UnWrap() fs.Fs {
 
 // WrapFs returns the Fs that is wrapping this Fs
 func (f *Fs) WrapFs() fs.Fs {
-	return f.wrapper
+	return f.wrapper.Value()
 }
 
 // SetWrapper sets the Fs that is wrapping this Fs
 func (f *Fs) SetWrapper(wrapper fs.Fs) {
-	f.wrapper = wrapper
+	f.wrapper = fs.NewWeakFs(wrapper)
 }
 
 // isWrappedByCrypt checks if this is wrapped by a crypt remote
 func (f *Fs) isWrappedByCrypt() (*crypt.Fs, bool) {
-	if f.wrapper == nil {
-		return nil, false
-	}
-	c, ok := f.wrapper.(*crypt.Fs)
+	c, ok := f.wrapper.Value().(*crypt.Fs)
 	return c, ok
 }
 

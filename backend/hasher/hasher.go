@@ -68,7 +68,7 @@ type Fs struct {
 	fs.Fs
 	name     string
 	root     string
-	wrapper  fs.Fs
+	wrapper  fs.WeakFs
 	features *fs.Features
 	opt      *Options
 	db       *kv.DB
@@ -216,10 +216,10 @@ func (f *Fs) String() string {
 func (f *Fs) UnWrap() fs.Fs { return f.Fs }
 
 // WrapFs returns the Fs that is wrapping this Fs
-func (f *Fs) WrapFs() fs.Fs { return f.wrapper }
+func (f *Fs) WrapFs() fs.Fs { return f.wrapper.Value() }
 
 // SetWrapper sets the Fs that is wrapping this Fs
-func (f *Fs) SetWrapper(wrapper fs.Fs) { f.wrapper = wrapper }
+func (f *Fs) SetWrapper(wrapper fs.Fs) { f.wrapper = fs.NewWeakFs(wrapper) }
 
 // Wrap base entries into hasher entries.
 func (f *Fs) wrapEntries(baseEntries fs.DirEntries) (hashEntries fs.DirEntries, err error) {

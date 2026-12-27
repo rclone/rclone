@@ -380,7 +380,7 @@ type Fs struct {
 	name         string
 	root         string
 	base         fs.Fs          // remote wrapped by chunker overlay
-	wrapper      fs.Fs          // wrapper is used by SetWrapper
+	wrapper      fs.WeakFs      // wrapper is used by SetWrapper
 	useMeta      bool           // false if metadata format is 'none'
 	useMD5       bool           // mutually exclusive with useSHA1
 	useSHA1      bool           // mutually exclusive with useMD5
@@ -1973,12 +1973,12 @@ func (f *Fs) UnWrap() fs.Fs {
 
 // WrapFs returns the Fs that is wrapping this Fs
 func (f *Fs) WrapFs() fs.Fs {
-	return f.wrapper
+	return f.wrapper.Value()
 }
 
 // SetWrapper sets the Fs that is wrapping this Fs
 func (f *Fs) SetWrapper(wrapper fs.Fs) {
-	f.wrapper = wrapper
+	f.wrapper = fs.NewWeakFs(wrapper)
 }
 
 // ChangeNotify calls the passed function with a path

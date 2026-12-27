@@ -691,6 +691,9 @@ So when the backend is idle, with no calls in progress:
   backend.
 - **Don't** rely on `Shutdown` to stop background work: a backend may
   never be shut down before rclone exits.
+- **Do** hold the `Fs` passed to `SetWrapper` with `fs.WeakFs`. The
+  backend being wrapped is shared through the fs cache, so a normal
+  reference would keep its wrapper alive for as long as it is.
 
 A goroutine counts while it is blocked, for example waiting on a
 channel or a timer. A timer made with `time.NewTimer` or

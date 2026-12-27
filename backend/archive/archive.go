@@ -79,7 +79,7 @@ type Fs struct {
 	opt      Options      // options for this Fs
 	root     string       // the path we are working on
 	f        fs.Fs        // remote we are wrapping
-	wrapper  fs.Fs        // fs that wraps us
+	wrapper  fs.WeakFs    // fs that wraps us
 
 	mu       sync.Mutex          // protects the below
 	archives map[string]*archive // the archives we have, by path
@@ -657,12 +657,12 @@ func (f *Fs) UnWrap() fs.Fs {
 
 // WrapFs returns the Fs that is wrapping this Fs
 func (f *Fs) WrapFs() fs.Fs {
-	return f.wrapper
+	return f.wrapper.Value()
 }
 
 // SetWrapper sets the Fs that is wrapping this Fs
 func (f *Fs) SetWrapper(wrapper fs.Fs) {
-	f.wrapper = wrapper
+	f.wrapper = fs.NewWeakFs(wrapper)
 }
 
 // OpenChunkWriter returns the chunk size and a ChunkWriter
