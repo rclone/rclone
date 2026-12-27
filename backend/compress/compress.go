@@ -533,9 +533,9 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 func checkCompressAndType(in io.Reader, compressionMode int, modeHandler compressionModeHandler) (newReader io.Reader, compressible bool, mimeType string, err error) {
 	in, wrap := accounting.UnWrap(in)
 	buf := make([]byte, heuristicBytes)
-	n, err := in.Read(buf)
+	n, err := io.ReadFull(in, buf)
 	buf = buf[:n]
-	if err != nil && err != io.EOF {
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return nil, false, "", err
 	}
 	mime := mimetype.Detect(buf)
