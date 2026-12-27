@@ -7,6 +7,8 @@ import (
 
 	_ "github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/filter"
+	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fstest"
 	"github.com/stretchr/testify/require"
 )
@@ -176,6 +178,27 @@ func TestRecursiveTouchDirWithFiles(t *testing.T) {
 	recursive = false
 	require.NoError(t, err)
 	fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{file1, file2, file3}, []string{"a", "a/b", "a/b/c"}, fs.ModTimeNotSupported)
+}
+
+func TestTouchDirRootedFilter(t *testing.T) {
+	r := fstest.NewRun(t)
+	ctx, fi := filter.AddConfig(context.Background())
+	require.NoError(t, fi.Add(false, "/keep.txt"))
+
+	oldRecursive, oldTime := recursive, timeAsArgument
+	t.Cleanup(func() {
+		recursive, timeAsArgument = oldRecursive, oldTime
+	})
+	recursive = true
+	timeAsArgument = "2024-01-02T03:04:05Z"
+	keep := r.WriteObject(ctx, "dir/keep.txt", "top", t1)
+	nested := r.WriteObject(ctx, "dir/sub/keep.txt", "nested", t1)
+
+	dir := fspath.JoinRootPath(fs.ConfigStringFull(r.Fremote), "dir")
+	f, remote := newFsDst([]string{dir})
+	require.NoError(t, touch(ctx, f, remote, dir))
+	nested.ModTime = fstest.Time(timeAsArgument)
+	r.CheckRemoteItems(t, keep, nested)
 }
 
 func TestTouchWithMetadata(t *testing.T) {
