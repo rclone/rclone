@@ -223,7 +223,6 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (outFs fs
 		f:        wrappedFs,
 		archives: make(map[string]*archive),
 	}
-	cache.PinUntilFinalized(f.f, f)
 	// the features here are ones we could support, and they are
 	// ANDed with the ones from wrappedFs
 	f.features = (&fs.Features{

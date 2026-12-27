@@ -197,7 +197,6 @@ func NewFs(ctx context.Context, fsname, rpath string, cmap configmap.Mapper) (fs
 	// Enable ListP always
 	f.features.ListP = f.ListP
 
-	cache.PinUntilFinalized(f.Fs, f)
 	return f, err
 }
 

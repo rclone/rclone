@@ -400,7 +400,6 @@ func NewFs(ctx context.Context, name, rootPath string, m configmap.Mapper) (fs.F
 		cleanupChan:      make(chan bool, 1),
 		notifiedRemotes:  make(map[string]bool),
 	}
-	cache.PinUntilFinalized(f.Fs, f)
 	rps := rate.Inf
 	if opt.Rps > 0 {
 		rps = rate.Limit(float64(opt.Rps))

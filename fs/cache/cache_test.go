@@ -212,8 +212,8 @@ func TestPinFile(t *testing.T) {
 	Pin(f2)
 	assert.Equal(t, 1, Entries())
 	pinned, unpinned := EntriesWithPinCount()
-	assert.Equal(t, 1, pinned)
-	assert.Equal(t, 0, unpinned)
+	assert.Equal(t, 0, pinned) // pinning does nothing
+	assert.Equal(t, 1, unpinned)
 
 	Unpin(f2)
 	assert.Equal(t, 1, Entries())
@@ -237,8 +237,8 @@ func TestPinFile(t *testing.T) {
 	Pin(f3)
 	assert.Equal(t, 1, Entries())
 	pinned, unpinned = EntriesWithPinCount()
-	assert.Equal(t, 1, pinned)
-	assert.Equal(t, 0, unpinned)
+	assert.Equal(t, 0, pinned) // pinning does nothing
+	assert.Equal(t, 1, unpinned)
 
 	Unpin(f3)
 	assert.Equal(t, 1, Entries())
@@ -249,8 +249,8 @@ func TestPinFile(t *testing.T) {
 	Pin(parent)
 	assert.Equal(t, 1, Entries())
 	pinned, unpinned = EntriesWithPinCount()
-	assert.Equal(t, 1, pinned)
-	assert.Equal(t, 0, unpinned)
+	assert.Equal(t, 0, pinned) // pinning does nothing
+	assert.Equal(t, 1, unpinned)
 
 	Unpin(parent)
 	assert.Equal(t, 1, Entries())

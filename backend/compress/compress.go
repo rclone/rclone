@@ -252,7 +252,6 @@ func NewFs(ctx context.Context, name, rpath string, m configmap.Mapper) (fs.Fs, 
 		mode:        compressionMode,
 		modeHandler: modeHandler,
 	}
-	cache.PinUntilFinalized(f.Fs, f)
 	// Correct root if definitely pointing to a file
 	if err == fs.ErrorIsFile {
 		f.root = path.Dir(f.root)

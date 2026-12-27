@@ -3,7 +3,6 @@ package cache
 
 import (
 	"context"
-	"fmt"
 	"reflect"
 	"runtime"
 	"strings"
@@ -251,39 +250,22 @@ func GetFn(ctx context.Context, fsString string, create func(ctx context.Context
 	return f, getError(fsString, err) // ensure fs.ErrorIsFile is returned when necessary
 }
 
-// Pin f into the cache until Unpin is called
-func Pin(f fs.Fs) {
-	createOnFirstUse()
-	c.Pin(fs.ConfigString(f))
-}
-
-// PinUntilFinalized pins f into the cache until x is garbage collected
+// Pin does nothing. The cache returns a backend for as long as it is
+// in use, so it doesn't need pinning.
 //
-// x must be a pointer, and f must not refer to x.
-func PinUntilFinalized(f fs.Fs, x any) {
-	Pin(f)
-	// A cleanup runs even if x refers to itself, which a finalizer
-	// doesn't, and backends usually do through their features
-	ptr := reflect.ValueOf(x)
-	if ptr.Kind() != reflect.Pointer {
-		panic(fmt.Sprintf("PinUntilFinalized: %T is not a pointer", x))
-	}
-	runtime.AddCleanup((*byte)(ptr.UnsafePointer()), Unpin, f)
-}
+// Deprecated: there is no need to pin backends.
+func Pin(f fs.Fs) {}
 
-// Unpin f from the cache
-func Unpin(f fs.Fs) {
-	createOnFirstUse()
-	c.Unpin(fs.ConfigString(f))
-}
+// PinUntilFinalized does nothing. The cache returns a backend for as
+// long as it is in use, so it doesn't need pinning.
+//
+// Deprecated: there is no need to pin backends.
+func PinUntilFinalized(f fs.Fs, x any) {}
 
-// To avoid circular dependencies these are filled in by fs/rc/jobs/job.go
-var (
-	// JobGetJobID for internal use only
-	JobGetJobID func(context.Context) (int64, bool)
-	// JobOnFinish for internal use only
-	JobOnFinish func(int64, func()) (func(), error)
-)
+// Unpin does nothing.
+//
+// Deprecated: there is no need to pin backends.
+func Unpin(f fs.Fs) {}
 
 // Get gets an fs.Fs named fsString either from the cache or creates it afresh
 func Get(ctx context.Context, fsString string) (f fs.Fs, err error) {
@@ -294,22 +276,7 @@ func Get(ctx context.Context, fsString string) (f fs.Fs, err error) {
 	newCtx := context.Background()
 	newCtx = fs.CopyConfig(newCtx, ctx)
 	newCtx = filter.CopyConfig(newCtx, ctx)
-	f, err = GetFn(newCtx, fsString, fs.NewFs)
-	if f == nil || (err != nil && err != fs.ErrorIsFile) {
-		return f, err
-	}
-	// If this is part of an rc job then pin the backend until it finishes
-	if JobOnFinish != nil && JobGetJobID != nil {
-		if jobID, ok := JobGetJobID(ctx); ok {
-			// fs.Debugf(f, "Pin for job %d", jobID)
-			Pin(f)
-			_, _ = JobOnFinish(jobID, func() {
-				// fs.Debugf(f, "Unpin for job %d", jobID)
-				Unpin(f)
-			})
-		}
-	}
-	return f, err
+	return GetFn(newCtx, fsString, fs.NewFs)
 }
 
 // GetArr gets []fs.Fs from []fsStrings either from the cache or creates it afresh

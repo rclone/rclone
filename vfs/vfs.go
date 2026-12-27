@@ -37,7 +37,6 @@ import (
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/rc"
@@ -267,11 +266,6 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	if vfs.Opt.Links {
 		fs.Logf(f, "Symlinks support enabled")
 	}
-
-	// Pin the Fs into the cache so that when we use cache.NewFs
-	// with the same remote string we get this one. The Pin is
-	// removed when the vfs is finalized
-	cache.PinUntilFinalized(f, vfs)
 
 	// Refresh the dircache if required
 	if vfs.Opt.Refresh {
