@@ -1665,6 +1665,11 @@ again from scratch, which makes it more efficient.
 This flag sets the time that the remotes are cached for. If you set it
 to `0` (or negative) then rclone won't cache the remotes at all.
 
+A remote which is still in use, for example by a mount or a running
+transfer, is found again by later API calls even after it has expired
+from the cache, so they share it. This doesn't happen if the flag is
+set to `0`.
+
 Note that if you use some flags, eg `--backup-dir` and if this is set
 to `0` rclone may build two remotes (one for the source or destination
 and one for the `--backup-dir` where it may have only built one

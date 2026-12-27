@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
+	"weak"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/filter"
@@ -22,6 +24,72 @@ var (
 	remap          = map[string]string{} // map user supplied names to canonical names - [fsString]canonicalName
 	childParentMap = map[string]string{} // tracks a one-to-many relationship between parent dirs and their direct children files - [child]parent
 )
+
+// live holds the backends the cache has held, which may still be in
+// use - [canonicalName]liveEntry. It is protected by mu.
+var live = map[string]liveEntry{}
+
+// liveEntry is a weak pointer to a backend the cache has held, so it
+// can be found while it is still in use after it has gone from the
+// cache.
+type liveEntry struct {
+	ptr weak.Pointer[byte]
+	typ reflect.Type // the type ptr points to
+	err error        // the error the backend was cached with
+}
+
+// liveKey identifies a liveEntry for removeLive
+type liveKey struct {
+	key string
+	ptr weak.Pointer[byte]
+}
+
+// addLive notes that f is cached under key with err, so it can be
+// found for as long as it is in use.
+//
+// A backend which isn't a pointer can't be found once it has gone
+// from the cache.
+func addLive(key string, f fs.Fs, err error) {
+	v := reflect.ValueOf(f)
+	if v.Kind() != reflect.Pointer || v.IsNil() || v.Type().Elem().Size() == 0 {
+		return
+	}
+	ptr := (*byte)(v.UnsafePointer())
+	entry := liveEntry{ptr: weak.Make(ptr), typ: v.Type().Elem(), err: err}
+	mu.Lock()
+	old, found := live[key]
+	live[key] = entry
+	mu.Unlock()
+	if found && old.ptr == entry.ptr {
+		return // it has a cleanup already
+	}
+	runtime.AddCleanup(ptr, removeLive, liveKey{key: key, ptr: entry.ptr})
+}
+
+// removeLive removes a garbage collected backend from live
+func removeLive(k liveKey) {
+	mu.Lock()
+	defer mu.Unlock()
+	if entry, found := live[k.key]; found && entry.ptr == k.ptr {
+		delete(live, k.key)
+	}
+}
+
+// getLive returns the backend cached under key if it is still in
+// use, and the error it was cached with.
+func getLive(key string) (f fs.Fs, ok bool, err error) {
+	mu.Lock()
+	entry, found := live[key]
+	mu.Unlock()
+	if !found {
+		return nil, false, nil
+	}
+	ptr := entry.ptr.Value()
+	if ptr == nil {
+		return nil, false, nil
+	}
+	return reflect.NewAt(entry.typ, unsafe.Pointer(ptr)).Interface().(fs.Fs), true, entry.err
+}
 
 func init() {
 	fs.AddReloadHook(reloadExpire)
@@ -106,6 +174,13 @@ func getError(fsString string, err error) error {
 	return nil
 }
 
+// useLive returns true if a backend still in use may be returned after
+// it has gone from the cache. Setting the expiry duration to 0 turns
+// this off with the rest of the cache.
+func useLive() bool {
+	return fs.GetConfig(context.Background()).FsCacheExpireDuration > 0
+}
+
 // GetFn gets an fs.Fs named fsString either from the cache or creates
 // it afresh with the create function
 func GetFn(ctx context.Context, fsString string, create func(ctx context.Context, fsString string) (fs.Fs, error)) (f fs.Fs, err error) {
@@ -113,6 +188,13 @@ func GetFn(ctx context.Context, fsString string, create func(ctx context.Context
 	canonicalFsString := Canonicalize(fsString)
 	created := false
 	value, err := c.Get(canonicalFsString, func(canonicalFsString string) (f any, ok bool, err error) {
+		// A backend which has gone from the cache but is still in
+		// use is reused, so everything using a remote shares one
+		if useLive() {
+			if f, ok, err := getLive(canonicalFsString); ok {
+				return f, true, err
+			}
+		}
 		f, err = create(ctx, fsString) // always create the backend with the original non-canonicalised string
 		ok = err == nil || err == fs.ErrorIsFile
 		created = ok
@@ -131,13 +213,25 @@ func GetFn(ctx context.Context, fsString string, create func(ctx context.Context
 		// Check we stored the Fs at the canonical name
 		canonicalName := fs.ConfigString(f)
 		if canonicalName != canonicalFsString {
-			if err == nil { // it's a dir
+			if inUse, ok, _ := getLive(canonicalName); ok && useLive() {
+				// use the backend for canonicalName still in use
+				// rather than the one just made
+				fs.Debugf(nil, "fs cache: using backend in use %q for %q", canonicalName, canonicalFsString)
+				c.Delete(canonicalFsString)
+				f = inUse
+				Put(canonicalName, f)
+				addMapping(canonicalFsString, canonicalName)
+				if err != nil {
+					addChild(fsString, canonicalName)
+				}
+			} else if err == nil { // it's a dir
 				fs.Debugf(nil, "fs cache: renaming cache item %q to be canonical %q", canonicalFsString, canonicalName)
 				value, found := c.Rename(canonicalFsString, canonicalName)
 				if found {
 					f = value.(fs.Fs)
 				}
 				addMapping(canonicalFsString, canonicalName)
+				addLive(canonicalName, f, nil)
 			} else { // it's a file
 				// the fs we cache is always the file's parent, never the file,
 				// but we use the childParentMap to return the correct error status based on the fsString passed in.
@@ -150,6 +244,8 @@ func GetFn(ctx context.Context, fsString string, create func(ctx context.Context
 				addMapping(canonicalFsString, canonicalName) // note the fsString-canonicalName connection for future lookups
 				addChild(fsString, canonicalName)            // note the file-directory connection for future lookups
 			}
+		} else {
+			addLive(canonicalFsString, f, err)
 		}
 	}
 	return f, getError(fsString, err) // ensure fs.ErrorIsFile is returned when necessary
@@ -234,6 +330,7 @@ func PutErr(fsString string, f fs.Fs, err error) {
 	createOnFirstUse()
 	canonicalName := fs.ConfigString(f)
 	c.PutErr(canonicalName, f, err)
+	addLive(canonicalName, f, err)
 	addMapping(fsString, canonicalName)
 	if err == fs.ErrorIsFile {
 		addChild(fsString, canonicalName)
@@ -255,6 +352,7 @@ func ClearConfig(name string) (deleted int) {
 	for _, prefix := range []string{name + ":", name + "{"} {
 		ClearMappingsPrefix(prefix)
 		deleted += c.DeletePrefix(prefix)
+		clearLivePrefix(prefix)
 	}
 	return deleted
 }
@@ -264,6 +362,19 @@ func Clear() {
 	createOnFirstUse()
 	c.Clear()
 	ClearMappings()
+	clearLivePrefix("")
+}
+
+// clearLivePrefix stops the backends with keys starting with prefix
+// being found while they are still in use
+func clearLivePrefix(prefix string) {
+	mu.Lock()
+	defer mu.Unlock()
+	for key := range live {
+		if strings.HasPrefix(key, prefix) {
+			delete(live, key)
+		}
+	}
 }
 
 // Entries returns the number of entries in the cache

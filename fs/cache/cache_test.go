@@ -3,7 +3,9 @@ package cache
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fstest/mockfs"
@@ -404,6 +406,12 @@ func TestRemoveDoesNotShutdown(t *testing.T) {
 	}
 }
 
+// expireAll removes every backend from the cache as though they had
+// all expired
+func expireAll() {
+	c.DeletePrefix("")
+}
+
 // Check a backend made by GetFn's create function is shut down at
 // exit, even if it wasn't made by fs.NewFs
 func TestGetFnShutdownAtExit(t *testing.T) {
@@ -420,4 +428,124 @@ func TestGetFnShutdownAtExit(t *testing.T) {
 	require.NoError(t, err)
 	fs.ShutdownAll(ctx)
 	assert.Equal(t, 1, made.shutdowns)
+}
+
+// setNoCache sets the expiry duration to 0 for the rest of the test
+func setNoCache(t *testing.T) {
+	ctx := context.Background()
+	ci := fs.GetConfig(ctx)
+	oldDuration := ci.FsCacheExpireDuration
+	t.Cleanup(func() {
+		ci.FsCacheExpireDuration = oldDuration
+		require.NoError(t, ci.Reload(ctx))
+	})
+	ci.FsCacheExpireDuration = 0
+	require.NoError(t, ci.Reload(ctx))
+}
+
+// waitCollected runs the garbage collector until f has been collected
+func waitCollected(t *testing.T, f *fs.Fs) {
+	collected := make(chan struct{})
+	runtime.AddCleanup((*f).(*mockfs.Fs), func(c chan struct{}) { close(c) }, collected)
+	*f = nil
+	timeout := time.After(10 * time.Second)
+	for {
+		runtime.GC()
+		select {
+		case <-collected:
+			return
+		case <-timeout:
+			t.Fatal("backend not garbage collected")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// Check a backend which is still in use is returned after it has
+// gone from the cache, and a new one is made once it is collected
+func TestGetInUse(t *testing.T) {
+	ctx := context.Background()
+	create := mockNewFs(t)
+
+	f, err := GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	expireAll()
+	assert.Equal(t, 0, Entries())
+
+	f2, err := GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	assert.Same(t, f, f2)
+	assert.Equal(t, 1, called)
+
+	expireAll()
+	waitCollected(t, &f)
+	called = 0
+	_, err = GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	assert.Equal(t, 1, called)
+}
+
+// Check a backend still in use isn't returned when the expiry
+// duration is 0
+func TestGetInUseNoCache(t *testing.T) {
+	ctx := context.Background()
+	setNoCache(t)
+	create := mockNewFs(t)
+
+	f, err := GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	called = 0
+	f2, err := GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	assert.NotSame(t, f, f2)
+	assert.Equal(t, 1, called)
+}
+
+// Check a file's parent which is still in use is returned after it
+// has gone from the cache
+func TestGetInUseFile(t *testing.T) {
+	defer ClearMappings()
+	ctx := context.Background()
+	create := mockNewFs(t)
+
+	f, err := GetFn(ctx, "mock:/file.txt", create)
+	require.Equal(t, fs.ErrorIsFile, err)
+
+	expireAll()
+	f2, err := GetFn(ctx, "mock:/file.txt", create)
+	require.Equal(t, fs.ErrorIsFile, err)
+	assert.Same(t, f, f2)
+
+	expireAll()
+	f2, err = GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	assert.Same(t, f, f2)
+
+	// A new name for the parent finds it too
+	expireAll()
+	called = 0
+	f2, err = GetFn(ctx, "mock:/file2.txt", create)
+	require.Equal(t, fs.ErrorIsFile, err)
+	assert.Same(t, f, f2)
+	assert.Equal(t, 1, called)
+}
+
+// Check ClearConfig and Clear stop a backend in use being returned
+func TestClearInUse(t *testing.T) {
+	ctx := context.Background()
+	create := mockNewFs(t)
+
+	f, err := GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	assert.Equal(t, 1, ClearConfig("mock"))
+	called = 0
+	f2, err := GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	assert.NotSame(t, f, f2)
+
+	Clear()
+	called = 0
+	f3, err := GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	assert.NotSame(t, f2, f3)
 }
