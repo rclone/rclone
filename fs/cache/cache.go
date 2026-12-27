@@ -43,11 +43,9 @@ func createOnFirstUse() {
 		c = cache.New()
 		c.SetExpireDuration(time.Duration(ci.FsCacheExpireDuration))
 		c.SetExpireInterval(time.Duration(ci.FsCacheExpireInterval))
-		c.SetFinalizer(func(value any) {
-			if f, ok := value.(fs.Fs); ok {
-				_ = fs.CountError(context.Background(), fs.Shutdown(context.Background(), f))
-			}
-		})
+		// Backends aren't shut down when they leave the cache as
+		// they may still be in use. Those still alive at exit are
+		// shut down by fs.ShutdownAll.
 	})
 }
 
@@ -127,8 +125,10 @@ func GetFn(ctx context.Context, fsString string, create func(ctx context.Context
 		}
 		return nil, err
 	}
-	// Check we stored the Fs at the canonical name
 	if created {
+		// create may not have used fs.NewFs
+		fs.ShutdownAtExit(f)
+		// Check we stored the Fs at the canonical name
 		canonicalName := fs.ConfigString(f)
 		if canonicalName != canonicalFsString {
 			if err == nil { // it's a dir

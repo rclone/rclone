@@ -363,3 +363,61 @@ func TestReloadExpire(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, Entries())
 }
+
+// shutdownFs is a mock backend which counts calls to Shutdown
+type shutdownFs struct {
+	*mockfs.Fs
+	shutdowns int
+}
+
+// Shutdown counts the calls
+func (f *shutdownFs) Shutdown(ctx context.Context) error {
+	f.shutdowns++
+	return nil
+}
+
+// Check removing a backend from the cache doesn't shut it down, as
+// it may still be in use
+func TestRemoveDoesNotShutdown(t *testing.T) {
+	ctx := context.Background()
+	t.Cleanup(Clear)
+	var made []*shutdownFs
+	create := func(ctx context.Context, path string) (fs.Fs, error) {
+		f, err := mockfs.NewFs(ctx, "mock", "/", nil)
+		require.NoError(t, err)
+		sf := &shutdownFs{Fs: f.(*mockfs.Fs)}
+		made = append(made, sf)
+		return sf, nil
+	}
+
+	_, err := GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	assert.Equal(t, 1, ClearConfig("mock"))
+
+	_, err = GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	Clear()
+
+	require.Len(t, made, 2)
+	for _, f := range made {
+		assert.Equal(t, 0, f.shutdowns)
+	}
+}
+
+// Check a backend made by GetFn's create function is shut down at
+// exit, even if it wasn't made by fs.NewFs
+func TestGetFnShutdownAtExit(t *testing.T) {
+	ctx := context.Background()
+	t.Cleanup(Clear)
+	var made *shutdownFs
+	create := func(ctx context.Context, path string) (fs.Fs, error) {
+		f, err := mockfs.NewFs(ctx, "mock", "/", nil)
+		require.NoError(t, err)
+		made = &shutdownFs{Fs: f.(*mockfs.Fs)}
+		return made, nil
+	}
+	_, err := GetFn(ctx, "mock:/", create)
+	require.NoError(t, err)
+	fs.ShutdownAll(ctx)
+	assert.Equal(t, 1, made.shutdowns)
+}

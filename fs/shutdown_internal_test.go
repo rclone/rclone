@@ -49,7 +49,7 @@ func (f *shutdownFs) Shutdown(context.Context) error {
 func newShutdownFs(name string, shutdown *[]string) *shutdownFs {
 	f := &shutdownFs{name: name, shutdown: shutdown}
 	f.features = (&Features{}).Fill(context.Background(), f)
-	addLiveBackend(f)
+	ShutdownAtExit(f)
 	return f
 }
 

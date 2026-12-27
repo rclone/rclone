@@ -41,9 +41,13 @@ func backendKey(f Fs) (key weak.Pointer[byte], typ reflect.Type, ptr *byte, ok b
 	return weak.Make(ptr), v.Type().Elem(), ptr, true
 }
 
-// addLiveBackend adds f to liveBackends so it is shut down at exit if
-// it is still alive.
-func addLiveBackend(f Fs) {
+// ShutdownAtExit arranges for ShutdownAll to shut f down if it is
+// still alive at exit.
+//
+// NewFs does this for every backend it makes, so this is only needed
+// for a backend made some other way. Calling it more than once for
+// the same backend does nothing.
+func ShutdownAtExit(f Fs) {
 	if _, ok := f.(Shutdowner); !ok {
 		return
 	}
@@ -101,9 +105,10 @@ func Shutdown(ctx context.Context, f Fs) error {
 	return shutdownOnce(ctx, f, do.Shutdown)
 }
 
-// ShutdownAll calls Shutdown on every backend made by NewFs which is
-// still alive and hasn't been shut down, newest first, so a wrapping
-// backend is shut down before the backend it wraps.
+// ShutdownAll calls Shutdown on every backend made by NewFs or passed
+// to ShutdownAtExit which is still alive and hasn't been shut down,
+// newest first, so a wrapping backend is shut down before the backend
+// it wraps.
 //
 // It is for use when rclone exits. Backends are unusable afterwards.
 func ShutdownAll(ctx context.Context) {
