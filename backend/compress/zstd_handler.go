@@ -137,14 +137,23 @@ func (z *zstdModeHandler) putCompress(
 
 	resultsZstd := make(chan compressionResult[SzstdMetadata], 1)
 	go func() {
-		writer, err := NewWriterSzstd(pipeWriter, zstd.WithEncoderLevel(zstd.EncoderLevel(z.level)))
+		// Blocks are compressed one at a time, so one encoder is enough
+		writer, err := NewWriterSzstd(pipeWriter,
+			zstd.WithEncoderLevel(zstd.EncoderLevel(z.level)),
+			zstd.WithEncoderConcurrency(1))
 		if err != nil {
 			_ = pipeWriter.CloseWithError(err)
 			resultsZstd <- compressionResult[SzstdMetadata]{err: err}
 			close(resultsZstd)
 			return
 		}
-		_, err = io.Copy(writer, in)
+		// The writer starts a new block on every Write, so buffer the
+		// input to fill whole blocks.
+		blockWriter := bufio.NewWriterSize(writer, szstdChunkSize)
+		_, err = io.Copy(blockWriter, in)
+		if err == nil {
+			err = blockWriter.Flush()
+		}
 		if wErr := writer.Close(); wErr != nil && err == nil {
 			err = wErr
 		}

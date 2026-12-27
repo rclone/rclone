@@ -265,6 +265,26 @@ func TestDefaultLevelCompresses(t *testing.T) {
 	}
 }
 
+// TestZstdBlockSize checks that zstd data is stored in blocks of
+// szstdChunkSize however small the reads from the source are.
+func TestZstdBlockSize(t *testing.T) {
+	content := bytes.Repeat([]byte("the quick brown fox jumps over the lazy dog "), 60000)
+	f, err := newTestCompressFs(t, "zstd-block-size", "zstd", "")
+	require.NoError(t, err)
+	o := putAndRead(t, f, content)
+	blocks := (len(content) + szstdChunkSize - 1) / szstdChunkSize
+	assert.Len(t, o.meta.CompressionMetadataZstd.BlockData, blocks+1)
+
+	// Read a range which crosses a block boundary
+	start, end := szstdChunkSize-10, szstdChunkSize+10
+	rc, err := o.Open(context.Background(), &fs.RangeOption{Start: int64(start), End: int64(end - 1)})
+	require.NoError(t, err)
+	got, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assert.Equal(t, content[start:end], got)
+}
+
 // TestZstdLevelOff checks that level 0 stores the file uncompressed.
 func TestZstdLevelOff(t *testing.T) {
 	content := bytes.Repeat([]byte("the quick brown fox jumps over the lazy dog "), 200)
