@@ -28,8 +28,8 @@ var commandDefinition = &cobra.Command{
 	Use:   "dedupe [mode] remote:path",
 	Short: `Interactively find duplicate filenames and delete/rename them.`,
 	Long: `By default ` + "`dedupe`" + ` interactively finds files with duplicate
-names and offers to delete all but one or rename them to be
-different. This is known as deduping by name.
+names and offers to keep one, rename them all, or delete them all.
+This is known as deduping by name.
 
 Deduping by name is only useful with a small group of backends (e.g. Google Drive,
 Opendrive) that can have duplicate file names. It can be run on wrapping backends
@@ -59,7 +59,9 @@ ignored). This can be useful on crypt backends which do not support hashes.
 
 Next rclone will resolve the remaining duplicates. Exactly which
 action is taken depends on the dedupe mode. By default, rclone will
-interactively query the user for each one.
+interactively query the user for each group. Choose ` + "`d`" + ` to delete
+all files in the group. Rclone asks for confirmation first. Press
+Enter to skip the group.
 
 **Important**: Since this can cause data loss, test first with the
 ` + "`--dry-run` or the `--interactive`/`-i`" + ` flag.
@@ -92,7 +94,9 @@ one.txt: 2 duplicates remain
 s) Skip and do nothing
 k) Keep just one (choose which in next step)
 r) Rename all to be different (by changing file.jpg to file-1.jpg)
-s/k/r> k
+d) Delete all files in this group
+q) Quit
+s/k/r/d/q> k
 Enter the number of the file to keep> 1
 one.txt: Deleted 1 extra copies
 two.txt: Found 3 files with duplicate names
@@ -103,7 +107,9 @@ two.txt: 3 duplicates remain
 s) Skip and do nothing
 k) Keep just one (choose which in next step)
 r) Rename all to be different (by changing file.jpg to file-1.jpg)
-s/k/r> r
+d) Delete all files in this group
+q) Quit
+s/k/r/d/q> r
 two-1.txt: renamed from: two.txt
 two-2.txt: renamed from: two.txt
 two-3.txt: renamed from: two.txt
