@@ -209,7 +209,8 @@ type Features struct {
 	Command func(ctx context.Context, name string, arg []string, opt map[string]string) (any, error)
 
 	// Shutdown the backend, closing any background tasks and any
-	// cached connections.
+	// cached connections. A wrapping backend doesn't shut down the
+	// backends it wraps, as they are shut down themselves.
 	Shutdown func(ctx context.Context) error
 }
 
@@ -473,10 +474,7 @@ func (ft *Features) Mask(ctx context.Context, f Fs) *Features {
 	if mask.Disconnect == nil {
 		ft.Disconnect = nil
 	}
-	// Command is always local so we don't mask it
-	if mask.Shutdown == nil {
-		ft.Shutdown = nil
-	}
+	// Command and Shutdown are always local so we don't mask them
 	return ft.DisableList(GetConfig(ctx).DisableFeatures)
 }
 
@@ -808,7 +806,8 @@ type Commander interface {
 // Shutdowner is an interface to wrap the Shutdown function
 type Shutdowner interface {
 	// Shutdown the backend, closing any background tasks and any
-	// cached connections.
+	// cached connections. A wrapping backend doesn't shut down the
+	// backends it wraps, as they are shut down themselves.
 	Shutdown(ctx context.Context) error
 }
 
