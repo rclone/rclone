@@ -131,7 +131,12 @@ func (g *gzipModeHandler) putCompress(
 		if gzErr != nil && err == nil {
 			err = gzErr
 		}
-		closeErr := pipeWriter.Close()
+		var closeErr error
+		if err != nil {
+			closeErr = pipeWriter.CloseWithError(err)
+		} else {
+			closeErr = pipeWriter.Close()
+		}
 		if closeErr != nil && err == nil {
 			err = closeErr
 		}
@@ -164,22 +169,12 @@ func (g *gzipModeHandler) putCompress(
 		// Close the pipe reader so the compression goroutine doesn't
 		// block writing to it.
 		_ = pipeReader.CloseWithError(err)
-		if o != nil {
-			if removeErr := o.Remove(ctx); removeErr != nil {
-				fs.Errorf(o, "Failed to remove partially transferred object: %v", removeErr)
-			}
-		}
-		return nil, nil, err
+		return o, nil, err
 	}
 	// Check whether we got an error during compression
 	result := <-resultsGzip
 	if result.err != nil {
-		if o != nil {
-			if removeErr := o.Remove(ctx); removeErr != nil {
-				fs.Errorf(o, "Failed to remove partially compressed object: %v", removeErr)
-			}
-		}
-		return nil, nil, result.err
+		return o, nil, result.err
 	}
 
 	// Generate metadata
