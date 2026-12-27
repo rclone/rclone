@@ -94,7 +94,8 @@ func parentDir(absPath string) string {
 
 func clean(absPath string) string {
 	cleanPath := path.Clean(absPath)
-	if cleanPath == "." {
+	// The parent of the root "" comes out as "/" from path.Join
+	if cleanPath == "." || cleanPath == "/" {
 		cleanPath = ""
 	}
 	return cleanPath
