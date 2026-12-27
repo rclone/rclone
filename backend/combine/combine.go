@@ -506,6 +506,17 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 	return u.purge(ctx, uRemote)
 }
 
+// canServerSide reports whether server-side copy or move is allowed between srcFs and dstFs.
+func canServerSide(ctx context.Context, srcFs, dstFs fs.Fs) bool {
+	if srcFs == nil || dstFs == nil {
+		return false
+	}
+	if operations.SameConfig(srcFs, dstFs) {
+		return true
+	}
+	return operations.SameRemoteType(srcFs, dstFs) && (dstFs.Features().ServerSideAcrossConfigs || fs.GetConfig(ctx).ServerSideAcrossConfigs)
+}
+
 // Copy src to this remote using server-side copy operations.
 //
 // This is stored with the remote path given.
@@ -525,6 +536,9 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	dstU, dstRemote, err := f.findUpstream(remote)
 	if err != nil {
 		return nil, err
+	}
+	if srcObj.u == nil || (srcObj.u != dstU && !canServerSide(ctx, srcObj.u.f, dstU.f)) {
+		return nil, fs.ErrorCantCopy
 	}
 
 	do := dstU.f.Features().Copy
@@ -560,6 +574,9 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if err != nil {
 		return nil, err
 	}
+	if srcObj.u == nil || (srcObj.u != dstU && !canServerSide(ctx, srcObj.u.f, dstU.f)) {
+		return nil, fs.ErrorCantMove
+	}
 
 	do := dstU.f.Features().Move
 	useCopy := false
@@ -573,6 +590,9 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 
 	o, err := do(ctx, srcObj.Object, dstRemote)
 	if err != nil {
+		if useCopy && errors.Is(err, fs.ErrorCantCopy) {
+			return nil, fs.ErrorCantMove
+		}
 		return nil, err
 	}
 
@@ -611,6 +631,9 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	srcU, srcURemote, err := srcFs.findUpstream(srcRemote)
 	if err != nil {
 		return err
+	}
+	if srcU != dstU && !operations.SameConfig(srcU.f, dstU.f) {
+		return fs.ErrorCantDirMove
 	}
 
 	do := dstU.f.Features().DirMove
