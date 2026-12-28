@@ -440,7 +440,9 @@ func (s *syncCopyMove) pairChecker(in *pipe, out *pipe, fraction int, wg *sync.W
 					} else {
 						deleteFileErr := operations.DeleteFile(s.ctx, src)
 						s.processError(deleteFileErr)
-						s.logger(s.ctx, operations.TransferError, pair.Src, pair.Dst, deleteFileErr)
+						if deleteFileErr != nil {
+							s.logger(s.ctx, operations.TransferError, pair.Src, pair.Dst, deleteFileErr)
+						}
 					}
 				}
 			}
