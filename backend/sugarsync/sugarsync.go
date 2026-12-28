@@ -102,11 +102,14 @@ func init() {
 			case "auth":
 				username, _ := m.Get("username")
 				m.Set("username", "")
-				password := config.Result
+				password, err := obscure.Reveal(config.Result)
+				if err != nil {
+					return nil, fmt.Errorf("couldn't decrypt password: %w", err)
+				}
 
 				authRequest := api.AppAuthorization{
 					Username:         username,
-					Password:         obscure.MustReveal(password),
+					Password:         password,
 					Application:      withDefault(opt.AppID, appID),
 					AccessKeyID:      withDefault(opt.AccessKeyID, accessKeyID),
 					PrivateAccessKey: withDefault(opt.PrivateAccessKey, obscure.MustReveal(encryptedPrivateAccessKey)),

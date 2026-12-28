@@ -16,11 +16,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/obscure"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/lib/rest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -207,6 +209,173 @@ func TestCertificates(t *testing.T) {
 	// The new cert should be auto-loaded before we make this request
 	_, err = client.Get(ts.URL)
 	assert.NoError(t, err)
+}
+
+// Requests in parallel can reload an expired client certificate
+// without a data race
+func TestCertificatesParallel(t *testing.T) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	ts.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	ts.StartTLS()
+	defer ts.Close()
+
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.InsecureSkipVerify = true
+	dir := t.TempDir()
+	ci.ClientCert = filepath.Join(dir, "client.cert")
+	ci.ClientKey = filepath.Join(dir, "client.key")
+	// Inside the expiry window so every request reloads it
+	keyPEM, certPEM, err := createTestCert(-time.Second)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(ci.ClientCert, certPEM, 0666))
+	require.NoError(t, os.WriteFile(ci.ClientKey, keyPEM, 0666))
+
+	var wg sync.WaitGroup
+	for range 4 {
+		client := NewClient(ctx)
+		wg.Go(func() {
+			for range 5 {
+				resp, err := client.Get(ts.URL)
+				if assert.NoError(t, err) {
+					_ = resp.Body.Close()
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// Bad TLS options give a fatal error from each request rather than
+// ending the process
+func TestTransportTLSErrors(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer ts.Close()
+	ts.TLS.ClientAuth = tls.RequestClientCert
+	dir := t.TempDir()
+	keyPEM, certPEM, err := createTestCert(time.Hour)
+	require.NoError(t, err)
+	otherKeyPEM, _, err := createTestCert(time.Hour)
+	require.NoError(t, err)
+	write := func(name string, data []byte) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+		return path
+	}
+	certFile := write("cert.pem", certPEM)
+	otherKeyFile := write("other.key", otherKeyPEM)
+	notPEM := write("not.pem", []byte("not a certificate"))
+
+	for _, test := range []struct {
+		name string
+		set  func(ci *fs.ConfigInfo)
+		want string
+	}{
+		{"CertOnly", func(ci *fs.ConfigInfo) { ci.ClientCert = certFile }, "both --client-cert and --client-key"},
+		{"MissingCert", func(ci *fs.ConfigInfo) {
+			ci.ClientCert, ci.ClientKey = filepath.Join(dir, "missing"), otherKeyFile
+		}, "--client-cert/--client-key"},
+		{"Mismatched", func(ci *fs.ConfigInfo) { ci.ClientCert, ci.ClientKey = certFile, otherKeyFile }, "does not match"},
+		{"MissingCA", func(ci *fs.ConfigInfo) { ci.CaCert = []string{filepath.Join(dir, "missing")} }, "--ca-cert"},
+		{"BadCA", func(ci *fs.ConfigInfo) { ci.CaCert = []string{notPEM} }, "--ca-cert"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.InsecureSkipVerify = true
+			test.set(ci)
+			assert.ErrorContains(t, CheckTLS(ctx), test.want)
+			resp, err := NewClient(ctx).Get(ts.URL)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			require.Error(t, err)
+			assert.ErrorContains(t, err, test.want)
+			assert.True(t, fserrors.IsFatalError(err), "error should be fatal: %v", err)
+		})
+	}
+
+	t.Run("OK", func(t *testing.T) {
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.ClientCert, ci.ClientKey = certFile, write("key.pem", keyPEM)
+		assert.NoError(t, CheckTLS(ctx))
+	})
+
+	// A transport with a TLS error isn't kept, so fixing the file fixes it
+	t.Run("Fixed", func(t *testing.T) {
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.CaCert = []string{filepath.Join(dir, "later.pem")}
+		assert.Error(t, NewTransport(ctx).err)
+		write("later.pem", certPEM)
+		assert.NoError(t, NewTransport(ctx).err)
+	})
+}
+
+// A client certificate which can't be reloaded when it expires gives
+// a fatal error from the request rather than ending the process
+func TestTransportReloadError(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer ts.Close()
+	ts.TLS.ClientAuth = tls.RequestClientCert
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.InsecureSkipVerify = true
+	dir := t.TempDir()
+	ci.ClientCert = filepath.Join(dir, "client.cert")
+	ci.ClientKey = filepath.Join(dir, "client.key")
+	writeTestCert(t, ci, time.Second)
+	client := NewClient(ctx)
+
+	// Wait for it to expire, then break the key file
+	time.Sleep(2 * time.Second)
+	require.NoError(t, os.WriteFile(ci.ClientKey, []byte("broken"), 0o600))
+
+	resp, err := client.Get(ts.URL)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "--client-cert/--client-key")
+	assert.True(t, fserrors.IsFatalError(err), "error should be fatal: %v", err)
+}
+
+// NewTransport must use the options in the context it is given, not
+// those of an earlier caller.
+func TestNewTransportUsesContext(t *testing.T) {
+	ctx := context.Background()
+	ctx1, ci1 := fs.AddConfig(ctx)
+	ci1.InsecureSkipVerify = true
+	ctx2, ci2 := fs.AddConfig(ctx)
+	ci2.InsecureSkipVerify = false
+
+	t1 := NewTransport(ctx1)
+	t2 := NewTransport(ctx2)
+	assert.True(t, t1.TLSClientConfig.InsecureSkipVerify)
+	assert.False(t, t2.TLSClientConfig.InsecureSkipVerify)
+}
+
+// Transports made from the same config share their connections, but
+// not their request filters
+func TestNewTransportShared(t *testing.T) {
+	ctx := context.Background()
+	ctx1, ci1 := fs.AddConfig(ctx)
+	ci1.UserAgent = "TestNewTransportShared"
+	ctx2, ci2 := fs.AddConfig(ctx1)
+	ci2.Timeout = fs.Duration(123 * time.Second)
+
+	t1 := NewTransport(ctx1)
+	t1again := NewClient(ctx1).Transport.(*Transport)
+	t2 := NewTransport(ctx2)
+	custom := NewTransportCustom(ctx1, func(*http.Transport) {})
+
+	assert.Same(t, t1.Transport, t1again.Transport)
+	assert.NotSame(t, t1.Transport, t2.Transport)
+	assert.NotSame(t, t1.Transport, custom.Transport)
+
+	t1.SetRequestFilter(func(req *http.Request) {})
+	assert.NotNil(t, t1.filterRequest)
+	assert.Nil(t, t1again.filterRequest)
+
+	// Changing the config gives a new transport
+	ci1.ConnectTimeout = fs.Duration(7 * time.Second)
+	assert.NotSame(t, t1.Transport, NewTransport(ctx1).Transport)
 }
 
 func TestLoadKeyPair(t *testing.T) {

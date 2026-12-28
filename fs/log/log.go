@@ -199,7 +199,7 @@ func logReload(ci *fs.ConfigInfo) error {
 }
 
 func init() {
-	fs.LogReload = logReload
+	fs.AddReloadHook(logReload)
 }
 
 // InitLogging start the logging as per the command line flags

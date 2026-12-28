@@ -21,6 +21,19 @@ var (
 	childParentMap = map[string]string{} // tracks a one-to-many relationship between parent dirs and their direct children files - [child]parent
 )
 
+func init() {
+	fs.AddReloadHook(reloadExpire)
+}
+
+// reloadExpire applies --fs-cache-expire-duration and
+// --fs-cache-expire-interval
+func reloadExpire(ci *fs.ConfigInfo) error {
+	createOnFirstUse()
+	c.SetExpireDuration(time.Duration(ci.FsCacheExpireDuration))
+	c.SetExpireInterval(time.Duration(ci.FsCacheExpireInterval))
+	return nil
+}
+
 // Create the cache just once
 func createOnFirstUse() {
 	once.Do(func() {

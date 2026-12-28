@@ -318,7 +318,10 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		return nil, err
 	}
 	if opt.Password != "" {
-		opt.Password = obscure.MustReveal(opt.Password)
+		opt.Password, err = obscure.Reveal(opt.Password)
+		if err != nil {
+			return nil, fmt.Errorf("couldn't decrypt pass: %w", err)
+		}
 	}
 
 	// Trailing slash signals us to optimize out one file check

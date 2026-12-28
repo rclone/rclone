@@ -340,7 +340,10 @@ machines.`)
 	case "legacy_do_auth":
 		username, _ := m.Get(configUsername)
 		password, _ := m.Get(configPassword)
-		password = obscure.MustReveal(password)
+		password, err := obscure.Reveal(password)
+		if err != nil {
+			return nil, fmt.Errorf("couldn't decrypt password: %w", err)
+		}
 		authCode, _ := m.Get(configAuthCode)
 
 		srv := rest.NewClient(fshttp.NewClient(ctx))
@@ -352,13 +355,17 @@ machines.`)
 		if clientSecret == "" {
 			clientSecret = legacyEncryptedClientSecret
 		}
+		clientSecret, err = obscure.Reveal(clientSecret)
+		if err != nil {
+			return nil, fmt.Errorf("couldn't decrypt client secret: %w", err)
+		}
 
 		oauthConfig := &oauth2.Config{
 			Endpoint: oauth2.Endpoint{
 				AuthURL: legacyTokenURL,
 			},
 			ClientID:     clientID,
-			ClientSecret: obscure.MustReveal(clientSecret),
+			ClientSecret: clientSecret,
 		}
 		token, err := doLegacyAuth(ctx, srv, oauthConfig, username, password, authCode)
 		if err == errAuthCodeRequired {
@@ -989,7 +996,10 @@ func getOAuthClient(ctx context.Context, name string, m configmap.Mapper) (oAuth
 			clientSecret = legacyEncryptedClientSecret
 		}
 		oauthConfig.ClientID = clientID
-		oauthConfig.ClientSecret = obscure.MustReveal(clientSecret)
+		oauthConfig.ClientSecret, err = obscure.Reveal(clientSecret)
+		if err != nil {
+			return nil, nil, fmt.Errorf("couldn't decrypt client secret: %w", err)
+		}
 
 		oauthConfig.TokenURL = legacyTokenURL
 		oauthConfig.AuthURL = legacyTokenURL

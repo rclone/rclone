@@ -768,6 +768,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 
 // Retry runs fn up to maxTries times if it returns a retriable error
 func Retry(ctx context.Context, o any, maxTries int, fn func() error) (err error) {
+	maxTries = max(maxTries, 1) // always try at least once
 	for tries := 1; tries <= maxTries; tries++ {
 		// Call the function which might error
 		err = fn()

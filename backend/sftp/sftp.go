@@ -6,6 +6,7 @@ package sftp
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -706,6 +707,7 @@ type Fs struct {
 	absRoot      string
 	shellRoot    string
 	shellType    string
+	address      string
 	opt          Options          // parsed options
 	ci           *fs.ConfigInfo   // global config
 	m            configmap.Mapper // config
@@ -840,7 +842,7 @@ func (f *Fs) sftpConnection(ctx context.Context) (c *conn, err error) {
 			configCopy.HostKeyCallback = f.hostKeyCallback(&pending)
 			sshConfig = &configCopy
 		}
-		c.sshClient, err = f.newSSHClientInternal(ctx, "tcp", f.opt.Host+":"+f.opt.Port, sshConfig)
+		c.sshClient, err = f.newSSHClientInternal(ctx, "tcp", f.address, sshConfig)
 		if err == nil && pending != nil {
 			// ssh.NewClientConn only returns success once the server is
 			// authenticated, so the stashed key is safe to persist.
@@ -1126,6 +1128,52 @@ func pinnedHostKeyAlgorithms(keys map[string][][]byte) []string {
 	return algos
 }
 
+// knownHostsKeyAlgorithms returns host-key algorithms for the known keys at address.
+func knownHostsKeyAlgorithms(callback ssh.HostKeyCallback, address string) []string {
+	// The probe relies on knownhosts matching by address alone; remote is an empty TCPAddr.
+	key, _ := ssh.NewPublicKey(make(ed25519.PublicKey, ed25519.PublicKeySize))
+	err := callback(address, &net.TCPAddr{}, key)
+	var keyErr *knownhosts.KeyError
+	if !errors.As(err, &keyErr) || len(keyErr.Want) == 0 {
+		return nil
+	}
+	keys := make(map[string][][]byte)
+	for _, knownKey := range keyErr.Want {
+		keys[knownKey.Key.Type()] = nil
+	}
+	supported := ssh.SupportedAlgorithms().HostKeys
+	algos := make([]string, 0, len(supported)+len(keys)+2)
+	seen := make(map[string]struct{}, len(supported)+len(keys)+2)
+	appendUnique := func(algo string) {
+		if _, ok := seen[algo]; ok {
+			return
+		}
+		seen[algo] = struct{}{}
+		algos = append(algos, algo)
+	}
+	// A trusted certificate authority can sign host keys of any type.
+	for _, algo := range supported {
+		if strings.Contains(algo, "-cert-") {
+			appendUnique(algo)
+		}
+	}
+	for _, algo := range pinnedHostKeyAlgorithms(keys) {
+		appendUnique(algo)
+	}
+	for _, algo := range supported {
+		appendUnique(algo)
+	}
+	return algos
+}
+
+// sshAddress returns a host:port address, accepting both bracketed and unbracketed IPv6 hosts.
+func sshAddress(host, port string) string {
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, port)
+}
+
 // formatPinnedFingerprints returns a comma-separated list of SHA256
 // fingerprints for the supplied marshalled public keys, suitable for
 // inclusion in user-facing error messages.
@@ -1287,6 +1335,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		return nil, err
 	}
+	// Over the rc there is no terminal to ask for the password on, so
+	// only refuse if there is no other way of logging in
+	if opt.AskPassword && opt.Pass == "" && opt.KeyFile == "" && opt.KeyPem == "" && !opt.KeyUseAgent && len(opt.SSH) == 0 && fs.IsRCRequest(ctx) {
+		return nil, errors.New("ask_password can't be used over the rc as there is no terminal to ask on: set the password in the config instead")
+	}
 	if len(opt.SSH) != 0 && ((opt.User != currentUser && opt.User != "") || opt.Host != "" || (opt.Port != "22" && opt.Port != "")) {
 		fs.Logf(name, "--sftp-ssh is in use - ignoring user/host/port from config - set in the parameters to --sftp-ssh (remove them from the config to silence this warning)")
 	}
@@ -1298,6 +1351,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if opt.Port == "" {
 		opt.Port = "22"
 	}
+	f.address = sshAddress(opt.Host, opt.Port)
 
 	// Set up sshConfig here from opt
 	// **NB** everything else should be setup in NewFsWithConnection
@@ -1357,6 +1411,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			return nil, fmt.Errorf("couldn't parse known_hosts_file: %w", err)
 		}
 		sshConfig.HostKeyCallback = hostcallback
+		if len(opt.HostKeyAlgorithms) == 0 {
+			sshConfig.HostKeyAlgorithms = knownHostsKeyAlgorithms(hostcallback, f.address)
+		}
 		if opt.PinHostKey || len(opt.HostKeys) > 0 {
 			fs.Logf(name, "known_hosts_file is set; ignoring pin_host_key and host_keys")
 		}
@@ -1550,7 +1607,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 
 	// Config for password if none was defined and we're allowed to
 	// We don't ask now; we ask if the ssh connection succeeds
-	if opt.Pass == "" && opt.AskPassword {
+	if opt.Pass == "" && opt.AskPassword && !fs.IsRCRequest(ctx) {
 		sshConfig.Auth = append(sshConfig.Auth,
 			ssh.PasswordCallback(f.getPass),
 			ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
@@ -1596,6 +1653,9 @@ func NewFsWithConnection(ctx context.Context, f *Fs, name string, root string, m
 	// Populate the Filesystem Object
 	f.name = name
 	f.opt = *opt
+	if f.address == "" {
+		f.address = sshAddress(opt.Host, opt.Port)
+	}
 	f.root = root
 	f.absRoot = f.opt.Enc.FromStandardPath(root)
 	f.shellRoot = f.absRoot

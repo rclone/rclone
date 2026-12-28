@@ -94,3 +94,58 @@ func TestNewFsWritten(t *testing.T) {
 	require.NoError(t, err)
 	m.Set("user", "value")
 }
+
+// TestNewFsRCConnectionString checks that a remote used by an rc call
+// can't set options which run a program in its connection string.
+func TestNewFsRCConnectionString(t *testing.T) {
+	ctx := context.Background()
+	rcCtx := fs.WithRCRequest(ctx)
+	oldRegistry := fs.Registry
+	t.Cleanup(func() { fs.Registry = oldRegistry })
+	fs.Register(&fs.RegInfo{
+		Name:  "exectest",
+		NewFs: mockfs.NewFs,
+		Options: []fs.Option{{
+			Name: "command",
+			Exec: true,
+		}, {
+			Name: "user",
+		}},
+	})
+
+	for _, remote := range []string{
+		":exectest,command='sh':",
+		":exectest,override.metadata_mapper='sh':",
+		":exectest,global.password_command='sh':",
+	} {
+		_, err := fs.NewFs(rcCtx, remote)
+		assert.ErrorContains(t, err, "runs a program so can't be set in a remote name used over the rc", remote)
+	}
+
+	// There is no terminal to ask questions on over the rc
+	for _, remote := range []string{
+		":exectest,override.interactive=true:",
+		":exectest,global.interactive=true:",
+	} {
+		_, err := fs.NewFs(rcCtx, remote)
+		assert.ErrorContains(t, err, `"interactive" can't be set over the rc`, remote)
+	}
+
+	// A name transform which runs a program can't be set over the rc
+	for _, remote := range []string{
+		":exectest,override.name_transform='command=sh':",
+		`:exectest,global.name_transform='"file,prefix=x","COMMAND=sh"':`,
+	} {
+		_, err := fs.NewFs(rcCtx, remote)
+		assert.ErrorContains(t, err, "name_transform", remote)
+		assert.ErrorContains(t, err, "runs a program", remote)
+	}
+
+	// Other options are allowed over the rc
+	_, err := fs.NewFs(rcCtx, ":exectest,user='potato',override.interactive=false,override.name_transform='prefix=x':")
+	require.NoError(t, err)
+
+	// Options which run a program are allowed outside the rc
+	_, err = fs.NewFs(ctx, ":exectest,command='sh':")
+	require.NoError(t, err)
+}
