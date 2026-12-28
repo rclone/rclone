@@ -208,6 +208,14 @@ func (c *Cache) DeletePrefix(prefix string) (deleted int) {
 // and is returned otherwise the item (if any) at oldKey is returned.
 func (c *Cache) Rename(oldKey, newKey string) (value any, found bool) {
 	c.mu.Lock()
+	if oldKey == newKey {
+		if entry, ok := c.cache[oldKey]; ok {
+			c.used(entry)
+			value, found = entry.value, true
+		}
+		c.mu.Unlock()
+		return value, found
+	}
 	if newEntry, newFound := c.cache[newKey]; newFound {
 		// If new entry is found use that
 		if oldEntry, oldFound := c.cache[oldKey]; oldFound {
