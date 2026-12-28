@@ -40,6 +40,7 @@ type Features struct {
 	Overlay                  bool // this wraps one or more backends to add functionality
 	ChunkWriterDoesntSeek    bool // set if the chunk writer doesn't need to read the data more than once
 	DoubleSlash              bool // set if backend supports double slashes in paths
+	MoveOverwrites           bool // set if Move overwrites an existing destination directly
 
 	// Purge all files in the directory specified
 	//
@@ -404,6 +405,7 @@ func (ft *Features) Mask(ctx context.Context, f Fs) *Features {
 	// ft.Overlay = ft.Overlay && mask.Overlay don't propagate Overlay
 	ft.ChunkWriterDoesntSeek = ft.ChunkWriterDoesntSeek && mask.ChunkWriterDoesntSeek
 	ft.DoubleSlash = ft.DoubleSlash && mask.DoubleSlash
+	ft.MoveOverwrites = ft.MoveOverwrites && mask.MoveOverwrites
 
 	if mask.Purge == nil {
 		ft.Purge = nil

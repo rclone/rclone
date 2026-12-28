@@ -1262,6 +1262,143 @@ func TestMoveFileBackupDir(t *testing.T) {
 	r.CheckRemoteItems(t, file1old, file1)
 }
 
+type moveOverwritesFs struct {
+	fs.Fs
+	features    *fs.Features
+	removeCalls int
+	moveCalls   int
+}
+
+type moveOverwritesObject struct {
+	fs.Object
+	parent *moveOverwritesFs
+}
+
+func (o *moveOverwritesObject) Fs() fs.Info { return o.parent }
+
+func (o *moveOverwritesObject) Remove(ctx context.Context) error {
+	o.parent.removeCalls++
+	return o.Object.Remove(ctx)
+}
+
+func (f *moveOverwritesFs) Features() *fs.Features { return f.features }
+
+func (f *moveOverwritesFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	o, err := f.Fs.NewObject(ctx, remote)
+	if err != nil {
+		return nil, err
+	}
+	return &moveOverwritesObject{Object: o, parent: f}, nil
+}
+
+func newMoveOverwritesFs(t *testing.T, wrapped fs.Fs, moveOverwrites bool, failMove error) *moveOverwritesFs {
+	t.Helper()
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping test on non local remote")
+	}
+	origMove := wrapped.Features().Move
+	require.NotNil(t, origMove, "the test needs a backend with Move")
+	f := &moveOverwritesFs{Fs: wrapped}
+	features := *wrapped.Features()
+	if moveOverwrites {
+		features.Disable("!MoveOverwrites")
+	}
+	features.Move = func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+		f.moveCalls++
+		if failMove != nil {
+			return nil, failMove
+		}
+		if wrappedObj, ok := src.(*moveOverwritesObject); ok {
+			src = wrappedObj.Object
+		}
+		moved, err := origMove(ctx, src, remote)
+		if err != nil {
+			return nil, err
+		}
+		return &moveOverwritesObject{Object: moved, parent: f}, nil
+	}
+	f.features = &features
+	return f
+}
+
+func TestMoveOverwrites(t *testing.T) {
+	t.Run("MoveFailsPreservesDestination", func(t *testing.T) {
+		ctx := context.Background()
+		r := fstest.NewRun(t)
+		srcItem := r.WriteObject(ctx, "new.bin", "new payload contents", t2)
+		dstItem := r.WriteObject(ctx, "current.bin", "old", t1)
+		f := newMoveOverwritesFs(t, r.Fremote, true, errors.New("simulated move failure"))
+
+		err := operations.MoveFile(ctx, f, f, "current.bin", "new.bin")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "simulated move failure")
+		assert.Equal(t, 0, f.removeCalls, "Remove must not be called before Move when MoveOverwrites is set")
+		assert.Equal(t, 1, f.moveCalls)
+		r.CheckRemoteItems(t, srcItem, dstItem)
+	})
+
+	t.Run("SuccessReplacesWithoutPreDelete", func(t *testing.T) {
+		ctx := context.Background()
+		r := fstest.NewRun(t)
+		srcItem := r.WriteObject(ctx, "new.bin", "new payload contents", t2)
+		r.WriteObject(ctx, "current.bin", "old", t1)
+		f := newMoveOverwritesFs(t, r.Fremote, true, nil)
+
+		err := operations.MoveFile(ctx, f, f, "current.bin", "new.bin")
+		require.NoError(t, err)
+		assert.Equal(t, 0, f.removeCalls, "Remove must not be called before Move when MoveOverwrites is set")
+		assert.Equal(t, 1, f.moveCalls)
+		replaced := srcItem
+		replaced.Path = "current.bin"
+		r.CheckRemoteItems(t, replaced)
+	})
+
+	t.Run("DefaultPreDeletesDestination", func(t *testing.T) {
+		ctx := context.Background()
+		r := fstest.NewRun(t)
+		srcItem := r.WriteObject(ctx, "new.bin", "new payload contents", t2)
+		r.WriteObject(ctx, "current.bin", "old", t1)
+		f := newMoveOverwritesFs(t, r.Fremote, false, nil)
+
+		err := operations.MoveFile(ctx, f, f, "current.bin", "new.bin")
+		require.NoError(t, err)
+		assert.Equal(t, 1, f.removeCalls, "Remove should be called before Move when MoveOverwrites is false")
+		assert.Equal(t, 1, f.moveCalls)
+		replaced := srcItem
+		replaced.Path = "current.bin"
+		r.CheckRemoteItems(t, replaced)
+	})
+
+	t.Run("ImmutableAndBackupDirStillEnforced", func(t *testing.T) {
+		ctx := context.Background()
+		ctx, ci := fs.AddConfig(ctx)
+		r := fstest.NewRun(t)
+		defer accounting.GlobalStats().ResetCounters()
+
+		srcItem := r.WriteObject(ctx, "new.bin", "new payload contents", t2)
+		dstItem := r.WriteObject(ctx, "current.bin", "old", t1)
+		f := newMoveOverwritesFs(t, r.Fremote, true, nil)
+
+		ci.Immutable = true
+		err := operations.MoveFile(ctx, f, f, "current.bin", "new.bin")
+		assert.ErrorIs(t, err, fs.ErrorImmutableModified)
+		assert.Equal(t, 0, f.removeCalls)
+		assert.Equal(t, 0, f.moveCalls)
+		r.CheckRemoteItems(t, srcItem, dstItem)
+
+		ci.Immutable = false
+		ci.BackupDir = r.FremoteName + "/backup"
+		err = operations.MoveFile(ctx, f, f, "current.bin", "new.bin")
+		require.NoError(t, err)
+		assert.Equal(t, 1, f.moveCalls)
+		backedUp := dstItem
+		backedUp.Path = "backup/current.bin"
+		replaced := srcItem
+		replaced.Path = "current.bin"
+		r.CheckRemoteItems(t, backedUp, replaced)
+	})
+}
+
 // testFsInfo is for unit testing fs.Info
 type testFsInfo struct {
 	name      string

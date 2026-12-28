@@ -475,9 +475,11 @@ func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.
 				remote = dst.Remote()
 			}
 			if !SameObject(src, dst) {
-				err = DeleteFile(ctx, dst)
-				if err != nil {
-					return newDst, err
+				if !fdst.Features().MoveOverwrites {
+					err = DeleteFile(ctx, dst)
+					if err != nil {
+						return newDst, err
+					}
 				}
 			} else if src.Remote() == remote {
 				return newDst, nil
