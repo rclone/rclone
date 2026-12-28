@@ -116,6 +116,10 @@ type server struct {
 	// to stderr.
 	verbose bool
 
+	// When true, the remote name may be a backend or include options. Only for
+	// use by tests.
+	allowConnectionStrings bool
+
 	extensionInfo                bool
 	extensionAsync               bool
 	extensionGetGitRemoteName    bool
@@ -242,7 +246,7 @@ func (s *server) handleInitRemote() error {
 		return fmt.Errorf("failed to get configs: %w", err)
 	}
 
-	if err := validateRemoteName(s.configRcloneRemoteName); err != nil {
+	if err := validateRemoteName(s.configRcloneRemoteName, s.allowConnectionStrings); err != nil {
 		s.sendMsg(fmt.Sprintf("INITREMOTE-FAILURE %s", err))
 		return fmt.Errorf("failed to init remote: %w", err)
 	}
@@ -356,6 +360,11 @@ func (s *server) handleTransfer(message *messageParser) error {
 		return fmt.Errorf("error parsing layout mode: %q", s.configRcloneLayout)
 	}
 
+	if err := validateRemoteName(s.configRcloneRemoteName, s.allowConnectionStrings); err != nil {
+		s.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s %s %s", argMode, argKey, err))
+		return fmt.Errorf("remote name is not valid: %w", err)
+	}
+
 	remoteFsString, err := buildFsString(s.queryDirhash, layout, argKey, s.configRcloneRemoteName, s.configPrefix)
 	if err != nil {
 		s.sendMsg(fmt.Sprintf("TRANSFER-FAILURE %s", argKey))
@@ -425,6 +434,11 @@ func (s *server) handleCheckPresent(message *messageParser) error {
 		return fmt.Errorf("error parsing layout mode: %q", s.configRcloneLayout)
 	}
 
+	if err := validateRemoteName(s.configRcloneRemoteName, s.allowConnectionStrings); err != nil {
+		s.sendMsg(fmt.Sprintf("CHECKPRESENT-UNKNOWN %s %s", argKey, err))
+		return fmt.Errorf("remote name is not valid: %w", err)
+	}
+
 	remoteFsString, err := buildFsString(s.queryDirhash, layout, argKey, s.configRcloneRemoteName, s.configPrefix)
 	if err != nil {
 		s.sendMsg(fmt.Sprintf("CHECKPRESENT-FAILURE %s", argKey))
@@ -481,6 +495,11 @@ func (s *server) handleRemove(message *messageParser) error {
 	if layout == layoutModeUnknown {
 		s.sendMsg(fmt.Sprintf("REMOVE-FAILURE %s", argKey))
 		return fmt.Errorf("error parsing layout mode: %q", s.configRcloneLayout)
+	}
+
+	if err := validateRemoteName(s.configRcloneRemoteName, s.allowConnectionStrings); err != nil {
+		s.sendMsg(fmt.Sprintf("REMOVE-FAILURE %s %s", argKey, err))
+		return fmt.Errorf("remote name is not valid: %w", err)
 	}
 
 	remoteFsString, err := buildFsString(s.queryDirhash, layout, argKey, s.configRcloneRemoteName, s.configPrefix)

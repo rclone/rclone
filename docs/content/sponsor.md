@@ -35,6 +35,7 @@ Thank you to our sponsors:
 {{< sponsor src="/img/logos/flyingcircus.svg" width="300" height="200" title="Visit our sponsor Flying Circus" link="https://flyingcircus.io/">}}
 {{< sponsor src="/img/logos/dosya.svg" width="300" height="200" title="dosya.dev: cloud storage in 46 regions. S3, WebDAV,rclone and SFTP. No egress fees." link="https://dosya.dev/developer/rclone/?utm_source=rclone.org&utm_medium=referral&utm_campaign=sponsor">}}
 {{< sponsor src="/img/logos/infomaniak-kdrive.svg" width="300" height="200" title="Visit our sponsor Infomaniak Kdrive" link="https://www.infomaniak.com/">}}
+{{< sponsor src="/img/logos/watchgoose.svg" width="300" height="200" title="Watchgoose: alerts if your rclone backups and cron jobs fail or don't run" link="https://watchgoose.com/guides/monitor-rclone-jobs/?utm_source=rclone&utm_medium=sponsor&utm_campaign=rclone-sidebar">}}
 
 <!-- markdownlint-restore -->
 

@@ -2,9 +2,11 @@ package transform
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/lib/encoder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -172,6 +174,50 @@ func TestVarious(t *testing.T) {
 
 		got := Path(ctx, test.path, false)
 		assert.Equal(t, test.want, got)
+	}
+}
+
+// A name which transforms to "." or ".." must stay a name and not change where
+// the file ends up.
+func TestDotSegments(t *testing.T) {
+	for _, test := range []struct {
+		path  string
+		want  string
+		isDir bool
+		flags []string
+	}{
+		{"Li4=/ZXZpbA==", "‛．‛．/evil", false, []string{"all,base64decode"}},
+		{"Li4=/ZXZpbA==", "‛．‛．/evil", true, []string{"all,base64decode"}},
+		{"Lg==/ZXZpbA==", "‛．/evil", false, []string{"all,base64decode"}},
+		{"c2FmZQ==/Li4=/ZXZpbA==", "safe/‛．‛．/evil", false, []string{"all,base64decode"}},
+		{"Li4=", "‛．‛．", true, []string{"all,base64decode"}},
+		{"Li4=", "‛．‛．", false, []string{"base64decode"}},
+		{"Lg==", "‛．", false, []string{"base64decode"}},
+		{"dir/Li4=", "dir/‛．‛．", false, []string{"base64decode"}},
+		{"．．/evil", "‛．‛．/evil", false, []string{"all,decoder=Dot"}},
+		{"UP/evil", "‛．‛．/evil", false, []string{"dir,replace=UP:.."}},
+		{"UP/evil", "x‛．‛．/xevil", false, []string{"all,replace=UP:..", "all,prefix=x"}},
+		{"Li4u", "...", false, []string{"base64decode"}},
+	} {
+		ctx, err := newOptions(test.flags...)
+		require.NoError(t, err)
+
+		got := Path(ctx, test.path, test.isDir)
+		assert.Equal(t, test.want, got, "%q %v", test.path, test.flags)
+
+		// It must still be a name after the backend has encoded it, and
+		// be listed under the same name or sync won't match it. A later
+		// transform can stop the quoting being canonical, so don't
+		// expect the name to be the same then.
+		for _, enc := range []encoder.MultiEncoder{encoder.EncodeRaw, encoder.EncodeZero, encoder.Base, encoder.Display &^ encoder.EncodeDot, encoder.Standard} {
+			native := enc.FromStandardPath(got)
+			for seg := range strings.SplitSeq(native, "/") {
+				assert.NotContains(t, []string{".", ".."}, seg, "%q with encoding %v", got, enc)
+			}
+			if len(test.flags) == 1 {
+				assert.Equal(t, got, enc.ToStandardPath(native), "encoding %v", enc)
+			}
+		}
 	}
 }
 

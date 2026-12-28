@@ -62,7 +62,7 @@ func NewReOpen(ctx context.Context, src fs.Object, maxTries int, options ...fs.O
 	h := &ReOpen{
 		ctx:         ctx,
 		src:         src,
-		maxTries:    maxTries,
+		maxTries:    max(maxTries, 1), // always try at least once
 		baseOptions: options,
 		size:        src.Size(),
 		start:       0,

@@ -74,6 +74,16 @@ process (on STDIN) would look similar to this:
 }
 |||
 
+If the user was authenticated by a client certificate (|--client-ca|)
+or by a trusted header (|--user-from-header|) with |rclone serve http|
+or |rclone serve webdav|, |user| is that user and |pass| is empty
+unless the client also used password authentication. Password
+authentication as any other user is refused, so a reverse proxy using
+|--user-from-header| should not pass on an |Authorization: Basic| header
+unless its user is exactly the one in the trusted header. Setting
+|--user| or |--htpasswd| makes no difference to this as they are not
+used with |--auth-proxy|.
+
 If public-key authentication was used by the client, input to the
 proxy process (on STDIN) would look similar to this:
 
@@ -168,6 +178,7 @@ var OptionsInfo = fs.Options{{
 	Name:    "auth_proxy",
 	Default: "",
 	Help:    "A program to use to create the backend from the auth",
+	Exec:    true,
 }}
 
 // Options is options for creating the proxy
@@ -256,6 +267,9 @@ func New(ctx context.Context, opt *Options, vfsOpt *vfscommon.Options) *Proxy {
 // run the proxy command returning a config map
 func (p *Proxy) run(in map[string]string) (config configmap.Simple, err error) {
 	cmd := exec.Command(p.cmdLine[0], p.cmdLine[1:]...)
+	if err := fs.CheckExec(cmd); err != nil {
+		return nil, fmt.Errorf("proxy: %w", err)
+	}
 	inBytes, err := json.MarshalIndent(in, "", "\t")
 	if err != nil {
 		return nil, fmt.Errorf("proxy: failed to marshal input: %w", err)

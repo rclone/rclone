@@ -242,6 +242,10 @@ type Option struct {
 	Advanced   bool             // set if this is an advanced config option
 	Exclusive  bool             // set if the answer can only be one of the examples (empty string allowed unless Required or Default is set)
 	Sensitive  bool             // set if this option should be redacted when using rclone config redacted
+	Global     bool             `json:",omitempty"` // set if only the global value is used, so the option must be set with options/set and not per call
+	Exec       bool             `json:",omitempty"` // set if the value is a program which rclone runs on this machine
+	IsPath     bool             `json:",omitempty"` // set if the value is a path on this machine which rclone reads or writes
+	Written    bool             `json:",omitempty"` // set if the backend may write a new value to the config while it runs, e.g. a refreshed token
 }
 
 // BaseOption is an alias for Option used internally
@@ -391,6 +395,59 @@ func (o *Option) Copy() *Option {
 	copy := new(Option)
 	*copy = *o
 	return copy
+}
+
+// OptionSource is a place an option can be set from which isn't
+// trusted with every option.
+//
+// The command line, the environment and the config file are trusted
+// with every option so aren't listed.
+type OptionSource int
+
+// Places an option can be set from
+const (
+	OptionSourceRCConfig     OptionSource = iota // _config or flat parameters of an rc call
+	OptionSourceRCOptionsSet                     // the rc options/set call
+	OptionSourceRCRemote                         // a connection string or override key in a remote used by an rc call
+	OptionSourceRCConfigFile                     // config/create, config/update or config/password over the rc
+)
+
+// String describes where the option is set
+func (source OptionSource) String() string {
+	switch source {
+	case OptionSourceRCConfig:
+		return "per call over the rc"
+	case OptionSourceRCOptionsSet:
+		return "with options/set"
+	case OptionSourceRCRemote:
+		return "in a remote name used over the rc"
+	case OptionSourceRCConfigFile:
+		return "in the config file over the rc"
+	}
+	return fmt.Sprintf("OptionSource(%d)", int(source))
+}
+
+// CheckSource returns an error if the option can't be set to value
+// from source.
+//
+// An option marked Exec can't be set from any of them, unless rclone
+// was started with --exec-allow and it allows the program value runs,
+// and one marked Global can't be set per call. An option marked both
+// can't be set from any of them.
+func (o *Option) CheckSource(source OptionSource, value string) error {
+	if o.Exec {
+		err := errExecStartup
+		if !o.Global {
+			err = checkExecValuePerCall(value)
+		}
+		if err != nil {
+			return fmt.Errorf("option %q runs a program so can't be set %v: %w", o.Name, source, err)
+		}
+	}
+	if o.Global && source == OptionSourceRCConfig {
+		return fmt.Errorf("option %q only takes effect globally so can't be set per call: use options/set to set it", o.Name)
+	}
+	return nil
 }
 
 // OptionExamples is a slice of examples

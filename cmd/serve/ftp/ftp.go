@@ -63,10 +63,12 @@ var OptionsInfo = fs.Options{{
 	Name:    "cert",
 	Default: "",
 	Help:    "TLS PEM key (concatenation of certificate and CA certificate)",
+	IsPath:  true,
 }, {
 	Name:    "key",
 	Default: "",
 	Help:    "TLS PEM Private key",
+	IsPath:  true,
 }}
 
 // Options contains options for the http Server
