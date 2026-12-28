@@ -465,6 +465,49 @@ func (wb *WriteBack) processItems(ctx context.Context) {
 	}
 }
 
+// Flush forces all items waiting in the queue to be uploaded now and
+// waits for the uploads to finish.
+//
+// Items which upload successfully are removed from the queue; items
+// which fail are left queued for retry at a later expiry. The number
+// of items which were flushed successfully is returned.
+func (wb *WriteBack) Flush() (flushed int) {
+	// Make everything which isn't uploading due now so a single pass of
+	// processItems picks them all up.
+	wb.mu.Lock()
+	total := len(wb.lookup)
+	for _, wbItem := range wb.lookup {
+		if !wbItem.uploading {
+			wb.items._update(wbItem, time.Now())
+		}
+	}
+	wb.mu.Unlock()
+
+	// Kick off processing of everything which is now due.
+	wb.processItems(wb.ctx)
+
+	// Wait for the uploads to finish. Items which fail are re-queued
+	// for retry at a future expiry so we only need to wait for the
+	// uploads in progress to complete.
+	for {
+		wb.mu.Lock()
+		uploads := wb.uploads
+		wb.mu.Unlock()
+		if uploads == 0 {
+			break
+		}
+		if wb.ctx.Err() != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	wb.mu.Lock()
+	remaining := len(wb.lookup)
+	wb.mu.Unlock()
+	return total - remaining
+}
+
 // Stats return the number of uploads in progress and queued
 func (wb *WriteBack) Stats() (uploadsInProgress, uploadsQueued int) {
 	wb.mu.Lock()

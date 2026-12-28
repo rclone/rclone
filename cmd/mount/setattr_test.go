@@ -38,6 +38,8 @@ func TestSetattrChmodChown(t *testing.T) {
 		DirPerms:    0o700,
 		UID:         1000,
 		GID:         1001,
+		// buffer the permission writes so the test can flush them explicitly
+		WriteBack: fs.Duration(10 * time.Second),
 	}
 	theVFS := vfs.New(ctx, f, opt)
 	t.Cleanup(func() { theVFS.Shutdown() })
@@ -54,6 +56,7 @@ func TestSetattrChmodChown(t *testing.T) {
 		Mode:  0o644,
 	}, &fuse.SetattrResponse{})
 	require.NoError(t, err)
+	assert.Equal(t, 1, theVFS.FlushPermissions())
 	meta, err := fs.GetMetadata(ctx, vfile.DirEntry())
 	require.NoError(t, err)
 	assert.Equalf(t, "100644", meta[fs.MetadataKeyMode], "chmod did not reach the object metadata, Setattr probably ignored the mode")
@@ -65,6 +68,7 @@ func TestSetattrChmodChown(t *testing.T) {
 		Gid:   5678,
 	}, &fuse.SetattrResponse{})
 	require.NoError(t, err)
+	assert.Equal(t, 1, theVFS.FlushPermissions())
 	meta, err = fs.GetMetadata(ctx, vfile.DirEntry())
 	require.NoError(t, err)
 	assert.Equal(t, "1234", meta[fs.MetadataKeyUID])

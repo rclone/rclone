@@ -545,6 +545,35 @@ This returns an empty result on success, or an error.
 `, "|", "`") + getVFSHelp,
 		Fn: rcQueueSetExpiry,
 	})
+	rc.Add(rc.Call{
+		Path:   "vfs/permissions-flush",
+		NoAuth: true,
+		Title:  "Flush the buffered permission metadata write back.",
+		Help: strings.ReplaceAll(`
+This flushes any |chmod|/|chown| permission changes that have been
+buffered for write back to the remote object metadata, waiting for
+them to complete.
+
+This only has effect if |--vfs-permissions| is set. It returns the
+number of objects flushed as |flushed|.
+
+    {
+        "flushed": 0     // integer: number of objects flushed
+    }
+
+`, "|", "`") + getVFSHelp,
+		Fn: rcPermissionsFlush,
+	})
+}
+
+func rcPermissionsFlush(ctx context.Context, in rc.Params) (out rc.Params, err error) {
+	vfs, err := getVFS(in)
+	if err != nil {
+		return nil, err
+	}
+	return rc.Params{
+		"flushed": vfs.FlushPermissions(),
+	}, nil
 }
 
 func rcQueueSetExpiry(ctx context.Context, in rc.Params) (out rc.Params, err error) {

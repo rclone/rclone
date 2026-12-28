@@ -190,17 +190,32 @@ func (d *Dir) _loadPerms() {
 	}
 	d.mu.Lock()
 	d.perms = pi
+	// Overlay any permission changes that are buffered for writeback so a
+	// node recreated by a re-stat still shows the pending values locally.
+	if pending := d.vfs.pendingPermFor(d.path); pending != nil {
+		d.perms.applyMetadata(pending)
+	}
 	d.permsLoaded.Store(true)
 	d.mu.Unlock()
 }
 
-// _resetPerms clears any cached permissions so they are re-read from the
-// directory metadata.
+// _setPermKeys applies the given permission keys to the in-memory
+// permissions so the change is visible immediately, and buffers them for
+// writeback to the object metadata.
 //
-// It must be called with the Dir lock held.
-func (d *Dir) _resetPerms() {
-	d.permsLoaded.Store(false)
-	d.perms = permissionInfo{}
+// It must only be called when the VFS has permissions enabled.
+func (d *Dir) _setPermKeys(keys fs.Metadata) {
+	d.mu.Lock()
+	d.perms.applyMetadata(keys)
+	d.permsLoaded.Store(true)
+	d.mu.Unlock()
+	d.vfs.pendingSetPerm(d.Path(), keys)
+}
+
+// _flushPermKeys writes this directory's buffered permission keys to the
+// object metadata.
+func (d *Dir) _flushPermKeys() {
+	d.vfs.flushPerms(d.path)
 }
 
 // Uid returns the user ID of the directory - satisfies os.FileInfo/Node

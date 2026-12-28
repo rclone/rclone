@@ -162,16 +162,34 @@ func (f *File) _loadPerms() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.perms = pi
+	// Overlay any permission changes that are buffered for writeback so a
+	// node recreated by a re-stat still shows the pending values locally.
+	if pending := f.d.vfs.pendingPermFor(f._path()); pending != nil {
+		f.perms.applyMetadata(pending)
+	}
 	f.permsLoaded.Store(true)
 }
 
-// _resetPerms clears any cached permissions so they are re-read from the
-// object metadata.
+// _setPermKeys applies the given permission keys to the in-memory
+// permissions so the change is visible immediately, and buffers them for
+// writeback to the object metadata.
 //
-// It must be called with the File lock held.
-func (f *File) _resetPerms() {
-	f.permsLoaded.Store(false)
-	f.perms = permissionInfo{}
+// It must only be called when the VFS has permissions enabled.
+func (f *File) _setPermKeys(keys fs.Metadata) {
+	f.mu.Lock()
+	f.perms.applyMetadata(keys)
+	f.permsLoaded.Store(true)
+	f.mu.Unlock()
+	f.d.vfs.pendingSetPerm(f.Path(), keys)
+}
+
+// _flushPermKeys writes this file's buffered permission keys to the object
+// metadata. It is called once the file's object is available (after a write)
+// so a permission change made while the file was being written is persisted
+// at upload time. It re-queues on a transient failure for the writeback to
+// retry.
+func (f *File) _flushPermKeys() {
+	f.d.vfs.flushPerms(f._path())
 }
 
 // Uid returns the user ID of the file - satisfies os.FileInfo/Node
@@ -607,6 +625,20 @@ func (f *File) setObject(o fs.Object) {
 
 	// Release File.mu before calling Dir method
 	d.addObject(f)
+
+	// The object has now materialized so flush any permission changes
+	// that were buffered while the file was being written.
+	f.reflushPerms()
+}
+
+// reflushPerms writes buffered permission changes for the file to the object
+// metadata now. It is called once the file's object becomes available (after
+// a write), so a permission change made while the file was being written is
+// persisted at upload time.
+func (f *File) reflushPerms() {
+	if f.d.vfs.Opt.Permissions {
+		f._flushPermKeys()
+	}
 }
 
 // Update the object but don't update the directory cache - for use by

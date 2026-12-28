@@ -788,7 +788,12 @@ When a backend supports storing and reading the `mode`, `uid` and
 file and directory permissions, uid and gid are read from the object
 metadata (falling back to the `--file-perms`, `--dir-perms`, `--uid`
 and `--gid` defaults when they are absent), and `chmod`/`chown` on the
-mount write them back to the metadata. The `mode` is not used to
+mount write them back to the metadata. Permission changes are applied
+to the mount immediately and written back to the object metadata in
+the background once `--vfs-write-back` elapses, in the same way file
+data writes are buffered, so `chmod`/`chown` do not block on the
+remote. Buffered changes can be flushed on demand with the
+`vfs/permissions-flush` rc command. The `mode` is not used to
 decide whether to transfer or compare objects during a sync.
 
 Hashes are not included in system metadata as there is a well defined
