@@ -403,15 +403,22 @@ func ClientWithAuthRedirects(c *http.Client) *http.Client {
 //
 // it will return resp if at all possible, even if err is set
 func (api *Client) Call(ctx context.Context, opts *Opts) (resp *http.Response, err error) {
-	api.mu.RLock()
-	defer api.mu.RUnlock()
 	if opts == nil {
 		return nil, errors.New("call() called with nil opts")
 	}
+	api.mu.RLock()
 	url := api.rootURL
 	if opts.RootURL != "" {
 		url = opts.RootURL
 	}
+	var headers map[string]string
+	if url != "" {
+		headers = make(map[string]string, len(api.headers))
+		maps.Copy(headers, api.headers)
+	}
+	signer := api.signer
+	c := api.c
+	api.mu.RUnlock()
 	if url == "" {
 		return nil, errors.New("RootURL not set")
 	}
@@ -443,9 +450,6 @@ func (api *Client) Call(ctx context.Context, opts *Opts) (resp *http.Response, e
 	if err != nil {
 		return
 	}
-	headers := make(map[string]string)
-	// Set default headers
-	maps.Copy(headers, api.headers)
 	if opts.ContentType != "" {
 		headers["Content-Type"] = opts.ContentType
 	}
@@ -487,27 +491,21 @@ func (api *Client) Call(ctx context.Context, opts *Opts) (resp *http.Response, e
 	if opts.UserName != "" || opts.Password != "" {
 		req.SetBasicAuth(opts.UserName, opts.Password)
 	}
-	var c *http.Client
 	if opts.NoRedirect {
-		c = ClientWithNoRedirects(api.c)
+		c = ClientWithNoRedirects(c)
 	} else if opts.CheckRedirect != nil {
-		clientCopy := *api.c
+		clientCopy := *c
 		clientCopy.CheckRedirect = opts.CheckRedirect
 		c = &clientCopy
 	} else if opts.AuthRedirect {
-		c = ClientWithAuthRedirects(api.c)
-	} else {
-		c = api.c
+		c = ClientWithAuthRedirects(c)
 	}
-	if api.signer != nil {
-		api.mu.RUnlock()
-		err = api.signer(req)
-		api.mu.RLock()
+	if signer != nil {
+		err = signer(req)
 		if err != nil {
 			return nil, fmt.Errorf("signer failed: %w", err)
 		}
 	}
-	api.mu.RUnlock()
 	resp, err = c.Do(req)
 	if bodyClosed != nil {
 		// Wait for the transport to close the request body before
@@ -517,13 +515,15 @@ func (api *Client) Call(ctx context.Context, opts *Opts) (resp *http.Response, e
 		// retry as soon as we return.
 		<-bodyClosed
 	}
-	api.mu.RLock()
 	if err != nil {
 		return nil, err
 	}
 	if !opts.IgnoreStatus {
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
-			err = api.errorHandler(resp)
+			api.mu.RLock()
+			errorHandler := api.errorHandler
+			api.mu.RUnlock()
+			err = errorHandler(resp)
 			if err.Error() == "" {
 				// replace empty errors with something
 				err = fmt.Errorf("http error %d: %v", resp.StatusCode, resp.Status)
