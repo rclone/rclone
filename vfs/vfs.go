@@ -27,6 +27,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -236,7 +237,7 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	for _, activeVFS := range active[configName] {
 		// A VFS whose last reference has gone is being shut down
 		// but may not have removed itself from the cache yet.
-		if vfs.Opt == activeVFS.Opt && activeVFS.Hold() {
+		if reflect.DeepEqual(vfs.Opt, activeVFS.Opt) && activeVFS.Hold() {
 			fs.Debugf(f, "Reusing VFS from active cache")
 			cancel()
 			return activeVFS
@@ -261,6 +262,11 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	// Warn if can't stream
 	if !vfs.Opt.ReadOnly && vfs.Opt.CacheMode < vfscommon.CacheModeWrites && features.PutStream == nil {
 		fs.Logf(f, "--vfs-cache-mode writes or full is recommended for this remote as it can't stream")
+	}
+
+	// Warn if upload exclusions can't work
+	if len(vfs.Opt.UploadExclude) > 0 && vfs.Opt.CacheMode < vfscommon.CacheModeWrites {
+		fs.Logf(f, "--vfs-upload-exclude needs --vfs-cache-mode writes or full")
 	}
 
 	// Warn if we handle symlinks

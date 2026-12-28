@@ -87,6 +87,7 @@ find that you need one or the other or both.
     --vfs-cache-max-size SizeSuffix        Max total size of objects in the cache (default off)
     --vfs-cache-min-free-space SizeSuffix  Target minimum free space on the disk containing the cache (default off)
     --vfs-cache-poll-interval duration     Interval to poll the cache for stale objects (default 1m0s)
+    --vfs-upload-exclude stringArray       Keep files matching pattern in the cache and never upload them
     --vfs-write-back duration              Time to writeback files after last use when using cache (default 5s)
 ```
 
@@ -104,6 +105,24 @@ closed and if they haven't been accessed for `--vfs-write-back`
 seconds. If rclone is quit or dies with files that haven't been
 uploaded, these will be uploaded next time rclone is run with the same
 flags.
+
+Use `--vfs-upload-exclude` to keep files, for example temporary files,
+in the cache and never upload them. It needs `--vfs-cache-mode writes`
+or `full`, uses the [filtering syntax](/filtering/) and can be repeated,
+for example
+
+```text
+    --vfs-upload-exclude "*.tmp" --vfs-upload-exclude ".git/**"
+```
+
+These files can be used as normal but
+
+- renaming one to a name which isn't excluded uploads it
+- they are only stored in the cache and are never evicted from it, so
+  they use disk space until deleted
+- running rclone without the flag uploads them
+- directories are still created on the remote
+- files already on the remote can still be renamed and deleted there
 
 If using `--vfs-cache-max-size` or `--vfs-cache-min-free-space` note
 that the cache may exceed these quotas for two reasons. Firstly

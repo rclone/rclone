@@ -6,12 +6,14 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
@@ -38,12 +40,13 @@ type WriteBack struct {
 	timer   *time.Timer               // next scheduled time for the uploader
 	expiry  time.Time                 // time the next item expires or IsZero
 	uploads int                       // number of uploads in progress
+	exclude *filter.Filter            // files excluded from upload - nil if none
 }
 
 // New make a new WriteBack
 //
 // cancel the context to stop the background processing
-func New(ctx context.Context, opt *vfscommon.Options) *WriteBack {
+func New(ctx context.Context, opt *vfscommon.Options) (*WriteBack, error) {
 	wb := &WriteBack{
 		ctx:    ctx,
 		items:  writeBackItems{},
@@ -51,7 +54,25 @@ func New(ctx context.Context, opt *vfscommon.Options) *WriteBack {
 		opt:    opt,
 	}
 	heap.Init(&wb.items)
-	return wb
+	if len(opt.UploadExclude) > 0 {
+		var err error
+		wb.exclude, err = filter.NewFilter(&filter.Options{
+			RulesOpt: filter.RulesOpt{ExcludeRule: opt.UploadExclude},
+			MinAge:   fs.DurationOff,
+			MaxAge:   fs.DurationOff,
+			MinSize:  -1,
+			MaxSize:  -1,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("bad --vfs-upload-exclude: %w", err)
+		}
+	}
+	return wb, nil
+}
+
+// Excluded returns true if name should be kept in the cache and never uploaded
+func (wb *WriteBack) Excluded(name string) bool {
+	return wb.exclude != nil && !wb.exclude.IncludeRemote(name)
 }
 
 // writeBackItem stores an Item awaiting writeback
@@ -147,7 +168,9 @@ func (wb *WriteBack) _newItem(id Handle, name string, size int64) *writeBackItem
 		id:     id,
 	}
 	wb._addItem(wbItem)
-	wb._pushItem(wbItem)
+	if !wb.Excluded(name) {
+		wb._pushItem(wbItem)
+	}
 	return wbItem
 }
 
@@ -268,8 +291,10 @@ func (wb *WriteBack) Add(id Handle, name string, size int64, modified bool, putF
 			// We are uploading already so cancel the upload
 			wb._cancelUpload(wbItem)
 		}
-		// Kick the timer on
-		wb.items._update(wbItem, wb._newExpiry())
+		if wbItem.onHeap {
+			// Kick the timer on
+			wb.items._update(wbItem, wb._newExpiry())
+		}
 	}
 	wbItem.putFn = putFn
 	wbItem.size = size
@@ -311,7 +336,7 @@ func (wb *WriteBack) Remove(id Handle) (found bool) {
 
 // Rename should be called when a file might be uploading and it gains
 // a new name. This will cancel the upload and put it back in the
-// queue.
+// queue unless the new name is excluded from upload.
 func (wb *WriteBack) Rename(id Handle, name string) {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
@@ -334,8 +359,14 @@ func (wb *WriteBack) Rename(id Handle, name string) {
 	}
 
 	wbItem.name = name
-	// Kick the timer on
-	wb.items._update(wbItem, wb._newExpiry())
+	if wb.Excluded(name) {
+		wb._removeItem(wbItem)
+	} else {
+		// Not on the heap if the old name was excluded
+		wb._pushItem(wbItem)
+		// Kick the timer on
+		wb.items._update(wbItem, wb._newExpiry())
+	}
 
 	wb._resetTimer()
 }
@@ -494,6 +525,9 @@ func (wb *WriteBack) Queue() []QueueInfo {
 
 	// Lookup all the items in no particular order
 	for _, wbItem := range wb.lookup {
+		if wb.Excluded(wbItem.name) {
+			continue
+		}
 		items = append(items, QueueInfo{
 			Name:      wbItem.name,
 			ID:        wbItem.id,
@@ -532,7 +566,7 @@ func (wb *WriteBack) SetExpiry(id Handle, expiry time.Time, relative time.Durati
 	defer wb.mu.Unlock()
 
 	wbItem, ok := wb.lookup[id]
-	if !ok {
+	if !ok || wb.Excluded(wbItem.name) {
 		return ErrorIDNotFound
 	}
 
