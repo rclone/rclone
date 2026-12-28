@@ -73,9 +73,10 @@ func init() {
 			Required:   true,
 			IsPassword: true,
 		}, {
-			Name:     "2fa",
-			Help:     `The 2FA code of your MEGA account if the account is set up with one`,
-			Required: false,
+			Name:      "2fa",
+			Help:      `The 2FA code of your MEGA account if the account is set up with one`,
+			Required:  false,
+			Sensitive: true,
 		}, {
 			Name:      sessionIDConfigKey,
 			Help:      "Session (internal use only)",
@@ -83,6 +84,7 @@ func init() {
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:      masterKeyConfigKey,
 			Help:      "Master key (internal use only)",
@@ -90,6 +92,7 @@ func init() {
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name: "debug",
 			Help: `Output more debug from Mega.

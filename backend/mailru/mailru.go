@@ -10,7 +10,6 @@ import (
 	"io"
 	"path"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,10 +31,12 @@ import (
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/list"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 
 	"github.com/rclone/rclone/lib/encoder"
+	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/oauthutil"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/readers"
@@ -317,7 +318,10 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		return nil, err
 	}
 	if opt.Password != "" {
-		opt.Password = obscure.MustReveal(opt.Password)
+		opt.Password, err = obscure.Reveal(opt.Password)
+		if err != nil {
+			return nil, fmt.Errorf("couldn't decrypt pass: %w", err)
+		}
 	}
 
 	// Trailing slash signals us to optimize out one file check
@@ -697,83 +701,117 @@ func (f *Fs) isDir(kind, path string) (bool, error) {
 // dir should be "" to list the root, and should not have trailing slashes.
 // This should return ErrDirNotFound if the directory isn't found.
 func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err error) {
-	// fs.Debugf(f, ">>> List: %q", dir)
+	return list.WithListP(ctx, dir, f)
+}
 
+// ListP lists the objects and directories of the Fs starting
+// from dir non recursively into out.
+//
+// dir should be "" to start from the root, and should not
+// have trailing slashes.
+//
+// This should return ErrDirNotFound if the directory isn't
+// found.
+//
+// It should call callback for each tranche of entries read.
+// These need not be returned in any particular order. If
+// callback returns an error then the listing will stop
+// immediately.
+func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) error {
+	dirPath := f.absPath(dir)
 	if f.quirks.binlist {
-		entries, err = f.listBin(ctx, f.absPath(dir), 1)
-	} else {
-		entries, err = f.listM1(ctx, f.absPath(dir), 0, maxInt32)
-	}
-
-	if err == nil && f.ci.LogLevel >= fs.LogLevelDebug {
-		names := []string{}
-		for _, entry := range entries {
-			names = append(names, entry.Remote())
+		entries, err := f.listBin(ctx, dirPath, 1)
+		if err != nil {
+			return err
 		}
-		sort.Strings(names)
-		// fs.Debugf(f, "List(%q): %v", dir, names)
+		if len(entries) == 0 {
+			return nil
+		}
+		return callback(entries)
 	}
 
-	return
+	return f.listM1(ctx, dirPath, 0, maxInt32, callback)
 }
 
 // list using protocol "m1"
-func (f *Fs) listM1(ctx context.Context, dirPath string, offset int, limit int) (entries fs.DirEntries, err error) {
+func (f *Fs) listM1(ctx context.Context, dirPath string, offset int, limit int, callback fs.ListRCallback) error {
 	token, err := f.accessToken()
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	params := url.Values{}
-	params.Set("access_token", token)
-	params.Set("offset", strconv.Itoa(offset))
-	params.Set("limit", strconv.Itoa(limit))
+	listed := 0
+	currentOffset := offset
+	for listed < limit {
+		params := url.Values{}
+		params.Set("access_token", token)
+		params.Set("offset", strconv.Itoa(currentOffset))
+		params.Set("limit", strconv.Itoa(limit-listed))
 
-	data := url.Values{}
-	data.Set("home", f.opt.Enc.FromStandardPath(dirPath))
+		data := url.Values{}
+		data.Set("home", f.opt.Enc.FromStandardPath(dirPath))
 
-	opts := rest.Opts{
-		Method:      "POST",
-		Path:        "/api/m1/folder",
-		Parameters:  params,
-		Body:        strings.NewReader(data.Encode()),
-		ContentType: api.BinContentType,
-	}
-
-	var (
-		info api.FolderInfoResponse
-		res  *http.Response
-	)
-	err = f.pacer.Call(func() (bool, error) {
-		res, err = f.srv.CallJSON(ctx, &opts, nil, &info)
-		return shouldRetry(ctx, res, err, f, &opts)
-	})
-
-	if err != nil {
-		apiErr, ok := err.(*api.FileErrorResponse)
-		if ok && apiErr.Status == 404 {
-			return nil, fs.ErrorDirNotFound
+		opts := rest.Opts{
+			Method:      "POST",
+			Path:        "/api/m1/folder",
+			Parameters:  params,
+			Body:        strings.NewReader(data.Encode()),
+			ContentType: api.BinContentType,
 		}
-		return nil, err
-	}
 
-	isDir, err := f.isDir(info.Body.Kind, dirPath)
-	if err != nil {
-		return nil, err
-	}
-	if !isDir {
-		return nil, fs.ErrorIsFile
-	}
+		var (
+			info api.FolderInfoResponse
+			res  *http.Response
+		)
+		err = f.pacer.Call(func() (bool, error) {
+			res, err = f.srv.CallJSON(ctx, &opts, nil, &info)
+			return shouldRetry(ctx, res, err, f, &opts)
+		})
 
-	for _, item := range info.Body.List {
-		entry, _, err := f.itemToDirEntry(ctx, &item)
-		if err == nil {
-			entries = append(entries, entry)
-		} else {
-			fs.Debugf(f, "Excluding path %q from list: %v", item.Home, err)
+		if err != nil {
+			apiErr, ok := err.(*api.FileErrorResponse)
+			if ok && apiErr.Status == 404 {
+				return fs.ErrorDirNotFound
+			}
+			return err
+		}
+
+		isDir, err := f.isDir(info.Body.Kind, dirPath)
+		if err != nil {
+			return err
+		}
+		if !isDir {
+			return fs.ErrorIsFile
+		}
+
+		entries := make(fs.DirEntries, 0, len(info.Body.List))
+		for _, item := range info.Body.List {
+			entry, _, err := f.itemToDirEntry(ctx, &item)
+			if err == nil {
+				entries = append(entries, entry)
+			} else {
+				fs.Debugf(f, "Excluding path %q from list: %v", item.Home, err)
+			}
+		}
+		if len(entries) > 0 {
+			if err := callback(entries); err != nil {
+				return err
+			}
+		}
+
+		pageSize := len(info.Body.List)
+		if pageSize == 0 {
+			break
+		}
+
+		listed += pageSize
+		currentOffset += pageSize
+		total := info.Body.Count.Files + info.Body.Count.Folders
+		if currentOffset >= total {
+			break
 		}
 	}
-	return entries, nil
+	return nil
 }
 
 // list using protocol "bin"
@@ -1614,7 +1652,6 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	}
 
 	var (
-		fileBuf  []byte
 		fileHash []byte
 		newHash  []byte
 		slowHash bool
@@ -1660,15 +1697,19 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 
 	// Attempt to put by calculating hash in memory
 	if trySpeedup && size <= int64(o.fs.opt.SpeedupMaxMem) {
-		fileBuf, err = io.ReadAll(in)
-		if err != nil {
+		rw := multipart.NewRW()
+		defer func() {
+			_ = rw.Close()
+		}()
+		hasher := mrhash.New()
+		if _, err = io.Copy(rw, io.TeeReader(in, hasher)); err != nil {
 			return err
 		}
-		fileHash = mrhash.Sum(fileBuf)
+		fileHash = hasher.Sum(nil)
 		if o.putByHash(ctx, fileHash, src, "memory") {
 			return nil
 		}
-		wrapIn = bytes.NewReader(fileBuf)
+		wrapIn = rw
 		trySpeedup = false // speedup failed, force upload
 	}
 
@@ -1702,9 +1743,8 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	// Upload object data
 	if size <= mrhash.Size {
 		// Optimize upload: skip extra request if data fits in the hash buffer.
-		if fileBuf == nil {
-			fileBuf, err = io.ReadAll(wrapIn)
-		}
+		var fileBuf []byte
+		fileBuf, err = io.ReadAll(wrapIn)
 		if fileHash == nil && err == nil {
 			fileHash = mrhash.Sum(fileBuf)
 		}
@@ -1869,6 +1909,12 @@ func (o *Object) upload(ctx context.Context, in io.Reader, size int64, options .
 		strHash string
 	)
 	err = o.fs.pacer.Call(func() (bool, error) {
+		// Rewind seekable bodies so a retry resends the whole file
+		if seeker, ok := in.(io.Seeker); ok {
+			if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+				return false, err
+			}
+		}
 		res, err = o.fs.srv.Call(ctx, &opts)
 		if err == nil {
 			strHash, err = readBodyWord(res)
@@ -2451,6 +2497,7 @@ func closeBody(res *http.Response) {
 // Check the interfaces are satisfied
 var (
 	_ fs.Fs           = (*Fs)(nil)
+	_ fs.ListPer      = (*Fs)(nil)
 	_ fs.Purger       = (*Fs)(nil)
 	_ fs.Copier       = (*Fs)(nil)
 	_ fs.Mover        = (*Fs)(nil)

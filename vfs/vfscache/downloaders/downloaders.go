@@ -20,14 +20,10 @@ import (
 // FIXME implement max downloaders
 
 const (
-	// max time a downloader can be idle before closing itself
-	maxDownloaderIdleTime = 5 * time.Second
 	// max number of bytes a reader should skip over before closing it
 	maxSkipBytes = 1024 * 1024
 	// time between background kicks of waiters to pick up errors
 	backgroundKickerInterval = 5 * time.Second
-	// maximum number of errors before declaring dead
-	maxErrorCount = 10
 	// If a downloader is within this range or --buffer-size
 	// whichever is the larger, we will reuse the downloader
 	minWindow = 1024 * 1024
@@ -432,13 +428,13 @@ func (dls *Downloaders) kickWaiters() (err error) {
 		}
 	}
 	if fserrors.IsErrNoSpace(dls.lastErr) {
-		fs.Errorf(dls.src, "vfs cache: cache is out of space %d/%d: last error: %v", dls.errorCount, maxErrorCount, dls.lastErr)
+		fs.Errorf(dls.src, "vfs cache: cache is out of space %d/%d: last error: %v", dls.errorCount, dls.opt.DownloaderMaxErrors, dls.lastErr)
 		dls._closeWaiters(dls.lastErr)
 		return dls.lastErr
 	}
 
-	if dls.errorCount > maxErrorCount {
-		fs.Errorf(dls.src, "vfs cache: too many errors %d/%d: last error: %v", dls.errorCount, maxErrorCount, dls.lastErr)
+	if dls.errorCount > dls.opt.DownloaderMaxErrors {
+		fs.Errorf(dls.src, "vfs cache: too many errors %d/%d: last error: %v", dls.errorCount, dls.opt.DownloaderMaxErrors, dls.lastErr)
 		dls._closeWaiters(dls.lastErr)
 		return dls.lastErr
 	}
@@ -457,15 +453,18 @@ func (dl *downloader) Write(p []byte) (n int, err error) {
 	// defer log.Trace(dl.dls.src, "p_len=%d", len(p))("n=%d, err=%v", &n, &err)
 
 	// Kick the waiters on exit if some characters received
+	//
+	// Only logs kickWaiters failures rather than returning them as this
+	// Write's own error: kickWaiters can return the downloaders' stale
+	// accumulated lastErr, which would otherwise fail this write (even
+	// when it succeeded) and get wrapped again by download(), growing
+	// unboundedly on every subsequent call while lastErr stays set.
 	defer func() {
 		if n <= 0 {
 			return
 		}
 		if waitErr := dl.dls.kickWaiters(); waitErr != nil {
 			fs.Errorf(dl.dls.src, "vfs cache: download write: failed to kick waiters: %v", waitErr)
-			if err == nil {
-				err = waitErr
-			}
 		}
 	}()
 
@@ -478,7 +477,7 @@ func (dl *downloader) Write(p []byte) (n int, err error) {
 	// - timeout happens
 loop:
 	for dl.offset >= dl.maxOffset {
-		var timeout = time.NewTimer(maxDownloaderIdleTime)
+		var timeout = time.NewTimer(time.Duration(dl.dls.opt.DownloaderIdleTime))
 		dl.mu.Unlock()
 		select {
 		case <-dl.quit:

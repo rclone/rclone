@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"strings"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/operations"
+	"github.com/rclone/rclone/lib/sanitize"
 	"github.com/spf13/cobra"
 )
 
@@ -92,10 +94,9 @@ different set of archive formats to the archive commands.
 }
 
 // ArchiveExtract extracts files from (src, srcFile) to (dst, dstDir)
-func ArchiveExtract(ctx context.Context, dst fs.Fs, dstDir string, src fs.Fs, srcFile string) error {
+func ArchiveExtract(ctx context.Context, dst fs.Fs, dstDir string, src fs.Fs, srcFile string) (err error) {
 	var srcObj fs.Object
 	var filesExtracted = 0
-	var err error
 
 	fi := filter.GetConfig(ctx)
 	ci := fs.GetConfig(ctx)
@@ -117,9 +118,23 @@ func ArchiveExtract(ctx context.Context, dst fs.Fs, dstDir string, src fs.Fs, sr
 	}
 
 	fs.Debugf(dst, "Destination for extracted files: %q", dstDir)
-	// start accounting
-	tr := accounting.Stats(ctx).NewTransfer(srcObj, nil)
-	defer tr.Done(ctx, err)
+	// start accounting. The extracted files are accounted as Rcat writes
+	// them, so reading the archive is only a transfer when --dry-run writes
+	// nothing, or when extracting fails, to record the error on the archive.
+	var tr *accounting.Transfer
+	if ci.DryRun {
+		tr = accounting.Stats(ctx).NewTransfer(srcObj, nil)
+	}
+	defer func() {
+		if tr == nil && err != nil {
+			tr = accounting.Stats(ctx).NewTransfer(srcObj, nil)
+		}
+		if tr != nil {
+			// Mark the returned error as counted so that callers don't count it again
+			err = fs.CountError(ctx, err)
+			tr.Done(ctx, err)
+		}
+	}()
 	// open source
 	var options []fs.OpenOption
 	for _, option := range fs.GetConfig(ctx).DownloadHeaders {
@@ -129,12 +144,16 @@ func ArchiveExtract(ctx context.Context, dst fs.Fs, dstDir string, src fs.Fs, sr
 	if err != nil {
 		return fmt.Errorf("failed to open file %s: %w", srcFile, err)
 	}
-	// account and buffer the transfer
-	// in = tr.Account(ctx, in).WithBuffer()
-	acc := tr.Account(ctx, in0)
-	in, err := acc.WithReadAtSeeker()
-	if err != nil {
-		return err
+	var in io.Reader = in0
+	if tr != nil {
+		in, err = tr.Account(ctx, in0).WithReadAtSeeker()
+		if err != nil {
+			return err
+		}
+	} else {
+		defer func() {
+			_ = in0.Close()
+		}()
 	}
 	// identify format
 	format, _, err := archives.Identify(ctx, "", in)
@@ -201,28 +220,20 @@ func ArchiveExtract(ctx context.Context, dst fs.Fs, dstDir string, src fs.Fs, sr
 // destPath maps an archive entry name onto its destination remote within
 // dstDir, returning an error if the name is unsafe.
 //
-// Archive entry names are attacker controlled. A leading "./" is stripped:
-// tar archives created with relative paths (e.g. "tar -czf archive.tar.gz .")
-// use "./" prefixed entries and, without stripping, rclone would encode the
-// "." as a full-width dot character creating a spurious directory.
-//
-// Any entry with a ".." path component is then rejected to prevent a path
-// traversal ("Zip Slip") attack: path.Join collapses "..", so an entry such
-// as "../escaped.txt" joined onto "dir" would resolve to "escaped.txt" and be
-// written outside the selected destination directory. Both "/" and "\" are
-// treated as separators when looking for ".." segments: archive names should
-// use "/", but a crafted archive may use "\", which the local backend treats
-// as a path separator on Windows.
+// Archive entry names are attacker controlled so they are sanitized with
+// sanitize.Path before being joined onto dstDir. This cleans the name
+// (stripping the "./" prefix which tar archives created with relative
+// paths, e.g. "tar -czf archive.tar.gz .", put on their entries) and
+// rejects any name with a ".." path component which would otherwise
+// escape the destination directory (a path traversal, or "Zip Slip",
+// attack).
 //
 // The returned remote is empty for the archive root entry ("./"), which the
 // caller should skip.
 func destPath(nameInArchive, dstDir string) (string, error) {
-	remote := strings.TrimPrefix(nameInArchive, "./")
-	isSeparator := func(r rune) bool { return r == '/' || r == '\\' }
-	for _, segment := range strings.FieldsFunc(remote, isSeparator) {
-		if segment == ".." {
-			return "", fmt.Errorf("refusing to extract archive entry %q with a %q path component", nameInArchive, "..")
-		}
+	remote, err := sanitize.Path(nameInArchive)
+	if err != nil {
+		return "", fmt.Errorf("refusing to extract archive entry: %w", err)
 	}
 	if remote == "" {
 		return "", nil

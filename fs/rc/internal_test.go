@@ -143,7 +143,31 @@ func TestCoreQuit(t *testing.T) {
 }
 
 // core/command: Runs a raw rclone command
+// enableCommand sets --rc-enable-command for the duration of the test
+func enableCommand(t *testing.T) {
+	old := Opt.EnableCommand
+	Opt.EnableCommand = true
+	t.Cleanup(func() { Opt.EnableCommand = old })
+}
+
+func TestCoreCommandDisabled(t *testing.T) {
+	call := Calls.Get("core/command")
+	in := Params{
+		"command":   "version",
+		"_response": http.ResponseWriter(httptest.NewRecorder()),
+	}
+	_, err := call.Fn(context.Background(), in)
+	assert.ErrorContains(t, err, "--rc-enable-command")
+
+	// It can't be enabled over the rc
+	set := Calls.Get("options/set")
+	_, err = set.Fn(context.Background(), Params{"rc": Params{"EnableCommand": true}})
+	assert.ErrorContains(t, err, "rc_enable_command")
+	assert.False(t, Opt.EnableCommand)
+}
+
 func TestCoreCommand(t *testing.T) {
+	enableCommand(t)
 	call := Calls.Get("core/command")
 
 	test := func(command string, returnType string, wantOutput string, fail bool) {

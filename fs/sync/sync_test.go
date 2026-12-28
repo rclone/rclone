@@ -10,7 +10,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -564,8 +566,7 @@ func TestSyncSetDelayedModTimes(t *testing.T) {
 
 	// Timestamp the directories in reverse order
 	ts := t1
-	for i := len(dirs) - 1; i >= 0; i-- {
-		dir := dirs[i]
+	for _, dir := range slices.Backward(dirs) {
 		_, err := operations.SetDirModTime(ctx, r.Flocal, nil, dir, ts)
 		require.NoError(t, err)
 		ts = ts.Add(time.Minute)
@@ -1596,39 +1597,6 @@ func TestSyncWithTrackRenames(t *testing.T) {
 	}
 }
 
-func TestParseRenamesStrategyModtime(t *testing.T) {
-	for _, test := range []struct {
-		in      string
-		want    trackRenamesStrategy
-		wantErr bool
-	}{
-		{"", 0, false},
-		{"modtime", trackRenamesStrategyModtime, false},
-		{"hash", trackRenamesStrategyHash, false},
-		{"size", 0, false},
-		{"modtime,hash", trackRenamesStrategyModtime | trackRenamesStrategyHash, false},
-		{"hash,modtime,size", trackRenamesStrategyModtime | trackRenamesStrategyHash, false},
-		{"size,boom", 0, true},
-	} {
-		got, err := parseTrackRenamesStrategy(test.in)
-		assert.Equal(t, test.want, got, test.in)
-		assert.Equal(t, test.wantErr, err != nil, test.in)
-	}
-}
-
-func TestRenamesStrategyModtime(t *testing.T) {
-	both := trackRenamesStrategyHash | trackRenamesStrategyModtime
-	hash := trackRenamesStrategyHash
-	modTime := trackRenamesStrategyModtime
-
-	assert.True(t, both.hash())
-	assert.True(t, both.modTime())
-	assert.True(t, hash.hash())
-	assert.False(t, hash.modTime())
-	assert.False(t, modTime.hash())
-	assert.True(t, modTime.modTime())
-}
-
 func TestSyncWithTrackRenamesStrategyModtime(t *testing.T) {
 	ctx := context.Background()
 	ctx, ci := fs.AddConfig(ctx)
@@ -1710,8 +1678,8 @@ func TestSyncWithTrackRenamesStrategyLeaf(t *testing.T) {
 func toyFileTransfers(r *fstest.Run) int64 {
 	remote := r.Fremote.Name()
 	transfers := 1
-	if strings.HasPrefix(remote, "TestChunker") && strings.HasSuffix(remote, "S3") {
-		transfers++ // Extra Copy because S3 emulates Move as Copy+Delete.
+	if unWrap := r.Fremote.Features().UnWrap; strings.HasPrefix(remote, "TestChunker") && unWrap != nil && unWrap().Features().Move == nil {
+		transfers++ // Extra Copy because chunker emulates Move as Copy+Delete.
 	}
 	return int64(transfers)
 }
@@ -1847,6 +1815,34 @@ func TestMoveWithoutDeleteEmptySrcDirs(t *testing.T) {
 			"nested",
 			"nested/sub dir",
 		},
+	)
+	r.CheckRemoteItems(t, file1, file2)
+}
+
+// TestMoveWithDeleteEmptySrcDirsAfterPriorError checks that --delete-empty-src-dirs
+// still removes the empty source directories when the stats group carries an error
+// from an earlier operation, as happens when a long-running rcd reuses a stats group.
+func TestMoveWithDeleteEmptySrcDirsAfterPriorError(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+	file1 := r.WriteFile("sub dir/hello world", "hello world", t1)
+	file2 := r.WriteFile("nested/sub dir/file", "nested", t1)
+	r.Mkdir(ctx, r.Fremote)
+
+	// Leave an error in the stats group, as a prior operation on a reused rcd
+	// _group would, then run an otherwise clean move.
+	ctx = predictDstFromLogger(ctx)
+	accounting.GlobalStats().ResetCounters()
+	_ = fs.CountError(ctx, errors.New("boom"))
+	err := MoveDir(ctx, r.Fremote, r.Flocal, true, false)
+	require.NoError(t, err)
+	testLoggerVsLsf(ctx, r.Fremote, r.Flocal, operations.GetLoggerOpt(ctx).JSON, t)
+	accounting.GlobalStats().ResetCounters()
+
+	r.CheckLocalListing(
+		t,
+		nil,
+		[]string{},
 	)
 	r.CheckRemoteItems(t, file1, file2)
 }
@@ -2254,6 +2250,36 @@ func TestSyncMultipleCompareDest(t *testing.T) {
 
 	fstest.CheckItemsWithPrecision(t, fdst, precision, fsrc3)
 	r.CheckRemoteItems(t, fdest1, fdest2, fdest3)
+}
+
+// Test with CopyDest and Immutable set
+func TestSyncCopyDestImmutable(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	r := fstest.NewRun(t)
+	defer accounting.GlobalStats().ResetCounters()
+
+	if r.Fremote.Features().Copy == nil {
+		t.Skip("Skipping test as remote does not support server-side copy")
+	}
+
+	ci.CopyDest = []string{r.FremoteName + "/CopyDest"}
+	ci.Immutable = true
+
+	fdst, err := fs.NewFs(ctx, r.FremoteName+"/dst")
+	require.NoError(t, err)
+
+	file1 := r.WriteObject(ctx, "dst/one", "one", t1)
+	file2 := r.WriteObject(ctx, "CopyDest/one", "onet2", t2)
+	file3 := r.WriteFile("one", "onet2", t2)
+	r.CheckRemoteItems(t, file1, file2)
+
+	// A match in --copy-dest must not replace a different destination
+	accounting.GlobalStats().ResetCounters()
+	err = CopyDir(ctx, fdst, r.Flocal, false)
+	assert.EqualError(t, err, fs.ErrorImmutableModified.Error())
+	r.CheckRemoteItems(t, file1, file2)
+	r.CheckLocalItems(t, file3)
 }
 
 // Test with CopyDest set
@@ -2738,6 +2764,38 @@ func TestMaxTransfer(t *testing.T) {
 	t.Run("Cautious", func(t *testing.T) { test(t, fs.CutoffModeCautious) })
 }
 
+func TestMaxErrors(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	ci.MaxErrors = 1
+	ci.Transfers = 1
+	ci.Checkers = 1
+
+	test := func(t *testing.T, cutoff fs.CutoffMode) {
+		r := fstest.NewRun(t)
+		ci.CutoffMode = cutoff
+
+		file1 := r.WriteFile("file1", "file1 contents", t1)
+		file2 := r.WriteFile("file2", "file2 contents", t1)
+		r.CheckLocalItems(t, file1, file2)
+		r.CheckRemoteItems(t)
+
+		accounting.GlobalStats().ResetCounters()
+		defer accounting.GlobalStats().ResetCounters()
+		_ = accounting.GlobalStats().Error(errors.New("boom"))
+
+		err := Sync(ctx, r.Fremote, r.Flocal, false)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, accounting.ErrorMaxErrorsReached), "unexpected error: %v", err)
+		assert.Equal(t, cutoff == fs.CutoffModeHard, fserrors.IsFatalError(err))
+		r.CheckRemoteItems(t)
+	}
+
+	t.Run("Hard", func(t *testing.T) { test(t, fs.CutoffModeHard) })
+	t.Run("Soft", func(t *testing.T) { test(t, fs.CutoffModeSoft) })
+	t.Run("Cautious", func(t *testing.T) { test(t, fs.CutoffModeCautious) })
+}
+
 func testSyncConcurrent(t *testing.T, subtest string) {
 	const (
 		NFILES     = 20
@@ -2796,7 +2854,7 @@ func TestSyncConcurrentTruncate(t *testing.T) {
 // Test that sync replaces dir modtimes in dst if they've changed
 func testSyncReplaceDirModTime(t *testing.T, copyEmptySrcDirs bool) {
 	accounting.GlobalStats().ResetCounters()
-	ctx, _ := fs.AddConfig(context.Background())
+	ctx, ci := fs.AddConfig(context.Background())
 	r := fstest.NewRun(t)
 
 	file1 := r.WriteFile("file1", "file1", t2)
@@ -2815,10 +2873,7 @@ func testSyncReplaceDirModTime(t *testing.T, copyEmptySrcDirs bool) {
 
 	// set logging
 	// (this checks log output as DirModtime operations do not yet have stats, and r.CheckDirectoryModTimes also does not tell us what actions were taken)
-	oldLogLevel := fs.GetConfig(context.Background()).LogLevel
-	defer func() { fs.GetConfig(context.Background()).LogLevel = oldLogLevel }() // reset to old val after test
-	// need to do this as fs.Infof only respects the globalConfig
-	fs.GetConfig(context.Background()).LogLevel = fs.LogLevelInfo
+	ci.LogLevel = fs.LogLevelInfo
 
 	// First run
 	accounting.GlobalStats().ResetCounters()
@@ -2868,11 +2923,44 @@ func TestSyncReplaceDirModTimeWithEmptyDirs(t *testing.T) {
 	testSyncReplaceDirModTime(t, true)
 }
 
+// Test that syncing a directory which needs its modtime updating and
+// which has files transferred into it only sets its modtime once
+func TestSyncSetDirModTimeOnce(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+	if r.Fremote.Features().DirSetModTime == nil {
+		t.Skip("Skipping test as remote does not support DirSetModTime")
+	}
+
+	file1 := r.WriteFile("dir/file1", "file1 contents", t2)
+	_, err := operations.SetDirModTime(ctx, r.Flocal, nil, "dir", t2)
+	require.NoError(t, err)
+
+	// Initial sync creates the directory and sets its modtime
+	accounting.GlobalStats().ResetCounters()
+	require.NoError(t, Sync(ctx, r.Fremote, r.Flocal, false))
+	r.CheckRemoteItems(t, file1)
+	assert.Equal(t, int64(1), accounting.GlobalStats().UpdatedDirs(0), "expected directory modtime to be set exactly once")
+	r.CheckDirectoryModTimes(t, "dir")
+
+	// Change the contents of the directory and its modtime
+	file1 = r.WriteFile("dir/file1", "file1 changed contents", t1)
+	_, err = operations.SetDirModTime(ctx, r.Flocal, nil, "dir", t1)
+	require.NoError(t, err)
+
+	// Sync again and check the modtime is only set once
+	accounting.GlobalStats().ResetCounters()
+	require.NoError(t, Sync(ctx, r.Fremote, r.Flocal, false))
+	r.CheckRemoteItems(t, file1)
+	assert.Equal(t, int64(1), accounting.GlobalStats().UpdatedDirs(0), "expected directory modtime to be set exactly once")
+	r.CheckDirectoryModTimes(t, "dir")
+}
+
 // Tests that nothing is transferred when src and dst already match
 // Run the same sync twice, ensure no action is taken the second time
 func testNothingToTransfer(t *testing.T, copyEmptySrcDirs bool) {
 	accounting.GlobalStats().ResetCounters()
-	ctx, _ := fs.AddConfig(context.Background())
+	ctx, ci := fs.AddConfig(context.Background())
 	r := fstest.NewRun(t)
 	file1 := r.WriteFile("sub dir/hello world", "hello world", t1)
 	file2 := r.WriteFile("sub dir2/very/very/very/very/very/nested/subdir/hello world", "hello world", t1)
@@ -2887,10 +2975,7 @@ func testNothingToTransfer(t *testing.T, copyEmptySrcDirs bool) {
 
 	// set logging
 	// (this checks log output as DirModtime operations do not yet have stats, and r.CheckDirectoryModTimes also does not tell us what actions were taken)
-	oldLogLevel := fs.GetConfig(context.Background()).LogLevel
-	defer func() { fs.GetConfig(context.Background()).LogLevel = oldLogLevel }() // reset to old val after test
-	// need to do this as fs.Infof only respects the globalConfig
-	fs.GetConfig(context.Background()).LogLevel = fs.LogLevelInfo
+	ci.LogLevel = fs.LogLevelInfo
 
 	accounting.GlobalStats().ResetCounters()
 	ctx = predictDstFromLogger(ctx)
@@ -3114,7 +3199,7 @@ func testLoggerVsLsf(ctx context.Context, fdst, fsrc fs.Fs, logger *bytes.Buffer
 // not be compared against the hash the logger predicted.
 func blankMissingHashes(logger, lsf *bytes.Buffer) {
 	noHash := map[string]bool{}
-	for _, line := range bytes.Split(lsf.Bytes(), []byte("\n")) {
+	for line := range bytes.SplitSeq(lsf.Bytes(), []byte("\n")) {
 		elements := bytes.SplitN(line, []byte(";"), 4)
 		if len(elements) == 4 && len(elements[1]) == 0 {
 			noHash[string(elements[3])] = true
@@ -3133,4 +3218,71 @@ func blankMissingHashes(logger, lsf *bytes.Buffer) {
 	}
 	logger.Reset()
 	logger.Write(bytes.Join(loggerSplit, []byte("\n")))
+}
+
+func TestSyncDoesNotDeleteDuringAfterErrors(t *testing.T) {
+	for name, mode := range map[string]fs.DeleteMode{"During": fs.DeleteModeDuring, "Before": fs.DeleteModeBefore} {
+		t.Run(name, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.DeleteMode = mode
+			r := fstest.NewRun(t)
+			file1 := r.WriteBoth(ctx, "file.txt", "in both", t1)
+			file2 := r.WriteObject(ctx, "dir/only-dst.txt", "not in the source", t1)
+
+			accounting.GlobalStats().ResetCounters()
+			_ = fs.CountError(ctx, errors.New("an earlier error"))
+			err := Sync(ctx, r.Fremote, r.Flocal, false)
+			accounting.GlobalStats().ResetCounters()
+			require.Error(t, err)
+			r.CheckRemoteItems(t, file1, file2)
+
+			// It is deleted when there hasn't been an error
+			require.NoError(t, Sync(ctx, r.Fremote, r.Flocal, false))
+			r.CheckRemoteItems(t, file1)
+		})
+	}
+}
+
+func TestSyncDoesNotDeleteWhatIsInUnreadableDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("can't make a directory unreadable")
+	}
+	for name, mode := range map[string]fs.DeleteMode{"During": fs.DeleteModeDuring, "Before": fs.DeleteModeBefore, "After": fs.DeleteModeAfter} {
+		t.Run(name, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.DeleteMode = mode
+			r := fstest.NewRun(t)
+			file1 := r.WriteBoth(ctx, "dir/file.txt", "in both", t1)
+			dir := filepath.Join(r.LocalName, "dir")
+			require.NoError(t, os.Chmod(dir, 0))
+			defer func() { _ = os.Chmod(dir, 0o777) }()
+
+			accounting.GlobalStats().ResetCounters()
+			err := Sync(ctx, r.Fremote, r.Flocal, false)
+			accounting.GlobalStats().ResetCounters()
+			require.Error(t, err)
+			r.CheckRemoteItems(t, file1)
+		})
+	}
+}
+
+func TestSyncDoesNotDeleteWhenSourceIsMissing(t *testing.T) {
+	for name, mode := range map[string]fs.DeleteMode{"During": fs.DeleteModeDuring, "Before": fs.DeleteModeBefore, "After": fs.DeleteModeAfter} {
+		t.Run(name, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.DeleteMode = mode
+			r := fstest.NewRun(t)
+			file1 := r.WriteObject(ctx, "file.txt", "in the destination", t1)
+			file2 := r.WriteObject(ctx, "dir/file.txt", "in the destination", t1)
+			// The directory the source is in has gone, as when a drive is unplugged
+			fsrc, err := fs.NewFs(ctx, r.LocalName+"/missing")
+			require.NoError(t, err)
+
+			accounting.GlobalStats().ResetCounters()
+			err = Sync(ctx, r.Fremote, fsrc, false)
+			accounting.GlobalStats().ResetCounters()
+			require.Error(t, err)
+			r.CheckRemoteItems(t, file1, file2)
+		})
+	}
 }

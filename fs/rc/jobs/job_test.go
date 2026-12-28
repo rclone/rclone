@@ -4,13 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/filter"
+	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/fstest/testy"
 	"github.com/stretchr/testify/assert"
@@ -25,7 +29,9 @@ func TestNewJobs(t *testing.T) {
 func TestJobsKickExpire(t *testing.T) {
 	testy.SkipUnreliable(t)
 	jobs := newJobs()
-	jobs.opt.JobExpireInterval = fs.Duration(time.Millisecond)
+	opt := rc.Opt // copy so we don't change the global options
+	opt.JobExpireInterval = fs.Duration(time.Millisecond)
+	jobs.opt = &opt
 	assert.Equal(t, false, jobs.expireRunning)
 	jobs.kickExpire()
 	jobs.mu.Lock()
@@ -42,7 +48,9 @@ func TestJobsExpire(t *testing.T) {
 	ctx := context.Background()
 	wait := make(chan struct{})
 	jobs := newJobs()
-	jobs.opt.JobExpireInterval = fs.Duration(time.Millisecond)
+	opt := rc.Opt // copy so we don't change the global options
+	opt.JobExpireInterval = fs.Duration(time.Millisecond)
+	jobs.opt = &opt
 	assert.Equal(t, false, jobs.expireRunning)
 	var gotJobID int64
 	var gotJob *Job
@@ -304,6 +312,34 @@ func TestExecuteJobWithConfig(t *testing.T) {
 	assert.NotEqual(t, 42*fs.Mebi, ci.BufferSize)
 }
 
+// Check LogLevel in _config sets the log level for the logs of the call
+func TestExecuteJobWithConfigLogLevel(t *testing.T) {
+	ctx := context.Background()
+	require.Less(t, fs.GetConfig(ctx).LogLevel, fs.LogLevelDebug)
+	var logs []string
+	log.Handler.SetOutput(func(level slog.Level, text string) {
+		logs = append(logs, text)
+	})
+	defer log.Handler.ResetOutput()
+	jobFn := func(ctx context.Context, in rc.Params) (rc.Params, error) {
+		fs.DebugfCtx(ctx, nil, "debug from job")
+		return nil, nil
+	}
+
+	_, _, err := NewJob(ctx, jobFn, rc.Params{})
+	require.NoError(t, err)
+	assert.Empty(t, logs)
+
+	_, _, err = NewJob(ctx, jobFn, rc.Params{
+		"_config": rc.Params{
+			"LogLevel": "DEBUG",
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	assert.Contains(t, logs[0], "debug from job")
+}
+
 // NewJob must mark the context as a remote control (rc) request, including for
 // asynchronous jobs whose context is detached
 func TestNewJobMarksRCRequest(t *testing.T) {
@@ -553,6 +589,10 @@ func TestRcJobStatus(t *testing.T) {
 func TestRcJobList(t *testing.T) {
 	ctx := context.Background()
 	jobID.Store(0)
+	// Don't list the jobs left running by other tests
+	running.mu.Lock()
+	running.jobs = map[int64]*Job{}
+	running.mu.Unlock()
 	_, _, err := NewJob(ctx, longFn, rc.Params{"_async": true})
 	assert.NoError(t, err)
 
@@ -801,8 +841,35 @@ func init() {
 		Path:          "test/needs_response",
 		NeedsResponse: true,
 	})
-
+	rc.Add(rc.Call{
+		Path: "test/cancel",
+		Fn: func(ctx context.Context, in rc.Params) (rc.Params, error) {
+			batchCancel()
+			return rc.Params{}, nil
+		},
+	})
+	rc.Add(rc.Call{
+		Path: "test/wait",
+		Fn: func(ctx context.Context, in rc.Params) (rc.Params, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+	rc.Add(rc.Call{
+		Path: "test/count",
+		Fn: func(ctx context.Context, in rc.Params) (rc.Params, error) {
+			batchCount.Add(1)
+			return rc.Params{}, nil
+		},
+	})
 }
+
+var (
+	// batchCancel is called by test/cancel
+	batchCancel context.CancelFunc
+	// batchCount counts the calls to test/count, which ignores its context
+	batchCount atomic.Int64
+)
 
 func TestNewJobFromParams(t *testing.T) {
 	ctx := context.Background()
@@ -1080,4 +1147,71 @@ func TestJobsBatchConcurrent(t *testing.T) {
 		assert.Equal(t, want, got)
 	}
 
+}
+
+func TestJobsBatchStop(t *testing.T) {
+	for _, concurrency := range []int{1, 2} {
+		t.Run(fmt.Sprintf("concurrency=%d", concurrency), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			batchCancel = cancel
+			batchCount.Store(0)
+
+			// test/wait holds the second slot when concurrency=2 so
+			// the test/count inputs can only start after the cancel
+			inputs := []any{
+				map[string]any{"_path": "test/cancel"},
+				map[string]any{"_path": "test/wait"},
+			}
+			for range 4 {
+				inputs = append(inputs, map[string]any{"_path": "test/count"})
+			}
+
+			call := rc.Calls.Get("job/batch")
+			require.NotNil(t, call)
+			out, err := call.Fn(ctx, rc.Params{"inputs": inputs, "concurrency": concurrency})
+			require.NoError(t, err)
+
+			results := out["results"].([]rc.Params)
+			require.Len(t, results, len(inputs))
+			assert.Equal(t, rc.Params{}, results[0])
+			for i := 1; i < len(results); i++ {
+				assert.Equal(t, context.Canceled.Error(), results[i]["error"], "input %d", i)
+			}
+			assert.Equal(t, int64(0), batchCount.Load(), "inputs started after the batch was stopped")
+		})
+	}
+}
+
+func TestJobsNewJobCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var called atomic.Bool
+	fn := func(ctx context.Context, in rc.Params) (rc.Params, error) {
+		called.Store(true)
+		return rc.Params{}, nil
+	}
+	jobs := newJobs()
+
+	job, _, err := jobs.NewJob(ctx, fn, rc.Params{})
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, called.Load(), "job function called on a cancelled context")
+	job.mu.Lock()
+	assert.True(t, job.Finished)
+	assert.False(t, job.Success)
+	assert.Equal(t, context.Canceled.Error(), job.Error)
+	job.mu.Unlock()
+
+	// An async job is detached from the caller's context so still runs
+	job, _, err = jobs.NewJob(ctx, fn, rc.Params{"_async": true})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		job.mu.Lock()
+		defer job.mu.Unlock()
+		return job.Finished
+	}, 10*time.Second, time.Millisecond)
+	job.mu.Lock()
+	assert.True(t, job.Success)
+	job.mu.Unlock()
+	assert.True(t, called.Load())
 }

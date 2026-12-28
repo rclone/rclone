@@ -102,6 +102,7 @@ Set this if using
 Set this if using
 - Service principal with certificate
 `,
+	IsPath: true,
 }, {
 	Name: "client_certificate_password",
 	Help: `Password for the certificate file (optional).
@@ -161,6 +162,7 @@ rclone config file under the ` + "`client_id`, `tenant` and `client_secret`" + `
 keys instead of setting ` + "`service_principal_file`" + `.
 `,
 	Advanced: true,
+	IsPath:   true,
 }, {
 	Name: "disable_instance_discovery",
 	Help: `Skip requesting Microsoft Entra instance metadata

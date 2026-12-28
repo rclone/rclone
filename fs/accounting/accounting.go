@@ -30,6 +30,17 @@ var ErrorMaxTransferLimitReachedFatal = fserrors.FatalError(ErrorMaxTransferLimi
 // transfer limit is reached and a graceful stop is required.
 var ErrorMaxTransferLimitReachedGraceful = fserrors.NoRetryError(ErrorMaxTransferLimitReached)
 
+// ErrorMaxErrorsReached defines error when the --max-errors limit is reached.
+var ErrorMaxErrorsReached = errors.New("max errors limit reached as set by --max-errors")
+
+// ErrorMaxErrorsReachedFatal is returned from operations.Copy when the
+// max errors limit is reached with --cutoff-mode hard.
+var ErrorMaxErrorsReachedFatal = fserrors.FatalError(ErrorMaxErrorsReached)
+
+// ErrorMaxErrorsReachedGraceful is returned from operations.Copy when the
+// max errors limit is reached and a graceful stop is required.
+var ErrorMaxErrorsReachedGraceful = fserrors.NoRetryError(ErrorMaxErrorsReached)
+
 // Start sets up the accounting, in particular the bandwidth limiting
 func Start(ctx context.Context) {
 	// Start the token bucket limiter
@@ -307,9 +318,10 @@ func (acc *Account) ServerSideTransferEnd(n int64) {
 
 // serverSideEnd accounts for non specific server-side data
 func (acc *Account) serverSideEnd(n int64) {
-	// Account for bytes unless we are checking
+	// Account for bytes unless we are checking. The transfer needs
+	// them as well as the stats or totalBytes counts them twice.
 	if !acc.checking {
-		acc.stats.BytesNoNetwork(n)
+		acc.accountReadNoNetwork(n)
 	}
 }
 
@@ -521,9 +533,17 @@ type accountWriteTo struct {
 func (awt *accountWriteTo) Write(p []byte) (n int, err error) {
 	bytesUntilLimit, err := awt.acc.checkReadBefore()
 	if err == nil {
+		// Truncate the write to the transfer limit
+		truncated := int64(len(p)) > bytesUntilLimit
+		if truncated {
+			p = p[:bytesUntilLimit]
+		}
 		n, err = awt.w.Write(p)
 		n, err = awt.acc.checkReadAfter(bytesUntilLimit, n, err)
 		awt.acc.accountRead(n)
+		if truncated && err == nil {
+			err = ErrorMaxTransferLimitReachedFatal
+		}
 	}
 	return n, err
 }

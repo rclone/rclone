@@ -115,6 +115,12 @@ func (job *Job) run(ctx context.Context, fn rc.Func, in rc.Params) {
 			job.finish(nil, fmt.Errorf("panic received: %v", r))
 		}
 	}()
+	// Don't start a job whose context is already done, e.g. the later
+	// parts of a batch which has been stopped, as fn may not check it.
+	if err := ctx.Err(); err != nil {
+		job.finish(nil, err)
+		return
+	}
 	job.finish(fn(ctx, in))
 }
 
@@ -252,6 +258,12 @@ var jobKey = jobKeyType{}
 
 // NewJob creates a Job and executes it, possibly in the background if _async is set
 func (jobs *Jobs) NewJob(ctx context.Context, fn rc.Func, in rc.Params) (job *Job, out rc.Params, err error) {
+	return jobs.newJob(ctx, fn, in, true)
+}
+
+// newJob creates and executes a Job, parsing the config and filter
+// options in in only if parseOptions is set.
+func (jobs *Jobs) newJob(ctx context.Context, fn rc.Func, in rc.Params, parseOptions bool) (job *Job, out rc.Params, err error) {
 	id := jobID.Add(1)
 	in = in.Copy() // copy input so we can change it
 
@@ -260,14 +272,16 @@ func (jobs *Jobs) NewJob(ctx context.Context, fn rc.Func, in rc.Params) (job *Jo
 		return nil, nil, err
 	}
 
-	ctx, err = rc.AddConfig(ctx, in)
-	if err != nil {
-		return nil, nil, err
-	}
+	if parseOptions {
+		ctx, err = rc.AddConfig(ctx, in)
+		if err != nil {
+			return nil, nil, err
+		}
 
-	ctx, err = rc.AddFilter(ctx, in)
-	if err != nil {
-		return nil, nil, err
+		ctx, err = rc.AddFilter(ctx, in)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	ctx, group, err := getGroup(ctx, in, id)
@@ -319,6 +333,15 @@ func NewJob(ctx context.Context, fn rc.Func, in rc.Params) (job *Job, out rc.Par
 	return running.NewJob(ctx, fn, in)
 }
 
+// NewJobWithoutOptions is like NewJob but leaves any config and filter
+// options in in unparsed.
+//
+// Use this for unauthenticated requests as parsing options from an
+// untrusted source isn't safe, e.g. filter options can read local files.
+func NewJobWithoutOptions(ctx context.Context, fn rc.Func, in rc.Params) (job *Job, out rc.Params, err error) {
+	return running.newJob(ctx, fn, in, false)
+}
+
 // OnFinish adds listener to jobid that will be triggered when job is finished.
 // It returns a function to cancel listening.
 func OnFinish(jobID int64, fn func()) (func(), error) {
@@ -346,10 +369,9 @@ func GetJobID(ctx context.Context) (jobID int64, ok bool) {
 
 func init() {
 	rc.Add(rc.Call{
-		Path:   "job/status",
-		NoAuth: true,
-		Fn:     rcJobStatus,
-		Title:  "Reads the status of the job ID",
+		Path:  "job/status",
+		Fn:    rcJobStatus,
+		Title: "Reads the status of the job ID",
 		Help: `Parameters:
 
 - jobid - id of the job (integer).
@@ -393,10 +415,9 @@ func rcJobStatus(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 
 func init() {
 	rc.Add(rc.Call{
-		Path:   "job/list",
-		NoAuth: true,
-		Fn:     rcJobList,
-		Title:  "Lists the IDs of the running jobs",
+		Path:  "job/list",
+		Fn:    rcJobList,
+		Title: "Lists the IDs of the running jobs",
 		Help: `Parameters: None.
 
 Results:
@@ -568,7 +589,7 @@ func init() {
 This takes the following parameters:
 
 - concurrency - int - do this many commands concurrently. Defaults to |--transfers| if not set.
-- inputs - an list of inputs to the commands with an extra |_path| parameter
+- inputs - a list of inputs to the commands with an extra |_path| parameter
 
 |||json
 {
@@ -691,10 +712,10 @@ func rcBatch(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	}
 
 	// Read concurrency
-	concurrency, err := in.GetInt64("concurrency")
+	concurrency, err := in.GetInt("concurrency")
 	if rc.IsErrParamNotFound(err) {
 		ci := fs.GetConfig(ctx)
-		concurrency = int64(ci.Transfers)
+		concurrency = ci.Transfers
 	} else if err != nil {
 		return nil, err
 	}
@@ -704,7 +725,7 @@ func rcBatch(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	out["results"] = results
 
 	g, gCtx := errgroup.WithContext(ctx)
-	g.SetLimit(int(concurrency))
+	g.SetLimit(concurrency)
 	for i, inputAny := range inputs {
 		input, ok := inputAny.(map[string]any)
 		if !ok {

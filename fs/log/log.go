@@ -22,6 +22,7 @@ var OptionsInfo = fs.Options{{
 	Default: "",
 	Help:    "Log everything to this file",
 	Groups:  "Logging",
+	IsPath:  true,
 }, {
 	Name:    "log_file_max_size",
 	Default: fs.SizeSuffix(-1),
@@ -198,7 +199,7 @@ func logReload(ci *fs.ConfigInfo) error {
 }
 
 func init() {
-	fs.LogReload = logReload
+	fs.AddReloadHook(logReload)
 }
 
 // InitLogging start the logging as per the command line flags
@@ -291,8 +292,7 @@ func InitLogging() {
 
 	// Windows event logging
 	if Opt.WindowsEventLogLevel != fs.LogLevelOff {
-		err := startWindowsEventLog(Handler)
-		if err != nil {
+		if err := startWindowsEventLog(Handler); err != nil {
 			fs.Fatalf(nil, "Failed to start windows event log: %v", err)
 		}
 	}

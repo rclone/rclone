@@ -12,13 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/net/http2"
 )
-
-func testEmptyHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
-}
 
 func testEchoHandler(data []byte) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -156,6 +152,86 @@ func TestNewServerUnix(t *testing.T) {
 			}
 		})
 	}
+}
+
+// makeDeadSocket leaves a socket file at path with no server behind it,
+// as a server which crashed would.
+func makeDeadSocket(t *testing.T, path string) {
+	listener, err := net.Listen("unix", path)
+	require.NoError(t, err)
+	listener.(*net.UnixListener).SetUnlinkOnClose(false)
+	require.NoError(t, listener.Close())
+	fi, err := os.Lstat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.ModeSocket, fi.Mode().Type())
+}
+
+func TestNewServerUnixDeadSocket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rclone.sock")
+	makeDeadSocket(t, path)
+
+	s, err := NewServer(context.Background(), WithConfig(Config{ListenAddr: []string{path}}))
+	require.NoError(t, err)
+	s.Router().Get("/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("hello"))
+	})
+	s.Serve()
+	defer func() {
+		require.NoError(t, s.Shutdown())
+	}()
+
+	resp, err := testNewHTTPClientUnix(path).Get("http://unix/")
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	testExpectRespBody(t, resp, []byte("hello"))
+}
+
+func TestListenUnix(t *testing.T) {
+	t.Run("NoFile", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "rclone.sock")
+		listener, err := ListenUnix(path)
+		require.NoError(t, err)
+		require.NoError(t, listener.Close())
+	})
+
+	t.Run("DeadSocket", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "rclone.sock")
+		makeDeadSocket(t, path)
+		listener, err := ListenUnix(path)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, listener.Close()) }()
+		conn, err := net.Dial("unix", path)
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+	})
+
+	t.Run("LiveSocket", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "rclone.sock")
+		live, err := net.Listen("unix", path)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, live.Close()) }()
+
+		_, err = ListenUnix(path)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "already in use")
+
+		// The live server's socket must still be there
+		conn, err := net.Dial("unix", path)
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+	})
+
+	t.Run("RegularFile", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "rclone.sock")
+		require.NoError(t, os.WriteFile(path, []byte("precious"), 0600))
+
+		_, err := ListenUnix(path)
+		require.Error(t, err)
+
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, []byte("precious"), data)
+	})
 }
 
 func TestNewServerHTTP(t *testing.T) {
@@ -656,12 +732,11 @@ func TestH2CServer(t *testing.T) {
 	require.True(t, strings.HasPrefix(url, "http://"), "url should have http scheme (no TLS)")
 
 	// Create an HTTP/2 cleartext client
+	var protocols http.Protocols
+	protocols.SetUnencryptedHTTP2(true)
 	client := &http.Client{
-		Transport: &http2.Transport{
-			AllowHTTP: true,
-			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-				return net.Dial(network, addr)
-			},
+		Transport: &http.Transport{
+			Protocols: &protocols,
 		},
 	}
 

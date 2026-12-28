@@ -93,7 +93,8 @@ The value can also be provided with --protondrive-2fa=000000
 
 The 2FA code of your proton drive account if the account is set up with 
 two-factor authentication`,
-			Required: false,
+			Required:  false,
+			Sensitive: true,
 		}, {
 			Name: "otp_secret_key",
 			Help: `The OTP secret key
@@ -112,6 +113,7 @@ two-factor authentication`,
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:      clientAccessTokenKey,
 			Help:      "Client access token key (internal use only)",
@@ -119,6 +121,7 @@ two-factor authentication`,
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:      clientRefreshTokenKey,
 			Help:      "Client refresh token key (internal use only)",
@@ -126,6 +129,7 @@ two-factor authentication`,
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:      clientSaltedKeyPassKey,
 			Help:      "Client salted key pass key (internal use only)",
@@ -133,6 +137,7 @@ two-factor authentication`,
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,
@@ -262,8 +267,7 @@ func shouldRetry(ctx context.Context, err error) (bool, error) {
 	if err == nil {
 		return false, nil
 	}
-	var apiErr *proton.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*proton.APIError](err); ok {
 		// Code 200501 is a generic Drive operation-failure code. Proton also
 		// returns it with an HTTP 422 for permanent validation failures (for
 		// example a content key packet that cannot be verified, or an upload
@@ -456,9 +460,9 @@ func isDecimalString(value string) bool {
 // and is captured by --log-file.
 type protonLogger struct{ f *Fs }
 
-func (l protonLogger) Errorf(format string, v ...interface{}) { fs.Errorf(l.f, format, v...) }
-func (l protonLogger) Warnf(format string, v ...interface{})  { fs.Logf(l.f, format, v...) }
-func (l protonLogger) Debugf(format string, v ...interface{}) { fs.Debugf(l.f, format, v...) }
+func (l protonLogger) Errorf(format string, v ...any) { fs.Errorf(l.f, format, v...) }
+func (l protonLogger) Warnf(format string, v ...any)  { fs.Logf(l.f, format, v...) }
+func (l protonLogger) Debugf(format string, v ...any) { fs.Debugf(l.f, format, v...) }
 
 func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper) (*protonDriveAPI.ProtonDrive, error) {
 	config := protonDriveAPI.NewDefaultConfig()

@@ -11,10 +11,10 @@ package linkbox
 */
 
 import (
-	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,7 +35,9 @@ import (
 	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/lib/dircache"
+	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/pacer"
+	"github.com/rclone/rclone/lib/pool"
 	"github.com/rclone/rclone/lib/rest"
 )
 
@@ -46,7 +48,8 @@ const (
 	pacerBurst         = 1
 	linkboxAPIURL      = "https://www.linkbox.to/api/open/"
 	linkboxWebAPIURL   = "https://www.linkbox.to/api/"
-	rootID             = "0" // ID of root directory
+	rootID             = "0"              // ID of root directory
+	prefixSize         = 10 * 1024 * 1024 // the API wants the MD5 of the first 10 MiB of a file
 )
 
 func init() {
@@ -70,9 +73,11 @@ func init() {
 			IsPassword: true,
 			Required:   true,
 		}, {
-			Name: "web_token",
-			Help: "Web API login token - set automatically.",
-			Hide: fs.OptionHideBoth,
+			Name:      "web_token",
+			Help:      "Web API login token - set automatically.",
+			Hide:      fs.OptionHideBoth,
+			Sensitive: true,
+			Written:   true,
 		}},
 	}
 	fs.Register(fsi)
@@ -99,7 +104,7 @@ type Fs struct {
 	pacer      *fs.Pacer
 	m          configmap.Mapper // config mapper for saving tokens
 	webToken   string           // token from web API login
-	webTokenMu sync.Mutex       // protects webToken
+	webTokenMu *sync.Mutex      // protects webToken
 }
 
 // Object is a remote object that has been stat'd (so it exists, but is not necessarily open for reading)
@@ -143,14 +148,15 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	}
 
 	f := &Fs{
-		name:   name,
-		opt:    *opt,
-		root:   root,
-		ci:     ci,
-		srv:    rest.NewClient(fshttp.NewClient(ctx)),
-		cdnSrv: rest.NewClient(cdnClient),
-		pacer:  fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep))),
-		m:      m,
+		name:       name,
+		opt:        *opt,
+		root:       root,
+		ci:         ci,
+		srv:        rest.NewClient(fshttp.NewClient(ctx)),
+		cdnSrv:     rest.NewClient(cdnClient),
+		pacer:      fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep))),
+		m:          m,
+		webTokenMu: new(sync.Mutex),
 	}
 	f.dirCache = dircache.New(root, rootID, f)
 
@@ -179,7 +185,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		// Assume it is a file
 		newRoot, remote := dircache.SplitPath(root)
-		tempF := *f //nolint:govet // copying mutex is OK here as it is a new Fs
+		tempF := *f
 		tempF.dirCache = dircache.New(newRoot, rootID, &tempF)
 		tempF.root = newRoot
 		// Make new Fs which is the parent
@@ -213,6 +219,15 @@ type loginResponse struct {
 	response
 	Data struct {
 		Token string `json:"token"`
+	} `json:"data"`
+}
+
+// userInfoResponse is the response from the web API user info
+type userInfoResponse struct {
+	response
+	Data struct {
+		SizeCap  int64 `json:"size_cap"`
+		SizeCurr int64 `json:"size_curr"`
 	} `json:"data"`
 }
 
@@ -667,6 +682,21 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 	return res.Body, nil
 }
 
+// readPrefix reads up to prefixSize bytes of in into a buffer from the
+// global pool returning it along with the hex MD5 of what was read.
+//
+// The caller must Close the returned buffer when done with it.
+func readPrefix(in io.Reader) (rw *pool.RW, md5sum string, err error) {
+	rw = multipart.NewRW()
+	hasher := md5.New()
+	_, err = io.CopyN(rw, io.TeeReader(in, hasher), prefixSize)
+	if err != nil && err != io.EOF {
+		_ = rw.Close()
+		return nil, "", err
+	}
+	return rw, hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
 // Update in to the object with the modTime given of the given size
 //
 // When called from outside an Fs by rclone, src.Size() will always be >= 0.
@@ -701,11 +731,13 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		}
 	}
 
-	first10m := io.LimitReader(in, 10_485_760)
-	first10mBytes, err := io.ReadAll(first10m)
+	prefix, prefixMD5, err := readPrefix(in)
 	if err != nil {
 		return fmt.Errorf("Update err in reading file: %w", err)
 	}
+	defer func() {
+		_ = prefix.Close()
+	}()
 
 	// get upload authorization (step 1)
 	opts := &rest.Opts{
@@ -715,7 +747,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		Options: options,
 		Parameters: url.Values{
 			"token":           {o.fs.opt.Token},
-			"fileMd5ofPre10m": {fmt.Sprintf("%x", md5.Sum(first10mBytes))},
+			"fileMd5ofPre10m": {prefixMD5},
 			"fileSize":        {itoa64(size)},
 		},
 	}
@@ -757,7 +789,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 			return fmt.Errorf("head upload URL: %w", err)
 		}
 
-		file := io.MultiReader(bytes.NewReader(first10mBytes), in)
+		file := io.MultiReader(prefix, in)
 
 		opts.Method = "PUT"
 		opts.Body = file
@@ -797,7 +829,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		Options: options,
 		Parameters: url.Values{
 			"token":           {o.fs.opt.Token},
-			"fileMd5ofPre10m": {fmt.Sprintf("%x", md5.Sum(first10mBytes))},
+			"fileMd5ofPre10m": {prefixMD5},
 			"fileSize":        {itoa64(size)},
 			"pid":             {dirID},
 			"diyName":         {leaf},
@@ -890,6 +922,45 @@ func (o *Object) Hash(ctx context.Context, r hash.Type) (string, error) {
 // (not a directory, symbolic link, block device, character device, named pipe, etc.)
 func (o *Object) Storable() bool {
 	return true
+}
+
+// About gets quota information from the Linkbox web API
+//
+// The API reports the account quota rather than the quota of the remote root,
+// which is the same for every Linkbox remote of the account.
+func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
+	f.webTokenMu.Lock()
+	webToken := f.webToken
+	f.webTokenMu.Unlock()
+	opts := &rest.Opts{
+		Method:  "GET",
+		RootURL: linkboxWebAPIURL,
+		Path:    "user/info",
+		Parameters: url.Values{
+			"token": {webToken},
+		},
+	}
+	var result userInfoResponse
+	err := f.pacer.Call(func() (bool, error) {
+		resp, err := f.srv.CallJSON(ctx, opts, nil, &result)
+		return f.shouldRetryWeb(ctx, resp, err, &result, opts)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("getting quota failed: %w", err)
+	}
+	total, used := result.Data.SizeCap, result.Data.SizeCurr
+	usage := &fs.Usage{}
+	if total > 0 {
+		usage.Total = fs.NewUsageValue(total)
+	}
+	// The API can return a negative size_curr, so leave out values which are nonsense
+	if used >= 0 {
+		usage.Used = fs.NewUsageValue(used)
+		if total > 0 && used <= total {
+			usage.Free = fs.NewUsageValue(total - used)
+		}
+	}
+	return usage, nil
 }
 
 // Features returns the optional features of this Fs
@@ -1019,8 +1090,7 @@ func (f *Fs) shouldRetry(ctx context.Context, resp *http.Response, err error) (b
 	// intermittently returns an HTML challenge page with a 200
 	// status instead of JSON. This surfaces as a JSON syntax error,
 	// so retry it to let the pacer back off until the block lifts.
-	var syntaxErr *json.SyntaxError
-	if errors.As(err, &syntaxErr) {
+	if _, ok := errors.AsType[*json.SyntaxError](err); ok {
 		return true, err
 	}
 	return fserrors.ShouldRetry(err) || fserrors.ShouldRetryHTTP(resp, retryErrorCodes), err
@@ -1037,5 +1107,6 @@ var (
 	_ fs.Fs              = &Fs{}
 	_ fs.Purger          = &Fs{}
 	_ fs.DirCacheFlusher = &Fs{}
+	_ fs.Abouter         = (*Fs)(nil)
 	_ fs.Object          = &Object{}
 )

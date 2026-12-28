@@ -8,13 +8,14 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/rclone/rclone/lib/caller"
 )
 
 // logger represents the slog logging facility and should be overridden by
 // the fs/log handling code.
-var logger *slog.Logger = slog.Default()
+var logger = slog.Default()
 
 // LogLevel describes rclone's logs.  These are a subset of the syslog log levels.
 type LogLevel = Enum[logLevelChoices]
@@ -140,11 +141,16 @@ func LogLevelToSlog(level LogLevel) slog.Level {
 	return slogLevel
 }
 
-func logSlog(level LogLevel, text string, attrs []any) {
-	logger.Log(context.Background(), LogLevelToSlog(level), text, attrs...)
+func logSlog(ctx context.Context, level LogLevel, text string, attrs []any) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// ctx is passed to the log handler which uses it to attribute
+	// the log to the rc job and stats group it was made by.
+	logger.Log(ctx, LogLevelToSlog(level), text, attrs...)
 }
 
-func logSlogWithObject(level LogLevel, o any, text string, attrs []any) {
+func logSlogWithObject(ctx context.Context, level LogLevel, o any, text string, attrs []any) {
 	if o != nil {
 		var object string
 		switch o.(type) {
@@ -160,24 +166,44 @@ func logSlogWithObject(level LogLevel, o any, text string, attrs []any) {
 			"objectType", fmt.Sprintf("%T", o),
 		})
 	}
-	logSlog(level, text, attrs)
+	logSlog(ctx, level, text, attrs)
 }
 
-// LogPrint produces a log string from the arguments passed in
-func LogPrint(level LogLevel, o any, text string) {
-	logSlogWithObject(level, o, text, nil)
-}
-
-// LogPrintf produces a log string from the arguments passed in
-func LogPrintf(level LogLevel, o any, text string, args ...any) {
-	text = fmt.Sprintf(text, args...)
+func logPrintf(ctx context.Context, level LogLevel, o any, text string, args ...any) {
+	// Note that text isn't assigned to here so go vet can see this
+	// is a printf wrapper and check the format strings of the
+	// callers.
+	msg := fmt.Sprintf(text, args...)
 	var fields []any
 	for _, arg := range args {
 		if item, ok := arg.(LogValueItem); ok {
 			fields = append(fields, item.key, item.value)
 		}
 	}
-	logSlogWithObject(level, o, text, fields)
+	logSlogWithObject(ctx, level, o, msg, fields)
+}
+
+func logLevelPrintf(ctx context.Context, level LogLevel, o any, text string, args ...any) {
+	if GetConfig(ctx).LogLevel >= level {
+		logPrintf(ctx, level, o, text, args...)
+	}
+}
+
+// LogPrint produces a log string from the arguments passed in
+func LogPrint(level LogLevel, o any, text string) {
+	logSlogWithObject(context.Background(), level, o, text, nil)
+}
+
+// LogPrintf produces a log string from the arguments passed in
+func LogPrintf(level LogLevel, o any, text string, args ...any) {
+	logPrintf(context.Background(), level, o, text, args...)
+}
+
+// LogPrintfCtx produces a log string from the arguments passed in.
+//
+// The log is attributed to the stats group in ctx, if any.
+func LogPrintfCtx(ctx context.Context, level LogLevel, o any, text string, args ...any) {
+	logPrintf(ctx, level, o, text, args...)
 }
 
 // LogLevelPrint writes logs at the given level
@@ -189,9 +215,7 @@ func LogLevelPrint(level LogLevel, o any, text string) {
 
 // LogLevelPrintf writes logs at the given level
 func LogLevelPrintf(level LogLevel, o any, text string, args ...any) {
-	if GetConfig(context.TODO()).LogLevel >= level {
-		LogPrintf(level, o, text, args...)
-	}
+	logLevelPrintf(context.Background(), level, o, text, args...)
 }
 
 // Panic writes alert log output for this Object or Fs and calls panic().
@@ -228,8 +252,12 @@ func panicIfRcJob(o any, text string, args []any) {
 	if !caller.Present("(*Job).run") {
 		return
 	}
+	panic("fatal error: " + fatalMessage(o, text, args))
+}
+
+// fatalMessage formats the message from Fatal or Fatalf
+func fatalMessage(o any, text string, args []any) string {
 	var errTxt strings.Builder
-	_, _ = errTxt.WriteString("fatal error: ")
 	if o != nil {
 		_, _ = fmt.Fprintf(&errTxt, "%v: ", o)
 	}
@@ -238,27 +266,57 @@ func panicIfRcJob(o any, text string, args []any) {
 	} else {
 		_, _ = errTxt.WriteString(text)
 	}
-	panic(errTxt.String())
+	return errTxt.String()
 }
 
-// Fatal writes critical log output for this Object or Fs and calls os.Exit(1).
-// It should always be seen by the user.
+var fatalHandler atomic.Pointer[func(msg string)]
+
+// SetFatalHandler sets the function which Fatal and Fatalf call with
+// the message after logging it. A nil fn restores the default, which
+// exits the process with status 1.
+//
+// The handler must not return: it may panic, call runtime.Goexit or
+// shut down the process itself. If it returns, the process exits with
+// status 1, as callers rely on Fatal and Fatalf not returning.
+//
+// A panic on a goroutine with no recover still ends the process, so
+// this is a safety net for programs which use rclone as a library,
+// not a way of making fatal errors recoverable.
+func SetFatalHandler(fn func(msg string)) {
+	if fn == nil {
+		fatalHandler.Store(nil)
+	} else {
+		fatalHandler.Store(&fn)
+	}
+}
+
+// fatal ends the current operation after a Fatal or Fatalf
+func fatal(o any, text string, args []any) {
+	panicIfRcJob(o, text, args)
+	if fn := fatalHandler.Load(); fn != nil {
+		(*fn)(fatalMessage(o, text, args))
+	}
+	os.Exit(1)
+}
+
+// Fatal writes critical log output for this Object or Fs and calls
+// the handler set with SetFatalHandler, which by default exits the
+// process with status 1. It should always be seen by the user.
 func Fatal(o any, text string) {
 	if GetConfig(context.TODO()).LogLevel >= LogLevelCritical {
 		LogPrint(LogLevelCritical, o, text)
 	}
-	panicIfRcJob(o, text, nil)
-	os.Exit(1)
+	fatal(o, text, nil)
 }
 
-// Fatalf writes critical log output for this Object or Fs and calls os.Exit(1).
-// It should always be seen by the user.
+// Fatalf writes critical log output for this Object or Fs and calls
+// the handler set with SetFatalHandler, which by default exits the
+// process with status 1. It should always be seen by the user.
 func Fatalf(o any, text string, args ...any) {
 	if GetConfig(context.TODO()).LogLevel >= LogLevelCritical {
 		LogPrintf(LogLevelCritical, o, text, args...)
 	}
-	panicIfRcJob(o, text, args)
-	os.Exit(1)
+	fatal(o, text, args)
 }
 
 // Error writes error log output for this Object or Fs.  It
@@ -271,6 +329,11 @@ func Error(o any, text string) {
 // should always be seen by the user.
 func Errorf(o any, text string, args ...any) {
 	LogLevelPrintf(LogLevelError, o, text, args...)
+}
+
+// ErrorfCtx is Errorf with the log attributed to the stats group in ctx, if any.
+func ErrorfCtx(ctx context.Context, o any, text string, args ...any) {
+	logLevelPrintf(ctx, LogLevelError, o, text, args...)
 }
 
 // Print writes log output for this Object or Fs, same as Logf.
@@ -301,6 +364,11 @@ func Logf(o any, text string, args ...any) {
 	LogLevelPrintf(LogLevelNotice, o, text, args...)
 }
 
+// LogfCtx is Logf with the log attributed to the stats group in ctx, if any.
+func LogfCtx(ctx context.Context, o any, text string, args ...any) {
+	logLevelPrintf(ctx, LogLevelNotice, o, text, args...)
+}
+
 // Infoc writes info on transfers for this Object or Fs.  Use this
 // level for logging transfers, deletions and things which should
 // appear with the -v flag.
@@ -316,6 +384,11 @@ func Infof(o any, text string, args ...any) {
 	LogLevelPrintf(LogLevelInfo, o, text, args...)
 }
 
+// InfofCtx is Infof with the log attributed to the stats group in ctx, if any.
+func InfofCtx(ctx context.Context, o any, text string, args ...any) {
+	logLevelPrintf(ctx, LogLevelInfo, o, text, args...)
+}
+
 // Debug writes debugging output for this Object or Fs.  Use this for
 // debug only.  The user must have to specify -vv to see this.
 func Debug(o any, text string) {
@@ -326,6 +399,11 @@ func Debug(o any, text string) {
 // debug only.  The user must have to specify -vv to see this.
 func Debugf(o any, text string, args ...any) {
 	LogLevelPrintf(LogLevelDebug, o, text, args...)
+}
+
+// DebugfCtx is Debugf with the log attributed to the stats group in ctx, if any.
+func DebugfCtx(ctx context.Context, o any, text string, args ...any) {
+	logLevelPrintf(ctx, LogLevelDebug, o, text, args...)
 }
 
 // LogDirName returns an object for the logger, logging a root

@@ -79,6 +79,7 @@ fill it in - see the docs for more info.
 			Default:   "",
 			Advanced:  true,
 			Sensitive: true,
+			Written:   true,
 		}, {
 			Name: "account_id",
 			Help: `Account ID
@@ -88,6 +89,7 @@ Leave this blank normally, rclone will fill it in automatically.
 			Default:   "",
 			Advanced:  true,
 			Sensitive: true,
+			Written:   true,
 		}, {
 			Name:     "list_chunk",
 			Help:     `Number of items to list in each call`,
@@ -194,8 +196,7 @@ var retryErrorCodes = []int{
 
 // Return true if the api error has the status given
 func isAPIErr(err error, status string) bool {
-	var apiErr api.Error
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[api.Error](err); ok {
 		return apiErr.Status == status
 	}
 	return false

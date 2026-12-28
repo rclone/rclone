@@ -6,11 +6,14 @@ package local
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 
 	"github.com/go-darwin/apfs"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/lib/random"
+	"golang.org/x/sys/unix"
 )
 
 // Copy src to this remote using server-side copy operations.
@@ -63,7 +66,17 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if err != nil {
 		return nil, err
 	}
-	err = Clone(srcPath, dstPath)
+	if f.opt.TranslateSymlinks {
+		err = f.cloneInRoot(srcPath, dstPath)
+		if err != nil {
+			// clonefile can't clone across volumes or on filesystems
+			// without clone support, so fall back to a normal copy.
+			fs.Debugf(src, "Can't clone: %v: trying copy", err)
+			return nil, fs.ErrorCantCopy
+		}
+	} else {
+		err = cloneOver(srcPath, dstPath)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -77,6 +90,59 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	}
 
 	return f.NewObject(ctx, remote)
+}
+
+// cloneOver clones src to dst, replacing dst if it already exists.
+//
+// COPYFILE_CLONE implies COPYFILE_EXCL so Clone fails if dst exists.
+// Cloning to a temporary name in the same directory and renaming it
+// over dst avoids this and leaves dst untouched if the clone fails.
+func cloneOver(src, dst string) error {
+	if _, err := os.Lstat(dst); os.IsNotExist(err) {
+		return Clone(src, dst)
+	}
+	tmp := filepath.Join(filepath.Dir(dst), "."+random.String(16)+".rclone-clone")
+	err := Clone(src, tmp)
+	if err == nil {
+		err = os.Rename(tmp, dst)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("failed to clone %q to %q: %w", src, dst, err)
+	}
+	return nil
+}
+
+// cloneInRoot clones src to dst, replacing dst if it already exists.
+//
+// The parent of dst is opened through os.Root and the clone and rename are
+// made relative to it, so a parent directory swapped for a symlink after it
+// was checked can't redirect the write out of the destination.
+//
+// Unlike Clone this doesn't fall back to copying if the clone fails.
+func (f *Fs) cloneInRoot(src, dst string) (err error) {
+	root, dstRel, err := f.osRoot(dst)
+	if err != nil {
+		return err
+	}
+	defer fs.CheckClose(root, &err)
+	dir, err := root.Open(filepath.Dir(dstRel))
+	if err != nil {
+		return err
+	}
+	defer fs.CheckClose(dir, &err)
+	dirfd := int(dir.Fd())
+	// clonefile fails if the target exists, so clone to a temporary name
+	// and rename it over dst.
+	tmp := "." + random.String(16) + ".rclone-clone"
+	if err = unix.Clonefileat(unix.AT_FDCWD, src, dirfd, tmp, unix.CLONE_NOFOLLOW); err != nil {
+		return &os.LinkError{Op: "clonefileat", Old: src, New: dst, Err: err}
+	}
+	if err = unix.Renameat(dirfd, tmp, dirfd, filepath.Base(dstRel)); err != nil {
+		_ = unix.Unlinkat(dirfd, tmp, 0)
+		return &os.LinkError{Op: "renameat", Old: src, New: dst, Err: err}
+	}
+	return nil
 }
 
 // Clone uses APFS cloning if possible, otherwise falls back to copying (with full metadata preservation)

@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"net"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +31,7 @@ import (
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
@@ -36,6 +40,7 @@ import (
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/testserver"
 	"github.com/rclone/rclone/lib/encoder"
+	"github.com/rclone/rclone/lib/pool"
 	"github.com/rclone/rclone/lib/random"
 	"github.com/rclone/rclone/lib/readers"
 	"github.com/stretchr/testify/assert"
@@ -250,6 +255,7 @@ func testPutLarge(ctx context.Context, t *testing.T, f fs.Fs, file *fstest.Item,
 		obj        fs.Object
 		uploadHash *hash.MultiHasher
 	)
+	inUse := pool.Global().InUse()
 	retry(t, "PutLarge", func() error {
 		r := readers.NewPatternReader(file.Size)
 		uploadHash = hash.NewMultiHasher()
@@ -266,6 +272,7 @@ func testPutLarge(ctx context.Context, t *testing.T, f fs.Fs, file *fstest.Item,
 		}
 		return err
 	})
+	assert.Equal(t, inUse, pool.Global().InUse(), "buffers not returned to the global pool after upload")
 	file.Hashes = uploadHash.Sums()
 	file.Check(t, obj, f.Precision())
 
@@ -590,6 +597,51 @@ func Run(t *testing.T, opt *Opt) {
 		}
 	})
 
+	// TestFsRootCannotChangeHost tests that a root beginning with //
+	// is treated as a path and can't move the remote to a host of the
+	// attacker's choosing.
+	//
+	// A root beginning with // is a network-path reference under the
+	// URL standard so a backend which resolves its root as a URL
+	// reference against a configured URL could send requests, and
+	// whatever credentials go with them, to the host named in the root.
+	t.Run("FsRootCannotChangeHost", func(t *testing.T) {
+		skipIfNotOk(t)
+		if !strings.HasSuffix(remoteName, ":") {
+			t.Skip("root of a path based remote can't be a network-path reference")
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }()
+		var connections atomic.Int32
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				connections.Add(1)
+				// Reply with junk so the client fails at once rather than retrying a closed connection
+				_, _ = conn.Write([]byte("\x00\xff\x00\xff junk\n"))
+				_ = conn.Close()
+			}
+		}()
+		host := ln.Addr().String()
+		for _, root := range []string{
+			"//" + host + "/",
+			"//" + host + "/" + subRemoteLeaf + "/",
+			"//user:pass@" + host + "/",
+		} {
+			remote := remoteName + root
+			f, err := fs.NewFs(context.Background(), remote)
+			if err == nil {
+				// Not all backends contact the remote in NewFs
+				_, _ = f.List(context.Background(), "")
+			}
+			assert.Equal(t, int32(0), connections.Load(), "remote %q connected to the host named in its root", remote)
+		}
+	})
+
 	// TestFsRmdirEmpty tests deleting an empty directory
 	t.Run("FsRmdirEmpty", func(t *testing.T) {
 		skipIfNotOk(t)
@@ -830,7 +882,12 @@ func Run(t *testing.T, opt *Opt) {
 		})
 
 		// TestFsOpenChunkWriter tests writing in chunks to fs
-		// then reads back the contents and check if they match
+		// then reads back the contents and check if they match,
+		// then overwrites the file and checks again
+		//
+		// The chunks are the size the chunk writer asks for, the
+		// last one short, as a multi-thread copy writes them
+		//
 		// go test -v -run 'TestIntegration/FsMkdir/FsOpenChunkWriter'
 		t.Run("FsOpenChunkWriter", func(t *testing.T) {
 			skipIfNotOk(t)
@@ -842,38 +899,84 @@ func Run(t *testing.T, opt *Opt) {
 			size1MB := 1 * 1024 * 1024
 			totalSize := int64(size5MBs*2 + size1MB)
 
+			// Ask for small chunks where the backend lets us so the
+			// file takes several of them
+			if setUploadChunkSizer, ok := f.(SetUploadChunkSizer); ok {
+				oldChunkSize, err := setUploadChunkSizer.SetUploadChunkSize(fs.SizeSuffix(size5MBs))
+				if err != nil {
+					t.Logf("Can't set the chunk size to %v: %v", fs.SizeSuffix(size5MBs), err)
+				} else {
+					defer func() {
+						_, err := setUploadChunkSizer.SetUploadChunkSize(oldChunkSize)
+						assert.NoError(t, err)
+					}()
+				}
+			}
+
 			path := "writer-at-subdir/writer-at-file"
-			objSrc := object.NewStaticObjectInfo(path+"-WRONG-REMOTE", file1.ModTime, totalSize, true, nil, nil)
-			_, out, err := openChunkWriter(ctx, path, objSrc, &fs.ChunkOption{
-				ChunkSize: int64(size5MBs),
-			})
+			open := func(size int64) (fs.ChunkWriterInfo, fs.ChunkWriter, error) {
+				objSrc := object.NewStaticObjectInfo(path+"-WRONG-REMOTE", file1.ModTime, size, true, nil, nil)
+				return openChunkWriter(ctx, path, objSrc, &fs.ChunkOption{
+					ChunkSize: int64(size5MBs),
+				})
+			}
+			info, out, err := open(totalSize)
+			// Grow the file to the backend's multipart minimum, unless
+			// that is too big to hold in memory
+			if tooSmall, ok := errors.AsType[*fs.FileTooSmallError](err); ok && tooSmall.MinSize <= int64(128*fs.Mebi) {
+				totalSize = tooSmall.MinSize + int64(size1MB)
+				info, out, err = open(totalSize)
+			}
 			if errors.Is(err, fs.ErrorFileTooSmall) {
 				t.Skipf("file too small for multipart upload: %v", err)
 			}
 			require.NoError(t, err)
+			require.Greater(t, info.ChunkSize, int64(0), "chunk writer returned no chunk size")
 
-			contents1 := random.String(size5MBs)
-			contents2 := random.String(size5MBs)
-			contents3 := random.String(size1MB)
+			// A backend whose chunk size couldn't be made small takes the
+			// file in fewer than three chunks, so start again with a file
+			// of two full chunks and a short one - unless the chunks are
+			// too big to hold in memory
+			if 2*info.ChunkSize >= totalSize && info.ChunkSize <= int64(128*fs.Mebi) {
+				require.NoError(t, out.Abort(ctx))
+				t.Logf("Chunk size %v leaves the file in fewer than three chunks, writing %v instead", fs.SizeSuffix(info.ChunkSize), fs.SizeSuffix(2*info.ChunkSize+int64(size1MB)))
+				totalSize = 2*info.ChunkSize + int64(size1MB)
+				info, out, err = open(totalSize)
+				require.NoError(t, err)
+			}
 
-			var n int64
-			n, err = out.WriteChunk(ctx, 1, strings.NewReader(contents2))
-			assert.NoError(t, err)
-			assert.Equal(t, int64(size5MBs), n)
-			n, err = out.WriteChunk(ctx, 2, strings.NewReader(contents3))
-			assert.NoError(t, err)
-			assert.Equal(t, int64(size1MB), n)
-			n, err = out.WriteChunk(ctx, 0, strings.NewReader(contents1))
-			assert.NoError(t, err)
-			assert.Equal(t, int64(size5MBs), n)
+			write := func(out fs.ChunkWriter) string {
+				// Cut the file into chunks of the size the writer asked for
+				var contents []string
+				for offset := int64(0); offset < totalSize; offset += info.ChunkSize {
+					contents = append(contents, random.String(int(min(info.ChunkSize, totalSize-offset))))
+				}
 
-			assert.NoError(t, out.Close(ctx))
+				// Write the chunks out of order, chunk 0 last
+				for i := 1; i <= len(contents); i++ {
+					chunkNumber := i % len(contents)
+					n, err := out.WriteChunk(ctx, chunkNumber, strings.NewReader(contents[chunkNumber]))
+					assert.NoError(t, err)
+					assert.Equal(t, int64(len(contents[chunkNumber])), n)
+				}
 
+				assert.NoError(t, out.Close(ctx))
+				return strings.Join(contents, "")
+			}
+
+			contents := write(out)
 			obj := fstest.NewObject(ctx, t, f, path)
-			originalContents := contents1 + contents2 + contents3
-			fileContents := ReadObject(ctx, t, obj, -1)
-			isEqual := originalContents == fileContents
-			assert.True(t, isEqual, "contents of file differ")
+			assert.True(t, contents == ReadObject(ctx, t, obj, -1), "contents of file differ")
+
+			// Overwrite it, as a multi-thread copy does
+			_, out, err = open(totalSize)
+			require.NoError(t, err)
+			contents = write(out)
+			obj = fstest.NewObject(ctx, t, f, path)
+			assert.True(t, contents == ReadObject(ctx, t, obj, -1), "contents of overwritten file differ")
+			entries, err := f.List(ctx, "writer-at-subdir")
+			require.NoError(t, err)
+			assert.Len(t, entries, 1)
 
 			assert.NoError(t, obj.Remove(ctx))
 			assert.NoError(t, f.Rmdir(ctx, "writer-at-subdir"))
@@ -2096,6 +2199,11 @@ func Run(t *testing.T, opt *Opt) {
 							t.Log("treating accountUpgradeRequired as success for PublicLink")
 							link, err = "bogus link to "+remote, nil
 						}
+						// For Kdrive, link expiry is a premium feature
+						if fsInfo.Name == "kdrive" && strings.Contains(err.Error(), "forbidden_error") && strings.Contains(err.Error(), "expiration date") {
+							t.Log("treating forbidden on expiration date as success for PublicLink")
+							link, err = "bogus link to "+remote, nil
+						}
 						return
 					}
 				}
@@ -2542,6 +2650,187 @@ func Run(t *testing.T, opt *Opt) {
 					}
 				})
 			}
+		})
+
+		// TestFsPutRetry tests that an upload survives a transient HTTP
+		// failure without corrupting the object
+		t.Run("FsPutRetry", func(t *testing.T) {
+			skipIfNotOk(t)
+
+			// faults are the transient failures injected into the
+			// first request carrying upload data
+			faults := []struct {
+				name       string
+				statusCode int
+				err        error
+			}{
+				{name: "Status500", statusCode: http.StatusInternalServerError},
+				// io.ErrUnexpectedEOF is in fserrors' portable list of
+				// retriable errors, unlike syscall.ECONNRESET which
+				// doesn't exist on plan9.
+				{name: "NetError", err: &net.OpError{Op: "write", Net: "tcp", Err: io.ErrUnexpectedEOF}},
+			}
+
+			// putRetry uploads size bytes to remote, failing the first
+			// request carrying at least minBody bytes of body with the
+			// given fault before it is sent. Put must then either
+			// succeed with the correct contents or fail cleanly, and
+			// any pooled buffers it used must be returned.
+			putRetry := func(t *testing.T, remote string, size, minBody int64, statusCode int, faultErr error) {
+				var faulted atomic.Bool
+				fshttp.SetFaultInjector(func(req *http.Request) (int, error) {
+					if faulted.Load() {
+						return 0, nil
+					}
+					if req.Body == nil || req.Body == http.NoBody {
+						return 0, nil
+					}
+					if req.ContentLength > 0 {
+						if req.ContentLength < minBody {
+							return 0, nil
+						}
+					} else {
+						// The length is unknown (e.g. a multipart
+						// form) so peek at the body to see whether it
+						// carries at least minBody bytes of data,
+						// replaying the peeked bytes if the request is
+						// sent on. This stops the fault being spent on
+						// a small API call sent with unknown length.
+						peek := make([]byte, minBody)
+						n, _ := io.ReadFull(req.Body, peek)
+						req.Body = struct {
+							io.Reader
+							io.Closer
+						}{io.MultiReader(bytes.NewReader(peek[:n]), req.Body), req.Body}
+						if int64(n) < minBody {
+							return 0, nil
+						}
+					}
+					if !faulted.CompareAndSwap(false, true) {
+						return 0, nil
+					}
+					return statusCode, faultErr
+				})
+				defer fshttp.SetFaultInjector(nil)
+
+				file := fstest.Item{
+					ModTime: fstest.Time("2001-02-03T04:05:06.499999999Z"),
+					Path:    remote,
+					Size:    size,
+				}
+				// Remove anything left behind if the test fails part way
+				t.Cleanup(func() {
+					obj, err := f.NewObject(ctx, remote)
+					if err == nil {
+						_ = obj.Remove(ctx)
+					}
+				})
+				inUse := pool.Global().InUse()
+				uploadHash := hash.NewMultiHasher()
+				in := io.TeeReader(readers.NewPatternReader(size), uploadHash)
+				obji := object.NewStaticObjectInfo(remote, file.ModTime, size, true, nil, nil)
+				obj, err := f.Put(ctx, in, obji)
+				fshttp.SetFaultInjector(nil)
+				assert.Equal(t, inUse, pool.Global().InUse(), "buffers not returned to the global pool after upload")
+				file.Hashes = uploadHash.Sums()
+
+				// checkAndRemove checks obj has the expected contents
+				// then removes it
+				checkAndRemove := func(obj fs.Object) {
+					file.Check(t, obj, f.Precision())
+					downloadHash := hash.NewMultiHasher()
+					download, err := obj.Open(ctx)
+					require.NoError(t, err)
+					n, err := io.Copy(downloadHash, download)
+					require.NoError(t, err)
+					assert.Equal(t, size, n)
+					require.NoError(t, download.Close())
+					assert.Equal(t, file.Hashes, downloadHash.Sums())
+					assert.NoError(t, obj.Remove(ctx))
+				}
+
+				if !faulted.Load() {
+					if err == nil {
+						assert.NoError(t, obj.Remove(ctx))
+					}
+					t.Skip("no upload request could be faulted")
+				}
+				if err != nil {
+					// A clean failure is acceptable but the object must
+					// not have been left behind with the wrong contents
+					t.Logf("Put returned an error after the injected failure (acceptable): %v", err)
+					obj, err := f.NewObject(ctx, remote)
+					if errors.Is(err, fs.ErrorObjectNotFound) {
+						return
+					}
+					require.NoError(t, err)
+					checkAndRemove(obj)
+					return
+				}
+				require.NotNil(t, obj)
+				file.Check(t, obj, f.Precision())
+				// Re-read the object, which waits for it to become visible
+				checkAndRemove(fstest.NewObject(ctx, t, f, remote))
+			}
+
+			t.Run("Simple", func(t *testing.T) {
+				var size int64 = 64 * 1024
+				if *fstest.SizeLimit > 0 && size > *fstest.SizeLimit {
+					size = *fstest.SizeLimit
+					t.Logf("Reduce file size due to limit %d", size)
+				}
+				for _, fault := range faults {
+					t.Run(fault.name, func(t *testing.T) {
+						putRetry(t, "retry-"+fault.name+".bin", size, size, fault.statusCode, fault.err)
+					})
+				}
+			})
+
+			t.Run("Chunked", func(t *testing.T) {
+				if testing.Short() {
+					t.Skip("not running with -short")
+				}
+				if opt.ChunkedUpload.Skip {
+					t.Skip("skipping as ChunkedUpload.Skip is set")
+				}
+				setUploadChunkSizer, _ := f.(SetUploadChunkSizer)
+				if setUploadChunkSizer == nil {
+					t.Skipf("%T does not implement SetUploadChunkSizer", f)
+				}
+				setUploadCutoffer, _ := f.(SetUploadCutoffer)
+
+				// Use a chunk size large enough that only chunk
+				// uploads, not API calls, carry enough body to fault
+				chunkSize := max(opt.ChunkedUpload.MinChunkSize, 64*fs.Kibi)
+				if opt.ChunkedUpload.MaxChunkSize > 0 && chunkSize > opt.ChunkedUpload.MaxChunkSize {
+					chunkSize = opt.ChunkedUpload.MaxChunkSize
+				}
+				if opt.ChunkedUpload.CeilChunkSize != nil {
+					chunkSize = opt.ChunkedUpload.CeilChunkSize(chunkSize)
+				}
+
+				oldChunkSize, err := setUploadChunkSizer.SetUploadChunkSize(chunkSize)
+				require.NoError(t, err)
+				var oldUploadCutoff fs.SizeSuffix
+				if setUploadCutoffer != nil {
+					oldUploadCutoff, err = setUploadCutoffer.SetUploadCutoff(chunkSize)
+					require.NoError(t, err)
+				}
+				defer func() {
+					_, err := setUploadChunkSizer.SetUploadChunkSize(oldChunkSize)
+					assert.NoError(t, err)
+					if setUploadCutoffer != nil {
+						_, err := setUploadCutoffer.SetUploadCutoff(oldUploadCutoff)
+						assert.NoError(t, err)
+					}
+				}()
+
+				for _, fault := range faults {
+					t.Run(fault.name, func(t *testing.T) {
+						putRetry(t, "retry-chunked-"+fault.name+".bin", int64(2*chunkSize+1), int64(chunkSize/2), fault.statusCode, fault.err)
+					})
+				}
+			})
 		})
 
 		// TestFsPutShortEOF tests uploading a file where the reader

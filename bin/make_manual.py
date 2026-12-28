@@ -44,6 +44,7 @@ docs = [
     "compress.md",
     "combine.md",
     "doi.md",
+    "dosya.md",
     "drime.md",
     "dropbox.md",
     "filefabric.md",
@@ -65,6 +66,7 @@ docs = [
     "internetarchive.md",
     "internxt.md",
     "jottacloud.md",
+    "kdrive.md",
     "koofr.md",
     "linkbox.md",
     "mailru.md",
@@ -181,7 +183,7 @@ def check_docs(docpath):
 
 def read_command(command):
     doc = read_doc("commands/"+command)
-    doc = re.sub(r"### Options inherited from parent commands.*$", "", doc, 0, re.S)
+    doc = re.sub(r"### Options inherited from parent commands.*$", "", doc, flags=re.S)
     doc = doc.strip()+"\n"
     return doc
 
@@ -223,7 +225,7 @@ rclone - manage files on cloud storage
             contents = read_doc(doc)
             # Substitute the commands into doc.md
             if doc == "docs.md":
-                contents = re.sub(r"The main rclone commands.*?for the full list.", command_docs, contents, 0, re.S)
+                contents = re.sub(r"The main rclone commands.*?for the full list.", command_docs, contents, flags=re.S)
             out.write(contents)
     print("Written '%s'" % outfile)
 

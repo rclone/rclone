@@ -14,6 +14,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/sync"
 	"github.com/rclone/rclone/fstest"
@@ -124,6 +125,60 @@ func TestCopyFile(t *testing.T) {
 	require.NoError(t, err)
 	r.CheckLocalItems(t, file1)
 	r.CheckRemoteItems(t, file2)
+}
+
+// TestCopyFileNoLowLevelRetries checks a copy still happens with a
+// config which hasn't been checked, so has low_level_retries of 0.
+func TestCopyFileNoLowLevelRetries(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	ci.LowLevelRetries = 0
+	r := fstest.NewRun(t)
+
+	file1 := r.WriteFile("file1", "file1 contents", t1)
+	r.CheckLocalItems(t, file1)
+
+	file2 := file1
+	file2.Path = "sub/file2"
+
+	err := operations.CopyFile(ctx, r.Fremote, r.Flocal, file2.Path, file1.Path)
+	require.NoError(t, err)
+	r.CheckLocalItems(t, file1)
+	r.CheckRemoteItems(t, file2)
+}
+
+func TestCopyFileImmutable(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	r := fstest.NewRun(t)
+	defer accounting.GlobalStats().ResetCounters()
+
+	ci.Immutable = true
+
+	file1 := r.WriteFile("existing", "potato", t1)
+	r.CheckLocalItems(t, file1)
+
+	err := operations.CopyFile(ctx, r.Fremote, r.Flocal, file1.Path, file1.Path)
+	require.NoError(t, err)
+	r.CheckRemoteItems(t, file1)
+
+	// Copying an unchanged file again is fine
+	err = operations.CopyFile(ctx, r.Fremote, r.Flocal, file1.Path, file1.Path)
+	require.NoError(t, err)
+	r.CheckRemoteItems(t, file1)
+
+	// Should fail with ErrorImmutableModified and not modify local or remote files
+	file2 := r.WriteFile("existing", "tomatoes", t2)
+	r.CheckLocalItems(t, file2)
+	err = operations.CopyFile(ctx, r.Fremote, r.Flocal, file2.Path, file2.Path)
+	assert.ErrorIs(t, err, fs.ErrorImmutableModified)
+	r.CheckLocalItems(t, file2)
+	r.CheckRemoteItems(t, file1)
+
+	ci.NoCheckDest = true
+	err = operations.CopyFile(ctx, r.Fremote, r.Flocal, file2.Path, file2.Path)
+	assert.EqualError(t, err, "can't use --no-check-dest with --immutable")
+	r.CheckRemoteItems(t, file1)
 }
 
 // Find the longest file name for writing to local
@@ -265,6 +320,35 @@ func TestCopyFileCompareDest(t *testing.T) {
 	file5bdst.Path = "dst/two"
 
 	r.CheckRemoteItems(t, file2, file3, file4, file5bdst)
+}
+
+// Test with CopyDest and Immutable set
+func TestCopyFileCopyDestImmutable(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	r := fstest.NewRun(t)
+	defer accounting.GlobalStats().ResetCounters()
+
+	if r.Fremote.Features().Copy == nil {
+		t.Skip("Skipping test as remote does not support server-side copy")
+	}
+
+	ci.CopyDest = []string{r.FremoteName + "/CopyDest"}
+	ci.Immutable = true
+
+	fdst, err := fs.NewFs(ctx, r.FremoteName+"/dst")
+	require.NoError(t, err)
+
+	file1 := r.WriteObject(ctx, "dst/one", "one", t1)
+	file2 := r.WriteObject(ctx, "CopyDest/one", "onet2", t2)
+	file3 := r.WriteFile("one", "onet2", t2)
+	r.CheckRemoteItems(t, file1, file2)
+
+	// A match in --copy-dest must not replace a different destination
+	err = operations.CopyFile(ctx, fdst, r.Flocal, file3.Path, file3.Path)
+	assert.ErrorIs(t, err, fs.ErrorImmutableModified)
+	r.CheckRemoteItems(t, file1, file2)
+	r.CheckLocalItems(t, file3)
 }
 
 // Test with CopyDest set
@@ -531,4 +615,42 @@ func TestCopyFileMaxTransfer(t *testing.T) {
 	require.NoError(t, err)
 	r.CheckLocalItems(t, file1, file2, file3, file4)
 	r.CheckRemoteItems(t, file1, file4)
+}
+
+func TestCopyFileMaxErrors(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	r := fstest.NewRun(t)
+	defer accounting.Stats(ctx).ResetCounters()
+
+	file1 := r.WriteFile("TestCopyFileMaxErrors/file1", "file1 contents", t1)
+	file2 := r.WriteFile("TestCopyFileMaxErrors/file2", "file2 contents", t2)
+	file3 := r.WriteFile("TestCopyFileMaxErrors/file3", "file3 contents", t2)
+
+	ci.MaxErrors = 1
+	ci.CutoffMode = fs.CutoffModeHard
+
+	// file1: no errors yet so the file gets transferred
+	accounting.Stats(ctx).ResetCounters()
+	err := operations.CopyFile(ctx, r.Fremote, r.Flocal, file1.Path, file1.Path)
+	require.NoError(t, err)
+	r.CheckRemoteItems(t, file1)
+
+	// file2: limit reached in hard mode gives a fatal error
+	_ = accounting.Stats(ctx).Error(errors.New("boom"))
+	err = operations.CopyFile(ctx, r.Fremote, r.Flocal, file2.Path, file2.Path)
+	require.Error(t, err)
+	require.ErrorIs(t, err, accounting.ErrorMaxErrorsReached)
+	assert.True(t, fserrors.IsFatalError(err))
+	r.CheckRemoteItems(t, file1)
+
+	// file3: limit reached in soft mode gives a no retry error
+	ci.CutoffMode = fs.CutoffModeSoft
+	err = operations.CopyFile(ctx, r.Fremote, r.Flocal, file3.Path, file3.Path)
+	require.Error(t, err)
+	require.ErrorIs(t, err, accounting.ErrorMaxErrorsReached)
+	assert.True(t, fserrors.IsNoRetryError(err))
+	assert.False(t, fserrors.IsFatalError(err))
+	r.CheckLocalItems(t, file1, file2, file3)
+	r.CheckRemoteItems(t, file1)
 }

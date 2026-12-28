@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -11,8 +13,10 @@ import (
 	_ "github.com/rclone/rclone/backend/local"
 	_ "github.com/rclone/rclone/backend/memory"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/lib/random"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -86,8 +90,16 @@ func testArchiveRemote(t *testing.T, fromLocal bool, subDir string, extension st
 
 	// create archive on dst
 	archiveName := "test." + extension
-	err = create.ArchiveCreate(ctx, dst, archiveName, src, "", "")
+	createCtx := accounting.WithStatsGroup(ctx, random.String(8))
+	err = create.ArchiveCreate(createCtx, dst, archiveName, src, "", "")
 	require.NoError(t, err)
+
+	// the archive upload is the only transfer
+	archiveObj, err := dst.NewObject(ctx, archiveName)
+	require.NoError(t, err)
+	createStats := accounting.Stats(createCtx)
+	assert.Equal(t, int64(1), createStats.GetTransfers())
+	assert.Equal(t, archiveObj.Size(), createStats.GetBytes())
 
 	// list archive on dst
 	expected := map[string]int64{
@@ -120,8 +132,14 @@ func testArchiveRemote(t *testing.T, fromLocal bool, subDir string, extension st
 	fstest.CheckItems(t, src)
 
 	// extract dst archive back to src
-	err = extract.ArchiveExtract(ctx, src, subDir, dst, archiveName)
+	extractCtx := accounting.WithStatsGroup(ctx, random.String(8))
+	err = extract.ArchiveExtract(extractCtx, src, subDir, dst, archiveName)
 	require.NoError(t, err)
+
+	// the extracted files are the only transfers
+	extractStats := accounting.Stats(extractCtx)
+	assert.Equal(t, int64(3), extractStats.GetTransfers())
+	assert.Equal(t, f1.Size+f2.Size+f3.Size, extractStats.GetBytes())
 
 	// check files on src are restored from the archive on dst
 	items := []fstest.Item{f1, f2, f3}
@@ -132,6 +150,47 @@ func testArchiveRemote(t *testing.T, fromLocal bool, subDir string, extension st
 		}
 	}
 	fstest.CheckListingWithPrecision(t, src, items, nil, fs.ModTimeNotSupported)
+}
+
+// test archiving to stdout when no destination is given
+func TestArchiveStdout(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+
+	f1 := r.WriteObject(ctx, "file1.txt", "content 1", t1)
+	f2 := r.WriteObject(ctx, "dir1/sub1.txt", "sub content 1", t1)
+	fstest.CheckItems(t, r.Fremote, f1, f2)
+
+	// redirect stdout into a file on the local fs
+	archiveName := "stdout.zip"
+	require.NoError(t, r.Flocal.Mkdir(ctx, ""))
+	out, err := os.Create(filepath.Join(r.LocalName, archiveName))
+	require.NoError(t, err)
+	oldStdout := os.Stdout
+	os.Stdout = out
+	err = create.ArchiveCreate(ctx, nil, "", r.Fremote, "zip", "")
+	os.Stdout = oldStdout
+	require.NoError(t, out.Close())
+	require.NoError(t, err)
+
+	// check the archive written to stdout is readable
+	expected := map[string]bool{
+		"file1.txt":     true,
+		"dir1/":         true,
+		"dir1/sub1.txt": true,
+	}
+	listFile := func(ctx context.Context, f archives.FileInfo) error {
+		name := f.NameInArchive
+		if f.IsDir() && !strings.HasSuffix(name, "/") {
+			name += "/"
+		}
+		assert.True(t, expected[name], name)
+		delete(expected, name)
+		return nil
+	}
+	err = list.ArchiveList(ctx, r.Flocal, archiveName, listFile)
+	require.NoError(t, err)
+	assert.Equal(t, 0, len(expected), expected)
 }
 
 func testArchive(t *testing.T) {

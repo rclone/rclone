@@ -118,7 +118,6 @@ will make an archive with the contents:
 			cmd.CheckArgs(1, 2, command, args)
 		}
 		cmd.Run(false, false, command, func() error {
-			fmt.Printf("dst=%v, dstFile=%q, src=%v, format=%q, prefix=%q\n", dst, dstFile, src, format, prefix)
 			if prefix != "" {
 				return ArchiveCreate(context.Background(), dst, dstFile, src, format, prefix)
 			} else if fullPath {
@@ -301,10 +300,12 @@ func ArchiveCreate(ctx context.Context, dst fs.Fs, dstFile string, src fs.Fs, fo
 	var compArchive archives.CompressedArchive
 	var totalLength int64
 
-	// check id dst is valid
-	err = CheckValidDestination(ctx, dst, dstFile)
-	if err != nil {
-		return err
+	// check if dst is valid, nil dst means write to stdout
+	if dst != nil {
+		err = CheckValidDestination(ctx, dst, dstFile)
+		if err != nil {
+			return err
+		}
 	}
 
 	ci := fs.GetConfig(ctx)
@@ -314,6 +315,9 @@ func ArchiveCreate(ctx context.Context, dst fs.Fs, dstFile string, src fs.Fs, fo
 	if err != nil {
 		return err
 	}
+	// The archive is accounted as Rcat uploads it to dst, so only
+	// account reading the source files when nothing is uploaded.
+	accountFiles := dst == nil || ci.DryRun
 	// get source files
 	err = walk.ListR(ctx, src, "", false, ci.MaxDepth, walk.ListAll, func(entries fs.DirEntries) error {
 		// get directories
@@ -323,7 +327,7 @@ func ArchiveCreate(ctx context.Context, dst fs.Fs, dstFile string, src fs.Fs, fo
 				metadata = loadMetadata(ctx, o)
 			}
 			if fi.Include(o.Remote(), o.Size(), o.ModTime(ctx), metadata) {
-				info := files.NewArchiveFileInfo(ctx, o, prefix, metadata)
+				info := files.NewArchiveFileInfo(ctx, o, prefix, metadata, accountFiles)
 				list = append(list, info)
 			}
 		})
@@ -334,7 +338,7 @@ func ArchiveCreate(ctx context.Context, dst fs.Fs, dstFile string, src fs.Fs, fo
 				metadata = loadMetadata(ctx, o)
 			}
 			if fi.Include(o.Remote(), o.Size(), o.ModTime(ctx), metadata) {
-				info := files.NewArchiveFileInfo(ctx, o, prefix, metadata)
+				info := files.NewArchiveFileInfo(ctx, o, prefix, metadata, accountFiles)
 				list = append(list, info)
 				totalLength += o.Size()
 			}

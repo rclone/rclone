@@ -32,6 +32,10 @@ func TestBwTimetableSet(t *testing.T) {
 		{"bad-10:20,666", BwTimetable{}, true, ""},
 		{"Mon-bad,666", BwTimetable{}, true, ""},
 		{"Mon-10:20,bad", BwTimetable{}, true, ""},
+		{"10h20,666", BwTimetable{}, true, ""},
+		{"Mon-10.20,666", BwTimetable{}, true, ""},
+		{"+1:00,666", BwTimetable{}, true, ""},
+		{"Mon-10:+5,666", BwTimetable{}, true, ""},
 		{
 			"0",
 			BwTimetable{
@@ -316,6 +320,79 @@ func TestBwTimetableSet(t *testing.T) {
 	}
 }
 
+func TestBwTimetableSetReplaces(t *testing.T) {
+	for _, test := range []struct {
+		first  string
+		second string
+		want   string
+	}{
+		{"Sun-00:00,10M", "Mon-10:00,1M", "Mon-10:00,1Mi"},
+		{"Mon-10:00,1M", "Mon-10:00,1M", "Mon-10:00,1Mi"},
+		{"Mon-10:00,1M", "2M", "2Mi"},
+		{"2M", "Mon-10:00,1M", "Mon-10:00,1Mi"},
+		{"11:00,333;13:40,666", "Mon-10:00,1M", "Mon-10:00,1Mi"},
+	} {
+		tt := BwTimetable{}
+		require.NoError(t, tt.Set(test.first), test.first)
+		require.NoError(t, tt.Set(test.second), test.second)
+		assert.Equal(t, test.want, tt.String(), "%q then %q", test.first, test.second)
+
+		var want BwTimetable
+		require.NoError(t, want.Set(test.second))
+		assert.Equal(t, want, tt, "%q then %q", test.first, test.second)
+	}
+}
+
+func TestBwTimetableStringRoundTrip(t *testing.T) {
+	for _, in := range []string{
+		"1B",
+		"500B",
+		"1023B",
+		"1B:2B",
+		"Mon-10:00,500B",
+		"08:00,512B 12:00,10M 23:00,off",
+		"1M",
+		"1M:100k",
+		"off",
+		"0",
+	} {
+		var tt BwTimetable
+		require.NoError(t, tt.Set(in), in)
+		printed := tt.String()
+
+		var got BwTimetable
+		require.NoError(t, got.Set(printed), "%q printed as %q", in, printed)
+		assert.Equal(t, tt, got, "%q printed as %q", in, printed)
+	}
+}
+
+func TestBwTimetableSetErrorKeepsPrevious(t *testing.T) {
+	for _, in := range []string{
+		"Mon-11:00,333 bad",
+		"Mon-11:00,333 Tue-13:40,bad",
+		"Mon-11:00,333 24:01,666",
+		"11:00,333;bad",
+	} {
+		tt := BwTimetable{}
+		require.NoError(t, tt.Set("Sun-20:00,10M"))
+		require.Error(t, tt.Set(in), in)
+		assert.Equal(t, "Sun-20:00,10Mi", tt.String(), in)
+	}
+}
+
+func TestBwTimetableUnmarshalJSONReplaces(t *testing.T) {
+	var tt BwTimetable
+	require.NoError(t, json.Unmarshal([]byte(`"Sun-00:00,10M"`), &tt))
+	require.NoError(t, json.Unmarshal([]byte(`"Mon-10:00,1M"`), &tt))
+	assert.Equal(t, BwTimetable{
+		BwTimeSlot{DayOfTheWeek: 1, HHMM: 1000, Bandwidth: BwPair{Tx: 1024 * 1024, Rx: 1024 * 1024}},
+	}, tt)
+
+	// an empty timetable marshals as "" so that must clear it
+	require.NoError(t, json.Unmarshal([]byte(`""`), &tt))
+	assert.Equal(t, BwTimetable(nil), tt)
+}
+
 func TestBwTimetableLimitAt(t *testing.T) {
 	for _, test := range []struct {
 		tt   BwTimetable
@@ -509,6 +586,14 @@ func TestBwTimetableLimitAt(t *testing.T) {
 			time.Date(2017, time.April, 17, 10, 59, 0, 0, time.UTC),
 			BwTimeSlot{DayOfTheWeek: 0, HHMM: 2300, Bandwidth: BwPair{Tx: 666 * 1024, Rx: 66 * 1024}},
 		},
+		{
+			BwTimetable{
+				BwTimeSlot{DayOfTheWeek: 6, HHMM: 0000, Bandwidth: BwPair{Tx: -1, Rx: -1}},
+				BwTimeSlot{DayOfTheWeek: 1, HHMM: 0000, Bandwidth: BwPair{Tx: 1024 * 1024, Rx: 1024 * 1024}},
+			},
+			time.Date(2017, time.April, 23, 10, 0, 0, 0, time.UTC),
+			BwTimeSlot{DayOfTheWeek: 6, HHMM: 0000, Bandwidth: BwPair{Tx: -1, Rx: -1}},
+		},
 	} {
 		slot := test.tt.LimitAt(test.now)
 		assert.Equal(t, test.want, slot)
@@ -577,6 +662,10 @@ func TestBwTimetableMarshalJSON(t *testing.T) {
 		in   BwTimetable
 		want string
 	}{
+		{
+			BwTimetable(nil),
+			`""`,
+		},
 		{
 			BwTimetable{
 				BwTimeSlot{DayOfTheWeek: 0, HHMM: 0, Bandwidth: BwPair{Tx: 0, Rx: 0}},
