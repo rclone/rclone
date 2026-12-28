@@ -142,9 +142,8 @@ func listFile(ctx context.Context, f archives.FileInfo) error {
 }
 
 // ArchiveList -- print a list of the files in the archive
-func ArchiveList(ctx context.Context, src fs.Fs, srcFile string, listFn archives.FileHandler) error {
+func ArchiveList(ctx context.Context, src fs.Fs, srcFile string, listFn archives.FileHandler) (err error) {
 	var srcObj fs.Object
-	var err error
 	// get object
 	srcObj, err = src.NewObject(ctx, srcFile)
 	if err != nil {
@@ -154,6 +153,8 @@ func ArchiveList(ctx context.Context, src fs.Fs, srcFile string, listFn archives
 	// start accounting
 	tr := accounting.Stats(ctx).NewTransfer(srcObj, nil)
 	defer func() {
+		// Mark the returned error as counted so that callers don't count it again
+		err = fs.CountError(ctx, err)
 		tr.Done(ctx, err)
 	}()
 	// open source

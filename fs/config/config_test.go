@@ -114,3 +114,84 @@ func TestUpdateRemoteTokenKeepsToken(t *testing.T) {
 		}
 	}
 }
+
+// Over the rc, config/create and config/update can't set options which
+// run a program, either directly, in override. and global. keys or by
+// answering the config questions
+func TestUpdateRemoteRCRefusesExec(t *testing.T) {
+	defer testConfigFile(t, []fs.Option{{
+		Name:    "command",
+		Default: "",
+		Exec:    true,
+	}, {
+		Name:    "user",
+		Default: "",
+	}}, "exec.conf")()
+	ctx := context.Background()
+	rcCtx := fs.WithRCRequest(ctx)
+	const backendName = "config_test_remote"
+
+	for _, params := range []rc.Params{
+		{"command": "sh"},
+		{"override.metadata_mapper": "sh"},
+		{"global.password_command": "sh"},
+		{"override.name_transform": "command=sh"},
+		{"override.interactive": "true"},
+		{"global.name_transform": "command=sh", "override.name_transform": "prefix=x"},
+	} {
+		_, err := config.CreateRemote(rcCtx, "exec", backendName, params, config.UpdateRemoteOpt{NonInteractive: true})
+		assert.Error(t, err, params)
+		assert.Equal(t, "", config.GetValue("exec", "type"), params)
+
+		_, err = config.CreateRemote(ctx, "exec", backendName, rc.Params{}, config.UpdateRemoteOpt{NonInteractive: true})
+		require.NoError(t, err)
+		_, err = config.UpdateRemote(rcCtx, "exec", params, config.UpdateRemoteOpt{NonInteractive: true})
+		assert.Error(t, err, params)
+		for k := range params {
+			assert.Equal(t, "", config.GetValue("exec", k), params)
+		}
+		config.DeleteRemote("exec")
+	}
+
+	// Answering the question for the option is refused too
+	_, err := config.CreateRemote(ctx, "exec", backendName, rc.Params{}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.NoError(t, err)
+	_, err = config.UpdateRemote(rcCtx, "exec", rc.Params{}, config.UpdateRemoteOpt{Continue: true, State: "*all-set,0,false", Result: "sh"})
+	assert.ErrorContains(t, err, `"command" runs a program`)
+	assert.Equal(t, "", config.GetValue("exec", "command"))
+
+	// Sending a value back unchanged or clearing it is allowed
+	_, err = config.UpdateRemote(ctx, "exec", rc.Params{"command": "sh"}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.NoError(t, err)
+	_, err = config.UpdateRemote(rcCtx, "exec", rc.Params{"type": backendName, "command": "sh", "user": "x"}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.NoError(t, err)
+	_, err = config.UpdateRemote(rcCtx, "exec", rc.Params{"command": ""}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.NoError(t, err)
+
+	// Leaving the answer unchanged steps past the question
+	_, err = config.UpdateRemote(rcCtx, "exec", rc.Params{}, config.UpdateRemoteOpt{Continue: true, State: "*all-set,0,false", Result: ""})
+	require.NoError(t, err)
+
+	// Other options are allowed over the rc
+	_, err = config.UpdateRemote(rcCtx, "exec", rc.Params{"user": "potato", "override.name_transform": "prefix=x"}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.NoError(t, err)
+	assert.Equal(t, "potato", config.GetValue("exec", "user"))
+
+	// Outside the rc options which run a program can be set
+	_, err = config.UpdateRemote(ctx, "exec", rc.Params{"command": "sh"}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.NoError(t, err)
+	assert.Equal(t, "sh", config.GetValue("exec", "command"))
+	config.DeleteRemote("exec")
+
+	// Changing the type checks the values against the new type
+	const otherName = "config_test_other_remote"
+	if ri, _ := fs.Find(otherName); ri == nil {
+		fs.Register(&fs.RegInfo{Name: otherName})
+	}
+	_, err = config.CreateRemote(ctx, "exec", otherName, rc.Params{}, config.UpdateRemoteOpt{NonInteractive: true})
+	require.NoError(t, err)
+	_, err = config.UpdateRemote(rcCtx, "exec", rc.Params{"type": backendName, "command": "sh"}, config.UpdateRemoteOpt{NonInteractive: true})
+	assert.ErrorContains(t, err, `"command" runs a program`)
+	assert.Equal(t, "", config.GetValue("exec", "command"))
+	config.DeleteRemote("exec")
+}

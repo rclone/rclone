@@ -93,7 +93,8 @@ The value can also be provided with --protondrive-2fa=000000
 
 The 2FA code of your proton drive account if the account is set up with 
 two-factor authentication`,
-			Required: false,
+			Required:  false,
+			Sensitive: true,
 		}, {
 			Name: "otp_secret_key",
 			Help: `The OTP secret key
@@ -112,6 +113,7 @@ two-factor authentication`,
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:      clientAccessTokenKey,
 			Help:      "Client access token key (internal use only)",
@@ -119,6 +121,7 @@ two-factor authentication`,
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:      clientRefreshTokenKey,
 			Help:      "Client refresh token key (internal use only)",
@@ -126,6 +129,7 @@ two-factor authentication`,
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:      clientSaltedKeyPassKey,
 			Help:      "Client salted key pass key (internal use only)",
@@ -133,6 +137,7 @@ two-factor authentication`,
 			Advanced:  true,
 			Sensitive: true,
 			Hide:      fs.OptionHideBoth,
+			Written:   true,
 		}, {
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,

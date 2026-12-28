@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
+	"os/exec"
 	"strconv"
 	"testing"
 
@@ -223,4 +225,41 @@ func TestLogCtxLogLevel(t *testing.T) {
 	assert.Equal(t, "", buf.String())
 	ErrorfCtx(ctx, nil, "error")
 	assert.Contains(t, buf.String(), `"msg":"error"`)
+}
+
+func TestFatalHandler(t *testing.T) {
+	var got string
+	SetFatalHandler(func(msg string) {
+		got = msg
+		panic("stop")
+	})
+	defer SetFatalHandler(nil)
+
+	assert.PanicsWithValue(t, "stop", func() {
+		Fatalf("obj", "bad %s", "thing")
+	})
+	assert.Equal(t, "obj: bad thing", got)
+
+	assert.PanicsWithValue(t, "stop", func() {
+		Fatal(nil, "bad")
+	})
+	assert.Equal(t, "bad", got)
+}
+
+// A fatal handler which returns still ends the process, as callers
+// rely on Fatalf not returning.
+func TestFatalHandlerReturns(t *testing.T) {
+	if os.Getenv("RCLONE_TEST_FATAL_HANDLER") != "" {
+		SetFatalHandler(func(msg string) {})
+		Fatalf(nil, "fatal")
+		fmt.Println("Fatalf returned")
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFatalHandlerReturns$")
+	cmd.Env = append(os.Environ(), "RCLONE_TEST_FATAL_HANDLER=1")
+	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, string(out))
+	assert.Equal(t, 1, exitErr.ExitCode())
+	assert.NotContains(t, string(out), "Fatalf returned")
 }

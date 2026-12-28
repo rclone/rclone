@@ -111,8 +111,9 @@ func init() {
 			Name: "region",
 			Help: "Region to connect to.\n\nLeave blank if you are using an S3 clone and you don't have a region.",
 		}, {
-			Name: "endpoint",
-			Help: "Endpoint for S3 API.\n\nRequired when using an S3 clone.",
+			Name:    "endpoint",
+			Help:    "Endpoint for S3 API.\n\nRequired when using an S3 clone.",
+			Written: true,
 		}, {
 			Name: "location_constraint",
 			Help: "Location constraint - must be set to match the Region.\n\nLeave blank if not sure. Used when creating buckets only.",
@@ -338,6 +339,7 @@ it will default to the current user's home directory.
     Windows:   "%USERPROFILE%\.aws\credentials"
 `,
 			Advanced: true,
+			IsPath:   true,
 		}, {
 			Name: "profile",
 			Help: `Profile to use in the shared credentials file.

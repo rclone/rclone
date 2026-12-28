@@ -178,6 +178,74 @@ type = number3
 	})
 }
 
+func TestConfigFileSetValueRefused(t *testing.T) {
+	for _, test := range []struct {
+		name                string
+		section, key, value string
+	}{
+		{"ValueKey", "one", "fruit", "pear\nextra = 1"},
+		{"ValueSection", "one", "fruit", "pear\n[four]\nextra = 1"},
+		{"ValueCRLF", "one", "fruit", "pear\r\nextra = 1"},
+		{"ValueLeading", "one", "fruit", "\nextra = 1"},
+		{"ValueTrailing", "one", "fruit", "potato\r\n"}, // line endings are trimmed
+		{"Key", "one", "extra = 1\nfruit", "pear"},
+		{"Section", "one]\n[four", "fruit", "pear"},
+		{"ValueQuotes", "one", "fruit", `"""pear`},
+		{"ValueQuotesSpace", "one", "fruit", ` """pear`},
+		{"ValueQuotesClosed", "one", "fruit", `"""pear"""`},
+		{"ValueExpand", "one", "fruit", "%(number1)s"},
+		{"ValueExpandSelf", "one", "fruit", "%(fruit)s%(fruit)s"},
+		{"ValueExpandMiddle", "one", "fruit", "a%(number1)sb"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			defer setConfigFile(t, configData)()
+			data := &Storage{}
+			require.NoError(t, data.Load())
+
+			data.SetValue(test.section, test.key, test.value)
+			require.NoError(t, data.Save())
+
+			// Read the file back as the next run of rclone would
+			data = &Storage{}
+			require.NoError(t, data.Load())
+			buf, err := data.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, configData, toUnix(buf))
+		})
+	}
+}
+
+func TestConfigFileSetValueAllowed(t *testing.T) {
+	for _, value := range []string{
+		"pear\rapple",
+		`"""`,
+		`"""ab`,
+		`""pear`,
+		`pear"""apple`,
+		"\"\"\"a`b", // values with both quotes are escaped when saved
+		"100%",
+		"%(fruit)",
+		"%()s",
+		"(fruit)s",
+	} {
+		t.Run(value, func(t *testing.T) {
+			defer setConfigFile(t, configData)()
+			data := &Storage{}
+			require.NoError(t, data.Load())
+
+			data.SetValue("one", "fruit", value)
+			require.NoError(t, data.Save())
+
+			// Read the file back as the next run of rclone would
+			data = &Storage{}
+			require.NoError(t, data.Load())
+			got, ok := data.GetValue("one", "fruit")
+			assert.True(t, ok)
+			assert.Equal(t, value, got)
+		})
+	}
+}
+
 func TestConfigFileReload(t *testing.T) {
 	defer setConfigFile(t, configData)()
 	data := &Storage{}

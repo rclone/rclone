@@ -4,8 +4,13 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,6 +133,59 @@ func TestPathTraversal(t *testing.T) {
 	})
 }
 
+// TestCopySourceEmptyBucket checks that an x-amz-copy-source with an
+// empty bucket, such as "//root-secret.txt", can't be used by CopyObject
+// or UploadPartCopy to read files in the serve root.
+func TestCopySourceEmptyBucket(t *testing.T) {
+	ctx := context.Background()
+	b, root := newTestBackend(t)
+	do := func(method, target, copySource string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		if copySource != "" {
+			req.Header.Set("x-amz-copy-source", copySource)
+		}
+		rec := httptest.NewRecorder()
+		b.s.handler.ServeHTTP(rec, req)
+		return rec
+	}
+	assertNoCopy := func(t *testing.T, name string) {
+		_, err := os.Stat(filepath.Join(root, "bucket", name))
+		assert.True(t, os.IsNotExist(err), "%s must not be created", name)
+	}
+
+	for i, source := range []string{"//root-secret.txt", "/./root-secret.txt", "/../root-secret.txt"} {
+		t.Run("CopyObject"+source, func(t *testing.T) {
+			dst := fmt.Sprintf("copy%d.txt", i)
+			rec := do("PUT", "/bucket/"+dst, source)
+			assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+			assertNoCopy(t, dst)
+		})
+	}
+
+	t.Run("UploadPartCopy", func(t *testing.T) {
+		rec := do("POST", "/bucket/part.txt?uploads", "")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var init struct {
+			UploadID string `xml:"UploadId"`
+		}
+		require.NoError(t, xml.Unmarshal(rec.Body.Bytes(), &init))
+		rec = do("PUT", "/bucket/part.txt?partNumber=1&uploadId="+url.QueryEscape(init.UploadID), "//root-secret.txt")
+		assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+		assert.NotContains(t, rec.Body.String(), "ETag")
+		assertNoCopy(t, "part.txt")
+	})
+
+	// A copy from a real bucket must still work
+	rec := do("PUT", "/bucket/copy.txt", "/bucket/object.txt")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	obj, err := b.GetObject(ctx, "bucket", "copy.txt", nil)
+	require.NoError(t, err)
+	defer func() { _ = obj.Contents.Close() }()
+	contents, err := io.ReadAll(obj.Contents)
+	require.NoError(t, err)
+	assert.Equal(t, "normal object", string(contents))
+}
+
 // TestBucketObjectPath unit-tests the bucket/key join used by serve s3. Object
 // keys are opaque, so non-canonical keys (containing "..", ".", "//", or
 // leading/trailing slashes) are rejected rather than normalised.
@@ -159,6 +217,10 @@ func TestBucketObjectPath(t *testing.T) {
 			require.NoError(t, err, "bucket=%q key=%q", test.bucket, test.key)
 			assert.Equal(t, test.want, got, "bucket=%q key=%q", test.bucket, test.key)
 		}
+	}
+	for _, bucket := range []string{"", ".", "..", "a/b"} {
+		_, err := bucketObjectPath(bucket, "root-secret.txt")
+		assert.True(t, gofakes3.HasErrorCode(err, gofakes3.ErrNoSuchBucket), "want NoSuchBucket for bucket=%q, got %v", bucket, err)
 	}
 }
 

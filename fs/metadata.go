@@ -94,6 +94,9 @@ type mapItem struct {
 func metadataMapper(ctx context.Context, cmdLine SpaceSepList, dstFs Fs, o DirEntry, metadata Metadata) (newMetadata Metadata, err error) {
 	ci := GetConfig(ctx)
 	cmd := exec.Command(cmdLine[0], cmdLine[1:]...)
+	if err := CheckExec(cmd); err != nil {
+		return nil, fmt.Errorf("metadata mapper: %w", err)
+	}
 	in := mapItem{
 		DstFs:     ConfigString(dstFs),
 		DstFsType: Type(dstFs),

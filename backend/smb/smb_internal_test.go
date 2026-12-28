@@ -188,3 +188,67 @@ func TestUserDefault(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "", ri.Options.Get("user").Default)
 }
+
+// TestBrokenConnectionNotPooled checks that a connection which fails during an
+// operation isn't returned to the pool.
+//
+// This needs a real SMB server so it is skipped if one isn't configured.
+func TestBrokenConnectionNotPooled(t *testing.T) {
+	ctx := context.Background()
+	fstest.Initialise()
+	remoteName := *fstest.RemoteName
+	if remoteName == "" {
+		remoteName = "TestSMB:rclone"
+	}
+	remote, err := fs.NewFs(ctx, remoteName)
+	if errors.Is(err, fs.ErrorNotFoundInConfigFile) {
+		t.Skipf("skipping as %q is not configured", remoteName)
+	}
+	require.NoError(t, err)
+	f, ok := remote.(*Fs)
+	if !ok {
+		t.Skipf("skipping as %q is not an SMB remote", remoteName)
+	}
+	defer func() { require.NoError(t, f.Shutdown(ctx)) }()
+
+	leaf := fmt.Sprintf("rclone-test-broken-connection-%d", time.Now().UnixNano())
+	src := object.NewStaticObjectInfo(leaf, time.Now(), 5, true, nil, nil)
+	o, err := f.Put(ctx, strings.NewReader("hello"), src)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, o.Remove(ctx)) }()
+
+	for _, test := range []struct {
+		name string
+		op   func() error
+	}{
+		{"List", func() error {
+			_, err := f.List(ctx, "")
+			return err
+		}},
+		{"DirMove", func() error {
+			return f.DirMove(ctx, f, leaf+"-src", leaf+"-dst")
+		}},
+		{"SetModTime", func() error {
+			return o.SetModTime(ctx, time.Now())
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// Leave a single broken connection in the pool
+			require.NoError(t, f.drainPool(ctx))
+			share, _ := f.split("")
+			c, err := f.getConnection(ctx, share)
+			require.NoError(t, err)
+			require.NoError(t, (*c.conn).Close())
+			f.poolMu.Lock()
+			f.pool = append(f.pool, c)
+			f.poolMu.Unlock()
+
+			require.Error(t, test.op())
+
+			f.poolMu.Lock()
+			defer f.poolMu.Unlock()
+			assert.NotContains(t, f.pool, c)
+			f.pool = nil
+		})
+	}
+}

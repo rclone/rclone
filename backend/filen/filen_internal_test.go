@@ -41,6 +41,7 @@ func TestConfig(t *testing.T) {
 		require.NotNil(t, out.Option)
 		assert.Equal(t, "config_2fa", out.Option.Name)
 		assert.False(t, out.Option.Required)
+		assert.True(t, out.Option.Sensitive)
 	})
 
 	t.Run("AsksFor2FAWithBlankedAPIKey", func(t *testing.T) {

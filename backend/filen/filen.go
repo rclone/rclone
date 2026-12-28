@@ -61,6 +61,7 @@ You can download the Filen CLI from https://github.com/FilenCloudDienste/filen-c
 				IsPassword: true,
 				Sensitive:  true,
 				Advanced:   true,
+				Written:    true,
 			},
 			{
 				Name: "upload_concurrency",
@@ -138,9 +139,15 @@ func Config(ctx context.Context, name string, m configmap.Mapper, configIn fs.Co
 		if apiKey != "" || email == "" || password == "" || password == internalPassword {
 			return nil, nil
 		}
-		return fs.ConfigInputOptional("login", "config_2fa", `Two-factor authentication code
+		out, err := fs.ConfigInputOptional("login", "config_2fa", `Two-factor authentication code
 
 Leave blank if two-factor authentication is not enabled on your account.`)
+		if err != nil {
+			return nil, err
+		}
+		// ConfigInput requires a non-empty answer so we can't use ConfigInputSensitive
+		out.Option.Sensitive = true
+		return out, nil
 	case "login":
 		_, err := login(ctx, email, password, configIn.Result, m)
 		return nil, err

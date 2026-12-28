@@ -99,7 +99,7 @@ func transformPath(s string, t transform, baseOnly bool) (string, error) {
 		if err := validateSegment(transformedBase); err != nil {
 			return "", err
 		}
-		return path.Join(path.Dir(s), transformedBase), nil
+		return path.Join(path.Dir(s), escapeDots(transformedBase)), nil
 	}
 
 	segments := strings.Split(s, "/")
@@ -112,7 +112,7 @@ func transformPath(s string, t transform, baseOnly bool) (string, error) {
 		if err := validateSegment(convSeg); err != nil {
 			return "", err
 		}
-		transformedSegments = append(transformedSegments, convSeg)
+		transformedSegments = append(transformedSegments, escapeDots(convSeg))
 	}
 	return path.Join(transformedSegments...), nil
 }
@@ -327,6 +327,24 @@ func validateSegment(s string) error {
 	return nil
 }
 
+// escapeDots replaces a segment of "." or ".." with its full width equivalent
+// so that joining it to a path can't change where the path points.
+//
+// The equivalent is quoted as otherwise a backend whose encoding doesn't
+// include Dot would decode it back to the original.
+//
+// Failing the transform instead would leave the whole path unchanged, which
+// march wouldn't match with the copied file as it only transforms the leaf.
+func escapeDots(s string) string {
+	switch s {
+	case ".":
+		return string(encoder.QuoteRune) + "．"
+	case "..":
+		return string(encoder.QuoteRune) + "．" + string(encoder.QuoteRune) + "．"
+	}
+	return s
+}
+
 // ParseGlobs determines whether a string contains {brackets}
 // and returns the substring (including both brackets) for replacing
 // substring is first opening bracket to last closing bracket --
@@ -405,7 +423,11 @@ func AppyTimeGlobs(s string, t time.Time) string {
 }
 
 func mapper(s string, command string) (string, error) {
-	out, err := exec.Command(command, s).CombinedOutput()
+	cmd := exec.Command(command, s)
+	if err := fs.CheckExec(cmd); err != nil {
+		return s, fmt.Errorf("--name-transform command: %w", err)
+	}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		out = bytes.TrimSpace(out)
 		return s, fmt.Errorf("%s: error running command %q: %v", out, command+" "+s, err)
