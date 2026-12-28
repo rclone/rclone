@@ -27,6 +27,7 @@ import (
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/testy"
 	"github.com/rclone/rclone/lib/file"
+	"github.com/rclone/rclone/vfs"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -639,4 +640,79 @@ func TestDockerPluginMountUnix(t *testing.T) {
 		t.Skip("Test is Linux-only")
 	}
 	testMountAPI(t, "")
+}
+
+// A mount type which mounts nothing, so the driver can be tested with its
+// mount monitor running but without FUSE.
+const noopMountType = "noop-test"
+
+func init() {
+	mountlib.AddRc(noopMountType, func(*vfs.VFS, string, *mountlib.Options) (<-chan error, func() error, string, error) {
+		return make(chan error), func() error { return nil }, "", nil
+	})
+}
+
+// completes fails the test if fn does not return in time
+func completes(t *testing.T, what string, fn func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s deadlocked", what)
+	}
+}
+
+// newMountedDriver returns a driver with several mounted volumes, and a
+// cache directory holding its state
+func newMountedDriver(t *testing.T) (*docker.Driver, string) {
+	ctx := context.Background()
+	oldCacheDir := config.GetCacheDir()
+	testDir, testFs := initialise(ctx, t)
+	require.NoError(t, config.SetCacheDir(testDir))
+	t.Cleanup(func() {
+		_ = config.SetCacheDir(oldCacheDir)
+		if !t.Failed() {
+			fstest.Purge(testFs)
+			_ = os.RemoveAll(testDir)
+		}
+	})
+
+	drv, err := docker.NewDriver(ctx, testDir, nil, nil, false, true)
+	require.NoError(t, err)
+
+	completes(t, "Mount", func() {
+		for i := range 8 {
+			name := fmt.Sprintf("vol%d", i)
+			require.NoError(t, drv.Create(&docker.CreateRequest{
+				Name:    name,
+				Options: docker.VolOpts{"remote": testDir, "mount-type": noopMountType},
+			}))
+			_, err := drv.Mount(&docker.MountRequest{Name: name, ID: "id"})
+			require.NoError(t, err)
+		}
+	})
+	return drv, testDir
+}
+
+// Exit unmounts several volumes without blocking.
+func TestDockerPluginExitWithMountedVolumes(t *testing.T) {
+	drv, _ := newMountedDriver(t)
+	completes(t, "Exit", drv.Exit)
+}
+
+// Several mounts are restored while the mount monitor is running.
+func TestDockerPluginRestoreMounts(t *testing.T) {
+	ctx := context.Background()
+	for range 5 {
+		_, testDir := newMountedDriver(t)
+
+		// Don't call Exit: that clears the mounts from the saved state
+		drv, err := docker.NewDriver(ctx, testDir, nil, nil, false, false)
+		require.NoError(t, err)
+		completes(t, "RestoreMounts", drv.RestoreMounts)
+	}
 }

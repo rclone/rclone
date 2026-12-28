@@ -274,20 +274,6 @@ func (vol *Volume) remove(ctx context.Context) error {
 	return nil
 }
 
-// clearCache will clear VFS cache for the volume
-func (vol *Volume) clearCache() error {
-	VFS := vol.mnt.VFS
-	if VFS == nil {
-		return nil
-	}
-	root, err := VFS.Root()
-	if err != nil {
-		return fmt.Errorf("error reading root: %v: %w", VFS.Fs(), err)
-	}
-	root.ForgetAll()
-	return nil
-}
-
 // mount volume filesystem
 func (vol *Volume) mount(id string) error {
 	drv := vol.drv
@@ -315,7 +301,7 @@ func (vol *Volume) mount(id string) error {
 		return err
 	}
 	vol.mountReqs[id] = nil
-	vol.drv.monChan <- false // ask monitor to refresh channels
+	vol.drv.notifyMonitor()
 	return nil
 }
 
@@ -350,7 +336,7 @@ func (vol *Volume) unmount(id string) error {
 	mnt.ErrChan = nil
 	mnt.UnmountFn = nil
 	mnt.VFS = nil
-	vol.drv.monChan <- false // ask monitor to refresh channels
+	vol.drv.notifyMonitor()
 	return nil
 }
 
