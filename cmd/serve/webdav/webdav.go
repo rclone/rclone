@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	chi "github.com/go-chi/chi/v5"
@@ -395,58 +396,35 @@ func (w *WebDAV) auth(r *http.Request, user, pass string) (value any, err error)
 
 type webdavRW struct {
 	http.ResponseWriter
-	status             int
-	put                bool
-	readResult         *webdavRequestResult
-	replaceBody        bool
-	replacementWritten bool
-	delayRead          bool
-	readPending        bool
+	status  int
+	method  string
+	pending bool
 }
 
-func (rw *webdavRW) WriteHeader(statusCode int) {
-	if statusCode == http.StatusNotFound && rw.readResult != nil {
-		mapped := readMetadataStatus(rw.readResult.err)
-		if mapped != statusCode {
-			statusCode = mapped
-			rw.replaceBody = true
-			rw.Header().Del("Content-Length")
-		}
+// x/net/webdav reports the underlying error to Logger after writing its
+// generic error response. Delay only those errors and the first GET byte.
+func (rw *webdavRW) WriteHeader(status int) {
+	rw.status = status
+	switch rw.method {
+	case "PUT":
+		rw.pending = status == http.StatusMethodNotAllowed
+	case "GET", "HEAD":
+		rw.pending = status == http.StatusNotFound || (rw.method == "GET" && status >= 200 && status < 300)
 	}
-	rw.status = statusCode
-	if rw.delayRead && statusCode >= 200 && statusCode < 300 {
-		rw.readPending = true
-		return
-	}
-	rw.readPending = false
-	if !rw.pendingPutError() {
-		rw.ResponseWriter.WriteHeader(statusCode)
+	if !rw.pending {
+		rw.ResponseWriter.WriteHeader(status)
 	}
 }
 
 func (rw *webdavRW) Write(p []byte) (int, error) {
-	if rw.readPending {
-		rw.readPending = false
+	if rw.pending {
+		if rw.status >= 400 {
+			return len(p), nil
+		}
+		rw.pending = false
 		rw.ResponseWriter.WriteHeader(rw.status)
 	}
-	if rw.replaceBody {
-		if !rw.replacementWritten {
-			rw.replacementWritten = true
-			if _, err := io.WriteString(rw.ResponseWriter, http.StatusText(rw.status)); err != nil {
-				return 0, err
-			}
-		}
-		return len(p), nil
-	}
-	if rw.pendingPutError() {
-		return len(p), nil
-	}
 	return rw.ResponseWriter.Write(p)
-}
-
-// x/net/webdav logs the cause after writing its generic 405 response.
-func (rw *webdavRW) pendingPutError() bool {
-	return rw.put && rw.status == http.StatusMethodNotAllowed
 }
 
 func (rw *webdavRW) isSuccessfull() bool {
@@ -488,9 +466,8 @@ func (w *WebDAV) postprocess(r *http.Request, remote string) {
 type webdavRequestResultKey struct{}
 
 type webdavRequestResult struct {
-	err     error
-	readMu  sync.Mutex
-	readErr error
+	err        error
+	readFailed atomic.Bool
 }
 
 func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
@@ -533,18 +510,29 @@ func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	// Add URL Prefix back to path since webdavhandler needs to
 	// return absolute references.
 	r.URL.Path = w.opt.HTTP.BaseURL + r.URL.Path
-	wrw := &webdavRW{ResponseWriter: rw, put: r.Method == "PUT"}
-	if r.Method == "GET" || r.Method == "HEAD" {
-		wrw.readResult = &requestResult
-	}
-	wrw.delayRead = r.Method == "GET"
+	wrw := &webdavRW{ResponseWriter: rw, method: r.Method}
 	w.handler(r).ServeHTTP(wrw, r)
-	wrw.finishRead()
-	if wrw.pendingPutError() {
-		wrw.status = putCloseErrorStatus(requestResult.err)
-		rw.Header().Del("Content-Length")
+	if wrw.pending {
+		switch wrw.status {
+		case http.StatusMethodNotAllowed:
+			wrw.status = putCloseErrorStatus(requestResult.err)
+		case http.StatusNotFound:
+			wrw.status = readMetadataStatus(requestResult.err)
+		default:
+			if requestResult.readFailed.Load() {
+				wrw.status = http.StatusBadGateway
+				for _, key := range []string{"Content-Range", "ETag", "Last-Modified", "Accept-Ranges", "Content-Type"} {
+					rw.Header().Del(key)
+				}
+			}
+		}
+		if wrw.status >= 400 {
+			rw.Header().Del("Content-Length")
+		}
 		rw.WriteHeader(wrw.status)
-		_, _ = io.WriteString(rw, http.StatusText(wrw.status))
+		if wrw.status >= 400 && r.Method != "HEAD" {
+			_, _ = io.WriteString(rw, http.StatusText(wrw.status))
+		}
 	}
 
 	if wrw.isSuccessfull() {
@@ -560,6 +548,18 @@ func putCloseErrorStatus(err error) int {
 		return http.StatusConflict
 	}
 	return backendHTTPStatus(err, http.StatusMethodNotAllowed)
+}
+
+// x/net/webdav reports every failed GET/HEAD OpenFile as 404. Preserve actual
+// absence, but distinguish access failures and unavailable metadata.
+func readMetadataStatus(err error) int {
+	if err == nil || os.IsNotExist(err) || errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
+		return http.StatusNotFound
+	}
+	if errors.Is(err, fs.ErrorPermissionDenied) || os.IsPermission(err) {
+		return http.StatusForbidden
+	}
+	return backendHTTPStatus(err, http.StatusInternalServerError)
 }
 
 func backendHTTPStatus(err error, fallback int) int {
@@ -698,12 +698,6 @@ func (w *WebDAV) Mkdir(ctx context.Context, name string, perm os.FileMode) (err 
 
 // OpenFile opens a file or a directory
 func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.FileMode) (file webdav.File, err error) {
-	result, _ := ctx.Value(webdavRequestResultKey{}).(*webdavRequestResult)
-	defer func() {
-		if result != nil && err != nil {
-			result.err = err
-		}
-	}()
 	// defer log.Trace(name, "flags=%v, perm=%v", flags, perm)("err = %v", &err)
 	VFS, err := w.getVFS(ctx)
 	if err != nil {
@@ -765,13 +759,12 @@ type Handle struct {
 	ctx context.Context
 }
 
+// Read records a failed GET before the first response byte is sent.
 func (h Handle) Read(p []byte) (int, error) {
 	n, err := h.Handle.Read(p)
 	if err != nil && err != io.EOF {
 		if result, ok := h.ctx.Value(webdavRequestResultKey{}).(*webdavRequestResult); ok {
-			result.readMu.Lock()
-			result.readErr = err
-			result.readMu.Unlock()
+			result.readFailed.Store(true)
 		}
 	}
 	return n, err
