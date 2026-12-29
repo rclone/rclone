@@ -35,6 +35,9 @@ type tokenBucket struct {
 	mu            sync.RWMutex // protects the token bucket variables
 	curr          buckets
 	prev          buckets
+	waitCtx       [TokenBucketSlots]context.Context
+	waitCancel    [TokenBucketSlots]context.CancelFunc
+	waitTurn      [TokenBucketSlots]chan struct{}
 	toggledOff    bool
 	currLimit     fs.BwTimeSlot
 	started       bool           // set once StartTokenBucket has run
@@ -70,19 +73,21 @@ func (tb *tokenBucket) reload(ci *fs.ConfigInfo) error {
 //
 // Call with lock held
 func (tb *tokenBucket) _setLimit(limit fs.BwTimeSlot, why string) {
-	targetBucket := &tb.curr
-	if tb.toggledOff {
-		targetBucket = &tb.prev
-	}
 	if limit.Bandwidth.IsSet() {
-		*targetBucket = newTokenBucket(limit.Bandwidth)
+		newBuckets := newTokenBucket(limit.Bandwidth)
 		if tb.toggledOff {
+			tb.prev = newBuckets
 			fs.Logf(nil, "%s. Limit will be set to %v Byte/s when toggled on again.", why, &limit.Bandwidth)
 		} else {
+			tb._setBuckets(newBuckets)
 			fs.Logf(nil, "%s. Limit set to %v Byte/s", why, &limit.Bandwidth)
 		}
 	} else {
-		targetBucket._setOff()
+		if tb.toggledOff {
+			tb.prev._setOff()
+		} else {
+			tb._setBuckets(buckets{})
+		}
 		fs.Logf(nil, "%s. Bandwidth limits disabled", why)
 	}
 	tb.currLimit = limit
@@ -111,10 +116,42 @@ func (tb *tokenBucket) _startTicker() {
 	}()
 }
 
+// _setBuckets preserves earned tokens and outstanding reservations on a
+// rate change. Disabling a slot also wakes its waiters.
+//
+// Call with lock held.
+func (tb *tokenBucket) _setBuckets(next buckets) {
+	for i, old := range tb.curr {
+		n := next[i]
+		switch {
+		case n == nil:
+			tb.curr[i] = nil
+			if tb.waitCancel[i] != nil {
+				tb.waitCancel[i]()
+				tb.waitCancel[i] = nil
+			}
+			tb.waitCtx[i] = nil
+			tb.waitTurn[i] = nil
+		case old != nil:
+			if old.Limit() != n.Limit() || old.Burst() != n.Burst() {
+				now := time.Now()
+				old.SetLimitAt(now, n.Limit())
+				old.SetBurstAt(now, n.Burst())
+			}
+		default:
+			tb.curr[i] = n
+			tb.waitCtx[i], tb.waitCancel[i] = context.WithCancel(context.Background())
+			tb.waitTurn[i] = make(chan struct{}, 1)
+		}
+	}
+}
+
 // Return true if limit is disabled
 //
 // Call with lock held
-func (bs *buckets) _isOff() bool { //nolint:unused // Don't include unused when running golangci-lint in case its on windows where this is not called
+//
+//nolint:unused // Don't include unused when running golangci-lint in case its on windows where this is not called
+func (bs *buckets) _isOff() bool {
 	for i := range bs {
 		if bs[i] != nil {
 			return false
@@ -144,10 +181,17 @@ func tokenBucketBurst(bandwidth fs.SizeSuffix) int {
 	return int(maxBurstSize)
 }
 
-// make a new empty token bucket with the bandwidth given
-func newEmptyTokenBucket(bandwidth fs.SizeSuffix) *rate.Limiter {
-	maxBurstSize := tokenBucketBurst(bandwidth)
-	// fs.Debugf(nil, "bandwidth=%v maxBurstSize=%v", bandwidth, maxBurstSize)
+// tokenBucketEdgeBurst calculates the burst size for edge transport rate limiters.
+// Scaling the burst size by 1/tokenBucketBurstScale provides smooth limiting at lower
+// bandwidths while keeping timer sleep intervals above operating system timer granularity at higher rates.
+func tokenBucketEdgeBurst(bandwidth fs.SizeSuffix) int {
+	maxBurstSize := max(bandwidth/tokenBucketBurstScale, 1)
+	maxBurstSize = min(maxBurstSize, fs.SizeSuffix(math.MaxInt))
+	return int(maxBurstSize)
+}
+
+// newEmptyTokenBucketWithBurst creates a new rate limiter with the given burst size and empties it
+func newEmptyTokenBucketWithBurst(bandwidth fs.SizeSuffix, maxBurstSize int) *rate.Limiter {
 	tb := rate.NewLimiter(rate.Limit(bandwidth), maxBurstSize)
 	if tb != nil {
 		// empty the bucket
@@ -159,15 +203,20 @@ func newEmptyTokenBucket(bandwidth fs.SizeSuffix) *rate.Limiter {
 	return tb
 }
 
+// make a new empty token bucket with the bandwidth given
+func newEmptyTokenBucket(bandwidth fs.SizeSuffix) *rate.Limiter {
+	return newEmptyTokenBucketWithBurst(bandwidth, tokenBucketBurst(bandwidth))
+}
+
 // make a new empty token bucket with the bandwidth(s) given
 func newTokenBucket(bandwidth fs.BwPair) (tbs buckets) {
 	bandwidthAccounting := fs.SizeSuffix(-1)
 	if bandwidth.Tx > 0 {
-		tbs[TokenBucketSlotTransportTx] = newEmptyTokenBucket(bandwidth.Tx)
+		tbs[TokenBucketSlotTransportTx] = newEmptyTokenBucketWithBurst(bandwidth.Tx, tokenBucketEdgeBurst(bandwidth.Tx))
 		bandwidthAccounting = bandwidth.Tx
 	}
 	if bandwidth.Rx > 0 {
-		tbs[TokenBucketSlotTransportRx] = newEmptyTokenBucket(bandwidth.Rx)
+		tbs[TokenBucketSlotTransportRx] = newEmptyTokenBucketWithBurst(bandwidth.Rx, tokenBucketEdgeBurst(bandwidth.Rx))
 		if bandwidth.Rx > bandwidthAccounting {
 			bandwidthAccounting = bandwidth.Rx
 		}
@@ -188,8 +237,10 @@ func (tb *tokenBucket) StartTokenBucket(ctx context.Context) {
 	tb.bwLimit = slices.Clone(ci.BwLimit)
 	tb.currLimit = tb.bwLimit.LimitAt(time.Now())
 	if tb.currLimit.Bandwidth.IsSet() {
-		tb.curr = newTokenBucket(tb.currLimit.Bandwidth)
+		tb._setBuckets(newTokenBucket(tb.currLimit.Bandwidth))
 		fs.Infof(nil, "Starting bandwidth limiter at %v Byte/s", &tb.currLimit.Bandwidth)
+	} else {
+		tb._setBuckets(buckets{})
 	}
 
 	// Start the SIGUSR2 signal handler to toggle bandwidth.
@@ -205,20 +256,101 @@ func (tb *tokenBucket) StartTokenTicker(_ context.Context) {
 	tb._startTicker()
 }
 
-// LimitBandwidth sleeps for the correct amount of time for the passage
-// of n bytes according to the current bandwidth limit
-func (tb *tokenBucket) LimitBandwidth(i TokenBucketSlot, n int) {
-	tb.mu.RLock()
-
-	// Limit the transfer speed if required
-	if tb.curr[i] != nil {
-		err := tb.curr[i].WaitN(context.Background(), n)
-		if err != nil {
-			fs.Errorf(nil, "Token bucket error: %v", err)
-		}
+// tokenBucketWaitStep returns the maximum number of bytes to wait for in a
+// single WaitN call: bounded by t.Burst() and paced to ~1/tokenBucketBurstScale
+// (~15.6ms) of the limiter rate so rate changes take effect promptly without
+// dropping below OS timer granularity.
+func tokenBucketWaitStep(t *rate.Limiter) int {
+	burst := t.Burst()
+	if burst <= 0 {
+		return 0
 	}
+	limit := t.Limit()
+	if limit <= 0 || limit == rate.Inf {
+		return burst
+	}
+	step := limit / tokenBucketBurstScale
+	if step < 1 {
+		return 1
+	}
+	if step >= rate.Limit(burst) {
+		return burst
+	}
+	return int(step)
+}
 
-	tb.mu.RUnlock()
+// LimitBandwidth waits for n bytes at the current bandwidth limit.
+// Only one step per slot can be reserved ahead of time. Queued callers
+// pick up any new rate before reserving their next step.
+func (tb *tokenBucket) LimitBandwidth(i TokenBucketSlot, n int) {
+	for n > 0 {
+		tb.mu.RLock()
+		turn, ctx := tb.waitTurn[i], tb.waitCtx[i]
+		tb.mu.RUnlock()
+		if turn == nil {
+			return
+		}
+		select {
+		case turn <- struct{}{}:
+		case <-ctx.Done():
+			continue
+		}
+
+		// Keep the burst check and reservation together, but drop the
+		// configuration lock before waiting for the reserved tokens.
+		tb.mu.RLock()
+		t := tb.curr[i]
+		if turn != tb.waitTurn[i] || t == nil {
+			tb.mu.RUnlock()
+			<-turn
+			continue
+		}
+		step := min(n, tokenBucketWaitStep(t))
+		if step <= 0 {
+			tb.mu.RUnlock()
+			<-turn
+			return
+		}
+		now := time.Now()
+		reservation := t.ReserveN(now, step)
+		tb.mu.RUnlock()
+		if !reservation.OK() {
+			<-turn
+			return
+		}
+		if delay := reservation.DelayFrom(now); delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				reservation.Cancel()
+				<-turn
+				continue
+			case <-timer.C:
+			}
+		}
+		<-turn
+		n -= step
+	}
+}
+
+// waitLimiter sleeps for the passage of n bytes using the limiter, chunking into burst-sized slices.
+func waitLimiter(t *rate.Limiter, n int) {
+	if t == nil {
+		return
+	}
+	for n > 0 {
+		burst := t.Burst()
+		if burst <= 0 {
+			return
+		}
+		toWait := min(n, burst)
+		if err := t.WaitN(context.Background(), toWait); err != nil {
+			fs.Errorf(nil, "Token bucket error: %v", err)
+			return
+		}
+		n -= toWait
+	}
 }
 
 // SetBwLimit sets the current bandwidth limit
@@ -226,10 +358,10 @@ func (tb *tokenBucket) SetBwLimit(bandwidth fs.BwPair) {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 	if bandwidth.IsSet() {
-		tb.curr = newTokenBucket(bandwidth)
+		tb._setBuckets(newTokenBucket(bandwidth))
 		fs.Logf(nil, "Bandwidth limit set to %v", bandwidth)
 	} else {
-		tb.curr._setOff()
+		tb._setBuckets(buckets{})
 		fs.Logf(nil, "Bandwidth limit reset to unlimited")
 	}
 }
