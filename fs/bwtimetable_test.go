@@ -23,6 +23,11 @@ func TestBwTimetableSet(t *testing.T) {
 		out  string
 	}{
 		{"", BwTimetable{}, true, ""},
+		{" ", BwTimetable{}, true, ""},
+		{"  ", BwTimetable{}, true, ""},
+		{"; ", BwTimetable{}, true, ""},
+		{" ;", BwTimetable{}, true, ""},
+		{";; ", BwTimetable{}, true, ""},
 		{"bad,bad", BwTimetable{}, true, ""},
 		{"bad bad", BwTimetable{}, true, ""},
 		{"bad", BwTimetable{}, true, ""},
