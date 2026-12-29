@@ -318,6 +318,22 @@ func TestCall(t *testing.T) {
 	assert.Equal(t, errFoo, err)
 }
 
+func TestCallNonPositiveRetries(t *testing.T) {
+	for _, retries := range []int{0, -2} {
+		p := New(RetriesOption(retries), CalculatorOption(NewDefault(MinSleep(1*time.Millisecond), MaxSleep(2*time.Millisecond))))
+		dp := &dummyPaced{retry: true}
+		err := p.Call(dp.fn)
+		assert.Equal(t, 1, dp.called)
+		assert.Equal(t, errFoo, err)
+	}
+	p := New(CalculatorOption(NewDefault(MinSleep(1*time.Millisecond), MaxSleep(2*time.Millisecond))))
+	p.SetRetries(0)
+	dp := &dummyPaced{retry: true}
+	err := p.Call(dp.fn)
+	assert.Equal(t, 1, dp.called)
+	assert.Equal(t, errFoo, err)
+}
+
 func TestCallParallel(t *testing.T) {
 	p := New(MaxConnectionsOption(3), RetriesOption(1), CalculatorOption(NewDefault(MinSleep(100*time.Microsecond), MaxSleep(1*time.Millisecond))))
 
