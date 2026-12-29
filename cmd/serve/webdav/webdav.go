@@ -678,17 +678,13 @@ type Handle struct {
 }
 
 // Close stops the PUT cancellation callback once the upload finishes.
-func (h Handle) Close() (err error) {
-	if h.stopCancel != nil {
-		defer func() {
-			// If cancellation closed the handle first, report the cause
-			// instead of the second close. Preserve any backend error.
-			if !h.stopCancel() && err == vfs.ECLOSED && h.ctx.Err() != nil {
-				err = h.ctx.Err()
-			}
-		}()
+func (h Handle) Close() error {
+	err := h.Handle.Close()
+	// Cancellation may already have closed the handle.
+	if h.stopCancel != nil && !h.stopCancel() && err == vfs.ECLOSED && h.ctx.Err() != nil {
+		return h.ctx.Err()
 	}
-	return h.Handle.Close()
+	return err
 }
 
 // Readdir reads directory entries from the handle
