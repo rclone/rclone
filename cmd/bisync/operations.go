@@ -22,6 +22,7 @@ import (
 	"github.com/rclone/rclone/fs/sync/trackrenames"
 	"github.com/rclone/rclone/lib/atexit"
 	"github.com/rclone/rclone/lib/terminal"
+	"golang.org/x/text/unicode/norm"
 )
 
 // ErrBisyncAborted signals that bisync is aborted and forces non-zero exit code
@@ -300,8 +301,9 @@ func (b *bisyncRun) runLocked(octx context.Context) (err error) {
 			fs.Log(nil, Color(terminal.YellowFg, "Listings not found. Reverting to prior backup as --recover is set. \n")+errTip)
 			if opt.CheckSync != CheckSyncFalse {
 				// Run CheckSync to ensure old listing is valid (garbage in, garbage out!)
+				// March has not run yet, so build the aliases from the backup listings first.
 				fs.Infof(nil, "Validating backup listings for Path1 %s vs Path2 %s", quotePath(path1), quotePath(path2))
-				if err = b.checkSync(b.listing1+"-old", b.listing2+"-old"); err != nil {
+				if err = b.checkSyncWithAliases(fctx, b.listing1+"-old", b.listing2+"-old"); err != nil {
 					b.critical = true
 					b.retryable = true
 					return err
@@ -497,7 +499,64 @@ func (b *bisyncRun) checkSync(listing1, listing2 string) error {
 	if err != nil {
 		return fmt.Errorf("cannot read prior listing of Path2: %w", err)
 	}
+	return b.checkSyncLists(files1, files2)
+}
 
+// checkSyncWithAliases validates listings that were created before march ran, so
+// the AliasMap has no entries for names that differ only by normalization or
+// case. It builds the aliases from the listings themselves, then validates them.
+func (b *bisyncRun) checkSyncWithAliases(ctx context.Context, listing1, listing2 string) error {
+	files1, err := b.loadListing(listing1)
+	if err != nil {
+		return fmt.Errorf("cannot read prior listing of Path1: %w", err)
+	}
+	files2, err := b.loadListing(listing2)
+	if err != nil {
+		return fmt.Errorf("cannot read prior listing of Path2: %w", err)
+	}
+	b.addListingAliases(ctx, files1, files2)
+	return b.checkSyncLists(files1, files2)
+}
+
+// addListingAliases adds entries to the AliasMap for names that match after the
+// enabled normalization (unicode and/or case). Names are matched one-to-one and
+// ambiguous groups are left alone, so a wrong alias is never chosen.
+func (b *bisyncRun) addListingAliases(ctx context.Context, files1, files2 *fileList) {
+	ci := fs.GetConfig(ctx)
+	caseInsensitive := ci.IgnoreCaseSync || b.fs1.Features().CaseInsensitive || b.fs2.Features().CaseInsensitive
+	if ci.NoUnicodeNormalization && !caseInsensitive {
+		return
+	}
+	transform := func(s string) string {
+		if !ci.NoUnicodeNormalization {
+			s = norm.NFC.String(s)
+		}
+		if caseInsensitive {
+			s = strings.ToLower(s)
+		}
+		return s
+	}
+	group := func(files *fileList) map[string][]string {
+		groups := make(map[string][]string, len(files.list))
+		for _, name := range files.list {
+			key := transform(name)
+			groups[key] = append(groups[key], name)
+		}
+		return groups
+	}
+	groups1, groups2 := group(files1), group(files2)
+	for key, names1 := range groups1 {
+		names2 := groups2[key]
+		if len(names1) != 1 || len(names2) != 1 || names1[0] == names2[0] {
+			continue
+		}
+		fs.Debugf(names1[0], "adding alias %s", names2[0])
+		b.aliases.Add(names1[0], names2[0])
+	}
+}
+
+// checkSyncLists validates two loaded listings
+func (b *bisyncRun) checkSyncLists(files1, files2 *fileList) error {
 	ok := true
 	for _, file := range files1.list {
 		if !files2.has(file) && !files2.has(b.aliases.Alias(file)) {
