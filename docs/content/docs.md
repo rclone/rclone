@@ -3555,7 +3555,8 @@ Write memory profile to a file. This can be analysed with `go tool pprof`.
 ### --dump DumpFlags
 
 The `--dump` flag takes a comma separated list of flags to dump info
-about.
+about. It enables debug logging (`-vv`) unless `filters` is the only
+flag specified.
 
 Note that some headers, such as `Accept-Encoding`, may not be correct
 as shown in the request, and the response may not show `Content-Encoding`
