@@ -14,10 +14,12 @@ import (
 	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/pool"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
-	multithreadChunkSize = 64 << 10
+	multithreadChunkSize    = 64 << 10
+	multithreadAbortTimeout = 30 * time.Second
 )
 
 // Return a boolean as to whether we should use multi thread copy for
@@ -64,9 +66,10 @@ type multiThreadCopyState struct {
 }
 
 // Copy a single chunk into place
-func (mc *multiThreadCopyState) copyChunk(ctx context.Context, chunk int, writer fs.ChunkWriter, start, end, size int64, rw *pool.RW) (err error) {
+func (mc *multiThreadCopyState) copyChunk(ctx context.Context, chunk int, writer fs.ChunkWriter, start, end, size int64) (err error) {
+	var rw *pool.RW
 	defer func() {
-		if !mc.noBuffering {
+		if rw != nil {
 			fs.CheckClose(rw, &err)
 		}
 		if err != nil {
@@ -74,7 +77,20 @@ func (mc *multiThreadCopyState) copyChunk(ctx context.Context, chunk int, writer
 		}
 	}()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	fs.DebugfCtx(ctx, mc.src, "multi-thread copy: chunk %d/%d (%d-%d) size %v starting", chunk+1, mc.numChunks, start, end, fs.SizeSuffix(size))
+
+	if !mc.noBuffering {
+		// Reserve the memory buffer before opening the source to bound peak buffer usage to concurrency
+		// and avoid holding remote connections while waiting for memory.
+		rw, err = multipart.NewRW().ReserveContext(ctx, size)
+		if err != nil {
+			return fmt.Errorf("multi-thread copy: failed to reserve buffer: %w", err)
+		}
+	}
 
 	rc, err := Open(ctx, mc.src, &fs.RangeOption{Start: start, End: end - 1})
 	if err != nil {
@@ -161,14 +177,26 @@ func multiThreadCopy(ctx context.Context, f fs.Fs, remote string, src fs.Object,
 
 	uploadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// Serialize Close and Abort. Exit cancels Close before waiting for its result.
+	finalize := semaphore.NewWeighted(1)
 	uploadedOK := false
 	defer atexit.OnError(&err, func() {
 		cancel()
-		if info.LeavePartsOnError || uploadedOK {
+		if info.LeavePartsOnError {
+			return
+		}
+		abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(ctx), multithreadAbortTimeout)
+		defer abortCancel()
+		if waitErr := finalize.Acquire(abortCtx, 1); waitErr != nil {
+			fs.DebugfCtx(ctx, src, "multi-thread copy: skipping abort while Close is still running: %v", waitErr)
+			return
+		}
+		defer finalize.Release(1)
+		if uploadedOK {
 			return
 		}
 		fs.DebugfCtx(ctx, src, "multi-thread copy: cancelling transfer on exit")
-		abortErr := chunkWriter.Abort(ctx)
+		abortErr := chunkWriter.Abort(abortCtx)
 		if abortErr != nil {
 			fs.DebugfCtx(ctx, src, "multi-thread copy: abort failed: %v", abortErr)
 		}
@@ -225,15 +253,8 @@ func multiThreadCopy(ctx context.Context, f fs.Fs, remote string, src fs.Object,
 		end := min(start+mc.partSize, mc.size)
 		size := end - start
 
-		// Reserve the memory first so we don't open the source and wait for memory buffers for ages
-		// This also avoids creating an excess of goroutines all waiting on memory.
-		var rw *pool.RW
-		if !mc.noBuffering {
-			rw = multipart.NewRW().Reserve(size)
-		}
-
 		g.Go(func() error {
-			return mc.copyChunk(gCtx, chunk, chunkWriter, start, end, size, rw)
+			return mc.copyChunk(gCtx, chunk, chunkWriter, start, end, size)
 		})
 	}
 
@@ -241,11 +262,15 @@ func multiThreadCopy(ctx context.Context, f fs.Fs, remote string, src fs.Object,
 	if err != nil {
 		return nil, err
 	}
-	err = chunkWriter.Close(ctx)
+	if err = finalize.Acquire(uploadCtx, 1); err != nil {
+		return nil, err
+	}
+	err = chunkWriter.Close(uploadCtx)
+	uploadedOK = err == nil
+	finalize.Release(1)
 	if err != nil {
 		return nil, fmt.Errorf("multi-thread copy: failed to close object after copy: %w", err)
 	}
-	uploadedOK = true // file is definitely uploaded OK so no need to abort
 
 	obj, err := f.NewObject(ctx, remote)
 	if err != nil {

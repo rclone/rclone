@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
@@ -12,11 +13,13 @@ import (
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/pool"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
 	// BufferSize is the default size of the pages used in the reader
-	BufferSize = pool.BufferSize
+	BufferSize   = pool.BufferSize
+	abortTimeout = 30 * time.Second
 )
 
 // NewRW gets a pool.RW using the global pool
@@ -47,13 +50,26 @@ func UploadMultipart(ctx context.Context, src fs.ObjectInfo, in io.Reader, opt U
 
 	uploadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// Serialize Close and Abort. Exit cancels Close before waiting for its result.
+	finalize := semaphore.NewWeighted(1)
+	uploadedOK := false
 	defer atexit.OnError(&err, func() {
 		cancel()
 		if info.LeavePartsOnError {
 			return
 		}
+		abortCtx, abortCancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+		defer abortCancel()
+		if waitErr := finalize.Acquire(abortCtx, 1); waitErr != nil {
+			fs.Debugf(src, "Skipping abort while Close is still running: %v", waitErr)
+			return
+		}
+		defer finalize.Release(1)
+		if uploadedOK {
+			return
+		}
 		fs.Debugf(src, "Cancelling multipart upload")
-		errCancel := chunkWriter.Abort(ctx)
+		errCancel := chunkWriter.Abort(abortCtx)
 		if errCancel != nil {
 			fs.Debugf(src, "Failed to cancel multipart upload: %v", errCancel)
 		}
@@ -71,9 +87,17 @@ func UploadMultipart(ctx context.Context, src fs.ObjectInfo, in io.Reader, opt U
 	in, acc := accounting.UnWrapAccounting(in)
 
 	for partNum := int64(0); !finished; partNum++ {
+		if gCtx.Err() != nil {
+			break
+		}
+
 		// Get a block of memory from the pool and token which limits concurrency.
 		tokens.Get()
-		rw := NewRW().Reserve(chunkSize)
+		rw, reserveErr := NewRW().ReserveContext(gCtx, chunkSize)
+		if reserveErr != nil {
+			tokens.Put()
+			break
+		}
 		if acc != nil {
 			rw.SetAccounting(acc.AccountRead)
 		}
@@ -102,6 +126,8 @@ func UploadMultipart(ctx context.Context, src fs.ObjectInfo, in io.Reader, opt U
 			finished = true
 		} else if err != nil {
 			free()
+			cancel()
+			_ = g.Wait()
 			return nil, fmt.Errorf("multipart upload: failed to read source: %w", err)
 		}
 
@@ -120,6 +146,9 @@ func UploadMultipart(ctx context.Context, src fs.ObjectInfo, in io.Reader, opt U
 	if err != nil {
 		return nil, err
 	}
+	if err = uploadCtx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Check the source supplied the number of bytes it declared before
 	// finalising, otherwise a truncated object would be created on the
@@ -128,7 +157,12 @@ func UploadMultipart(ctx context.Context, src fs.ObjectInfo, in io.Reader, opt U
 		return nil, fmt.Errorf("multipart upload: expected %d bytes in input, but got %d: %w", size, off, io.ErrUnexpectedEOF)
 	}
 
-	err = chunkWriter.Close(ctx)
+	if err = finalize.Acquire(uploadCtx, 1); err != nil {
+		return nil, err
+	}
+	err = chunkWriter.Close(uploadCtx)
+	uploadedOK = err == nil
+	finalize.Release(1)
 	if err != nil {
 		return nil, fmt.Errorf("multipart upload: failed to finalise: %w", err)
 	}

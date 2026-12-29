@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +18,8 @@ import (
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/rclone/rclone/fstest/mockobject"
+	"github.com/rclone/rclone/lib/atexit"
+	"github.com/rclone/rclone/lib/pool"
 	"github.com/rclone/rclone/lib/random"
 
 	"github.com/rclone/rclone/fs"
@@ -402,4 +407,315 @@ func TestMultithreadCopyWriterAtErrors(t *testing.T) {
 			})
 		}
 	}
+}
+
+type fakeMultithreadChunkWriter struct {
+	writeChunk func(ctx context.Context, chunkNumber int, reader io.ReadSeeker) (int64, error)
+	close      func(ctx context.Context) error
+	abort      func(ctx context.Context) error
+}
+
+func (w *fakeMultithreadChunkWriter) WriteChunk(ctx context.Context, chunkNumber int, reader io.ReadSeeker) (int64, error) {
+	if w.writeChunk != nil {
+		return w.writeChunk(ctx, chunkNumber, reader)
+	}
+	return 0, nil
+}
+
+func (w *fakeMultithreadChunkWriter) Close(ctx context.Context) error {
+	if w.close != nil {
+		return w.close(ctx)
+	}
+	return nil
+}
+
+func (w *fakeMultithreadChunkWriter) Abort(ctx context.Context) error {
+	if w.abort != nil {
+		return w.abort(ctx)
+	}
+	return nil
+}
+
+func TestMultithreadCopyAbortUsesUncanceledContext(t *testing.T) {
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.UserAgent = "test-mt-abort"
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	srcFs, err := mockfs.NewFs(ctx, "src", "", nil)
+	require.NoError(t, err)
+	dstFs, err := mockfs.NewFs(ctx, "dst", "", nil)
+	require.NoError(t, err)
+
+	content := make([]byte, 100)
+	src := mockobject.New("file.bin").WithContent(content, mockobject.SeekModeNone)
+	src.SetFs(srcFs)
+
+	started := make(chan struct{})
+	var once sync.Once
+	var abortCalled bool
+	var abortCtxErr error
+	var hasDeadline bool
+	var gotUA string
+
+	dstFs.Features().OpenChunkWriter = func(ctx context.Context, remote string, src fs.ObjectInfo, options ...fs.OpenOption) (info fs.ChunkWriterInfo, writer fs.ChunkWriter, err error) {
+		info = fs.ChunkWriterInfo{
+			ChunkSize:   50,
+			Concurrency: 2,
+		}
+		writer = &fakeMultithreadChunkWriter{
+			writeChunk: func(ctx context.Context, chunkNumber int, reader io.ReadSeeker) (int64, error) {
+				once.Do(func() { close(started) })
+				<-ctx.Done()
+				return 0, ctx.Err()
+			},
+			abort: func(ctx context.Context) error {
+				abortCalled = true
+				abortCtxErr = ctx.Err()
+				_, hasDeadline = ctx.Deadline()
+				gotUA = fs.GetConfig(ctx).UserAgent
+				return nil
+			},
+		}
+		return info, writer, nil
+	}
+
+	go func() {
+		<-started
+		cancel()
+	}()
+
+	accounting.GlobalStats().ResetCounters()
+	tr := accounting.GlobalStats().NewTransfer(src, nil)
+	defer func() { tr.Done(ctx, err) }()
+
+	_, err = multiThreadCopy(ctx, dstFs, src.Remote(), src, 2, tr)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, context.Canceled))
+	assert.True(t, abortCalled)
+	assert.NoError(t, abortCtxErr)
+	assert.True(t, hasDeadline)
+	assert.Equal(t, "test-mt-abort", gotUA)
+	assert.Equal(t, 0, pool.Global().InUse())
+}
+
+func TestMultithreadCopyPreCancelledContextAbortsWithoutClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srcFs, err := mockfs.NewFs(ctx, "src", "", nil)
+	require.NoError(t, err)
+	dstFs, err := mockfs.NewFs(ctx, "dst", "", nil)
+	require.NoError(t, err)
+
+	content := make([]byte, 100)
+	src := mockobject.New("file.bin").WithContent(content, mockobject.SeekModeNone)
+	src.SetFs(srcFs)
+
+	var closeCalled bool
+	var abortCalled bool
+	var abortCtxErr error
+
+	dstFs.Features().OpenChunkWriter = func(ctx context.Context, remote string, src fs.ObjectInfo, options ...fs.OpenOption) (info fs.ChunkWriterInfo, writer fs.ChunkWriter, err error) {
+		cancel()
+		info = fs.ChunkWriterInfo{
+			ChunkSize:   50,
+			Concurrency: 2,
+		}
+		writer = &fakeMultithreadChunkWriter{
+			close: func(ctx context.Context) error {
+				closeCalled = true
+				return nil
+			},
+			abort: func(ctx context.Context) error {
+				abortCalled = true
+				abortCtxErr = ctx.Err()
+				return nil
+			},
+		}
+		return info, writer, nil
+	}
+
+	accounting.GlobalStats().ResetCounters()
+	tr := accounting.GlobalStats().NewTransfer(src, nil)
+	defer func() { tr.Done(ctx, err) }()
+
+	_, err = multiThreadCopy(ctx, dstFs, src.Remote(), src, 2, tr)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, context.Canceled))
+	assert.False(t, closeCalled)
+	assert.True(t, abortCalled)
+	assert.NoError(t, abortCtxErr)
+}
+
+func TestMultithreadCopyPeakBufferUsageBoundedByConcurrency(t *testing.T) {
+	ctx := context.Background()
+
+	srcFs, err := mockfs.NewFs(ctx, "src", "", nil)
+	require.NoError(t, err)
+	dstFs, err := mockfs.NewFs(ctx, "dst", "", nil)
+	require.NoError(t, err)
+
+	content := make([]byte, 4*pool.BufferSize)
+	src := mockobject.New("file.bin").WithContent(content, mockobject.SeekModeNone)
+	src.SetFs(srcFs)
+
+	baseInUse := pool.Global().InUse()
+
+	var activeChunks atomic.Int32
+	var maxDelta atomic.Int32
+	bothInWriteChunk := make(chan struct{})
+	releaseWorkers := make(chan struct{})
+	var bothOnce sync.Once
+
+	dstFs.Features().OpenChunkWriter = func(ctx context.Context, remote string, src fs.ObjectInfo, options ...fs.OpenOption) (info fs.ChunkWriterInfo, writer fs.ChunkWriter, err error) {
+		info = fs.ChunkWriterInfo{
+			ChunkSize:   int64(pool.BufferSize),
+			Concurrency: 2,
+		}
+		writer = &fakeMultithreadChunkWriter{
+			writeChunk: func(ctx context.Context, chunkNumber int, reader io.ReadSeeker) (int64, error) {
+				current := activeChunks.Add(1)
+				if current == 2 {
+					bothOnce.Do(func() {
+						close(bothInWriteChunk)
+					})
+				}
+				<-releaseWorkers
+				activeChunks.Add(-1)
+				return int64(pool.BufferSize), nil
+			},
+			close: func(ctx context.Context) error {
+				dstFs.(*mockfs.Fs).AddObject(mockobject.New(remote).WithContent(content, mockobject.SeekModeNone))
+				return nil
+			},
+		}
+		return info, writer, nil
+	}
+
+	go func() {
+		<-bothInWriteChunk
+		// Wait 20ms to allow the main loop time to try to advance to chunk 3
+		time.Sleep(20 * time.Millisecond)
+		delta := pool.Global().InUse() - baseInUse
+		maxDelta.Store(int32(delta))
+		close(releaseWorkers)
+	}()
+
+	accounting.GlobalStats().ResetCounters()
+	tr := accounting.GlobalStats().NewTransfer(src, nil)
+	defer func() { tr.Done(ctx, err) }()
+
+	dst, err := multiThreadCopy(ctx, dstFs, src.Remote(), src, 2, tr)
+	require.NoError(t, err)
+	assert.NotNil(t, dst)
+	assert.LessOrEqual(t, int(maxDelta.Load()), 2)
+	assert.Equal(t, baseInUse, pool.Global().InUse())
+}
+
+func inShutdownChild(t *testing.T) bool {
+	if os.Getenv("RCLONE_TEST_SHUTDOWN_CHILD") == "1" {
+		return true
+	}
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), "RCLONE_TEST_SHUTDOWN_CHILD=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("shutdown check failed (%v)\n%s", err, output)
+	}
+	return false
+}
+
+func TestMultithreadCopyAbortDuringShutdown(t *testing.T) {
+	if !inShutdownChild(t) {
+		return
+	}
+
+	ctx := t.Context()
+	srcFs, err := mockfs.NewFs(ctx, "src", "", nil)
+	require.NoError(t, err)
+	dstFs, err := mockfs.NewFs(ctx, "dst", "", nil)
+	require.NoError(t, err)
+	content := make([]byte, 16)
+	src := mockobject.New("file.bin").WithContent(content, mockobject.SeekModeNone)
+	src.SetFs(srcFs)
+	var aborted, finalized atomic.Bool
+	dstFs.Features().OpenChunkWriter = func(ctx context.Context, remote string, src fs.ObjectInfo, options ...fs.OpenOption) (fs.ChunkWriterInfo, fs.ChunkWriter, error) {
+		writer := &fakeMultithreadChunkWriter{
+			writeChunk: func(context.Context, int, io.ReadSeeker) (int64, error) {
+				atexit.Run()
+				return int64(len(content)), nil
+			},
+			abort: func(context.Context) error {
+				aborted.Store(true)
+				return nil
+			},
+			close: func(context.Context) error {
+				finalized.Store(true)
+				dstFs.(*mockfs.Fs).AddObject(mockobject.New(remote).WithContent(content, mockobject.SeekModeNone))
+				return nil
+			},
+		}
+		return fs.ChunkWriterInfo{ChunkSize: int64(len(content)), Concurrency: 1}, writer, nil
+	}
+	tr := accounting.GlobalStats().NewTransfer(src, nil)
+	_, err = multiThreadCopy(ctx, dstFs, src.Remote(), src, 1, tr)
+	tr.Done(ctx, err)
+	require.True(t, aborted.Load())
+	assert.False(t, finalized.Load(), "an aborted upload must not be finalized")
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestMultithreadCopyShutdownDuringClose(t *testing.T) {
+	if !inShutdownChild(t) {
+		return
+	}
+
+	ctx := t.Context()
+	srcFs, err := mockfs.NewFs(ctx, "src", "", nil)
+	require.NoError(t, err)
+	dstFs, err := mockfs.NewFs(ctx, "dst", "", nil)
+	require.NoError(t, err)
+	content := make([]byte, 16)
+	src := mockobject.New("file.bin").WithContent(content, mockobject.SeekModeNone)
+	src.SetFs(srcFs)
+	var aborted atomic.Bool
+	exitDone := make(chan struct{})
+	dstFs.Features().OpenChunkWriter = func(ctx context.Context, remote string, src fs.ObjectInfo, options ...fs.OpenOption) (fs.ChunkWriterInfo, fs.ChunkWriter, error) {
+		writer := &fakeMultithreadChunkWriter{
+			writeChunk: func(context.Context, int, io.ReadSeeker) (int64, error) {
+				return int64(len(content)), nil
+			},
+			abort: func(context.Context) error {
+				aborted.Store(true)
+				return nil
+			},
+			close: func(ctx context.Context) error {
+				dstFs.(*mockfs.Fs).AddObject(mockobject.New(remote).WithContent(content, mockobject.SeekModeNone))
+				go func() {
+					atexit.Run()
+					close(exitDone)
+				}()
+				select {
+				case <-ctx.Done():
+				case <-time.After(2 * time.Second):
+					t.Error("close timed out waiting for context cancellation")
+				}
+				return nil
+			},
+		}
+		return fs.ChunkWriterInfo{ChunkSize: int64(len(content)), Concurrency: 1}, writer, nil
+	}
+	tr := accounting.GlobalStats().NewTransfer(src, nil)
+	dst, err := multiThreadCopy(ctx, dstFs, src.Remote(), src, 1, tr)
+	tr.Done(ctx, err)
+
+	select {
+	case <-exitDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for exit callback")
+	}
+
+	require.NoError(t, err)
+	assert.NotNil(t, dst)
+	assert.False(t, aborted.Load())
 }
