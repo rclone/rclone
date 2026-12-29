@@ -459,8 +459,17 @@ func putExpectedLength(r *http.Request) (int64, error) {
 	return int64(n), nil
 }
 
+func (w *WebDAV) supportsUploadSize(ctx context.Context) bool {
+	v, err := w.getVFS(ctx)
+	if err != nil {
+		return false
+	}
+	_, ok := v.Fs().(vfs.UploadSizeHinter)
+	return ok
+}
+
 func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
-	if r.Method == "PUT" {
+	if r.Method == "PUT" && w.supportsUploadSize(r.Context()) {
 		expected, err := putExpectedLength(r)
 		if err != nil {
 			http.Error(rw, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)

@@ -255,6 +255,12 @@ func (fh *WriteFileHandle) Close() error {
 	return fh.close()
 }
 
+// UploadSizeHinter lets a backend plan a streaming upload without changing
+// PutStream semantics. The size is a hint, not proof of a complete upload.
+type UploadSizeHinter interface {
+	WithUploadSizeHint(context.Context, string, int64) context.Context
+}
+
 // SetUploadSizeHint lets an opt-in backend budget a single streaming upload.
 // The context must remain a child of the upload context. Rcat and PutStream
 // retain their usual semantics, including reading to EOF and handling errors.
@@ -267,9 +273,7 @@ func (fh *WriteFileHandle) SetUploadSizeHint(size int64) {
 	if fh.opened || fh.closed {
 		return
 	}
-	if f, ok := fh.file.Fs().(interface {
-		WithUploadSizeHint(context.Context, string, int64) context.Context
-	}); ok {
+	if f, ok := fh.file.Fs().(UploadSizeHinter); ok {
 		fh.ctx = f.WithUploadSizeHint(fh.ctx, fh.remote, size)
 	}
 }
