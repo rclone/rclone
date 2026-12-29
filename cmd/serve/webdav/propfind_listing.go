@@ -31,6 +31,9 @@ func rememberPropfindNode(ctx context.Context, name string, node vfs.Node) {
 	if cache, ok := ctx.Value(propfindNodesKey{}).(*propfindNodes); ok {
 		cache.mu.Lock()
 		defer cache.mu.Unlock()
-		cache.nodes[path.Clean("/"+name)] = node
+		// A Depth: infinity traversal can cover the entire remote.
+		if len(cache.nodes) < 100_000 {
+			cache.nodes[path.Clean("/"+name)] = node
+		}
 	}
 }

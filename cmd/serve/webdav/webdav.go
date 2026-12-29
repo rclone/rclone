@@ -620,7 +620,9 @@ func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.F
 	if err != nil {
 		return nil, err
 	}
-	rememberPropfindNode(ctx, name, f.Node())
+	if flags == os.O_RDONLY && ctx.Value(propfindNodesKey{}) != nil {
+		rememberPropfindNode(ctx, name, f.Node())
+	}
 	return Handle{Handle: f, w: w, ctx: ctx}, nil
 }
 
