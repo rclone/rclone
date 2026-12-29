@@ -629,8 +629,9 @@ func (w *WebDAV) overlappingTrees(ctx context.Context, source, destination strin
 		return true
 	}
 	fold := v.Opt.CaseInsensitive || v.Fs().Features().CaseInsensitive
+	normalize := !fs.GetConfig(ctx).NoUnicodeNormalization
 	key := func(name string) string {
-		return operations.ToNormal(strings.TrimPrefix(path.Clean("/"+name), "/"), true, fold)
+		return operations.ToNormal(strings.TrimPrefix(path.Clean("/"+name), "/"), normalize, fold)
 	}
 	src, dst := key(source), key(destination)
 	return src == "" || dst == "" || strings.HasPrefix(src+"/", dst+"/") || strings.HasPrefix(dst+"/", src+"/")
