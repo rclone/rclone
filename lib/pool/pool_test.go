@@ -314,3 +314,39 @@ func TestPoolMaxBufferMemory(t *testing.T) {
 	assert.Equal(t, maxBufs, 4)
 	assert.Equal(t, bp.alloced, 2)
 }
+
+func TestPoolMaxBufferMemoryTooSmall(t *testing.T) {
+	ctx := context.Background()
+	ci := fs.GetConfig(ctx)
+	ci.MaxBufferMemory = 2 * 4096
+	defer func() {
+		ci.MaxBufferMemory = 0
+		totalMemory = nil
+	}()
+	totalMemoryInit = sync.Once{} // reset the sync.Once as it likely has been used
+	totalMemory = nil
+	bp := New(60*time.Second, 4096, 2, false)
+	assert.NotNil(t, totalMemory)
+
+	// Asking for more memory than the limit must not block forever
+	got := make(chan [][]byte, 1)
+	go func() {
+		got <- bp.GetN(3)
+	}()
+	select {
+	case bufs := <-got:
+		assert.Equal(t, 3, len(bufs))
+		assert.Equal(t, 3, bp.InUse())
+		bp.PutN(bufs)
+	case <-time.After(5 * time.Second):
+		t.Fatal("GetN of more than --max-buffer-memory blocked")
+	}
+	assert.Equal(t, 0, bp.InUse())
+
+	// The limit must be fully available again afterwards
+	bufs := bp.GetN(2)
+	assert.False(t, totalMemory.TryAcquire(1))
+	bp.PutN(bufs)
+	assert.True(t, totalMemory.TryAcquire(2*4096))
+	totalMemory.Release(2 * 4096)
+}

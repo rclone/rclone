@@ -51,6 +51,16 @@ type Pool struct {
 // count memory cached in the pool.
 var totalMemory *semaphore.Weighted
 
+// totalMemoryMax is the size of totalMemory.
+//
+// totalMemoryOver is the memory in use above totalMemoryMax by a
+// request which was bigger than totalMemoryMax.
+var (
+	totalMemoryMax    int64
+	totalMemoryOverMu sync.Mutex
+	totalMemoryOver   int64
+)
+
 // Make sure we initialise the totalMemory semaphore once
 var totalMemoryInit sync.Once
 
@@ -85,7 +95,8 @@ func New(flushTime time.Duration, bufferSize, poolSize int, useMmap bool) *Pool 
 
 		// Set max buffer memory limiter
 		if ci.MaxBufferMemory > 0 {
-			totalMemory = semaphore.NewWeighted(int64(ci.MaxBufferMemory))
+			totalMemoryMax = int64(ci.MaxBufferMemory)
+			totalMemory = semaphore.NewWeighted(totalMemoryMax)
 		}
 	})
 
@@ -209,7 +220,16 @@ func (bp *Pool) acquire(mem int64) error {
 		return nil
 	}
 	ctx := context.Background()
-	return totalMemory.Acquire(ctx, mem)
+	// Acquiring more than totalMemoryMax would block forever, so
+	// acquire all of it and note the excess.
+	over := max(mem-totalMemoryMax, 0)
+	err := totalMemory.Acquire(ctx, mem-over)
+	if err == nil && over > 0 {
+		totalMemoryOverMu.Lock()
+		totalMemoryOver += over
+		totalMemoryOverMu.Unlock()
+	}
+	return err
 }
 
 // release mem bytes of memory from the user
@@ -217,7 +237,12 @@ func (bp *Pool) release(mem int64) {
 	if totalMemory == nil {
 		return
 	}
-	totalMemory.Release(mem)
+	// The excess wasn't acquired so mustn't be released
+	totalMemoryOverMu.Lock()
+	over := min(mem, totalMemoryOver)
+	totalMemoryOver -= over
+	totalMemoryOverMu.Unlock()
+	totalMemory.Release(mem - over)
 }
 
 // Get a buffer from the pool or allocate one
