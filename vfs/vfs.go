@@ -263,8 +263,15 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	// Queue for buffering permission metadata writes. This is separate
 	// from the file content cache so it works regardless of cache mode.
 	if vfs.Opt.Permissions {
-		if !f.Features().PermissionsInMetadata {
-			fs.Logf(f, "This backend doesn't support permissions in metadata so chmod/chown won't persist - see --vfs-permissions")
+		// --vfs-permissions works through the backend metadata framework:
+		// the mode/uid/gid keys round-trip on any metadata-capable remote,
+		// but only backends which store those keys themselves (e.g. local
+		// as xattrs) interpret them. Warn so this isn't a silent no-op.
+		ft := f.Features()
+		if !ft.ReadMetadata || !ft.WriteMetadata {
+			fs.Logf(f, "--vfs-permissions is set but this remote doesn't support metadata so permissions won't be read or written - see --vfs-permissions")
+		} else if !metadataSupportsPermissions(f) {
+			fs.Logf(f, "--vfs-permissions is set but this remote doesn't store mode/uid/gid itself - permissions only appear if they arrived in the metadata (e.g. from a POSIX source)")
 		}
 		vfs.permWB = writeback.New(vfs.ctx, &vfs.Opt)
 		vfs.pendingPerm = make(map[string]fs.Metadata)
@@ -1064,6 +1071,25 @@ func (vfs *VFS) FlushPermissions() int {
 		return 0
 	}
 	return vfs.permWB.Flush()
+}
+
+// metadataSupportsPermissions reports whether the backend advertises that it
+// stores the mode, uid and gid keys itself, by checking its registered
+// metadata help. Backends which don't declare the keys (most cloud remotes)
+// still round-trip the keys if they arrived via the metadata framework, but
+// don't interpret them.
+func metadataSupportsPermissions(f fs.Fs) bool {
+	ri := fs.FindFromFs(f)
+	if ri == nil || ri.MetadataInfo == nil {
+		// Can't tell, so assume the keys may be present.
+		return true
+	}
+	for _, key := range []string{fs.MetadataKeyMode, fs.MetadataKeyUID, fs.MetadataKeyGID} {
+		if _, ok := ri.MetadataInfo.System[key]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // mkdir creates a new directory with the specified name and permission bits

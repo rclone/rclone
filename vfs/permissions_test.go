@@ -374,11 +374,11 @@ func TestVFSPermissionsFlushErrorNotImplemented(t *testing.T) {
 }
 
 // TestVFSPermissionsInMetadataIntegration checks the permission metadata
-// round-trips through an Fs which supports the PermissionsInMetadata feature.
+// round-trips through an Fs which supports the metadata framework.
 //
 // This is an integration test which runs on all the backends in the test
 // matrix so it must be prepared to run on backends with limited functionality
-// - backends without the feature are skipped.
+// - backends which can't do metadata are skipped.
 func TestVFSPermissionsInMetadataIntegration(t *testing.T) {
 	ctx, ci := fs.AddConfig(context.Background())
 	// --vfs-permissions implies --metadata, so enable it on this context too
@@ -388,8 +388,8 @@ func TestVFSPermissionsInMetadataIntegration(t *testing.T) {
 	opt := vfscommon.Opt
 	opt.Permissions = true
 	r, vfs := newTestVFSOpt(t, &opt)
-	if !r.Fremote.Features().PermissionsInMetadata {
-		t.Skip("backend doesn't support permissions in metadata")
+	if !r.Fremote.Features().ReadMetadata || !r.Fremote.Features().WriteMetadata {
+		t.Skip("backend doesn't support metadata")
 	}
 
 	// Write a file and read back the permission metadata it has (an

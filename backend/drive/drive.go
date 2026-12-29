@@ -1426,7 +1426,6 @@ func newFs(ctx context.Context, name, path string, m configmap.Mapper) (*Fs, err
 		UserMetadata:             true,
 		ReadDirMetadata:          true,
 		WriteDirMetadata:         true,
-		PermissionsInMetadata:    true,
 		WriteDirSetModTime:       true,
 		UserDirMetadata:          true,
 		DirModTimeUpdatesOnWrite: false, // FIXME need to check!

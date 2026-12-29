@@ -782,12 +782,11 @@ The metadata keys `mtime` and `content-type` will take precedence if
 supplied in the metadata over reading the `Content-Type` or
 modification time of the source object.
 
-When a backend supports storing and reading the `mode`, `uid` and
-`gid` keys in metadata (the `PermissionsInMetadata` feature) you can make
-`rclone mount` honor them with the `--vfs-permissions` flag. In that mode the
-file and directory permissions, uid and gid are read from the object
-metadata (falling back to the `--file-perms`, `--dir-perms`, `--uid`
-and `--gid` defaults when they are absent), and `chmod`/`chown` on the
+`rclone mount` will honor the `mode`, `uid` and `gid` keys in object
+metadata with the `--vfs-permissions` flag. In that mode the file and
+directory permissions, uid and gid are read from the object metadata
+(falling back to the `--file-perms`, `--dir-perms`, `--uid` and
+`--gid` defaults when they are absent), and `chmod`/`chown` on the
 mount write them back to the metadata. Permission changes are applied
 to the mount immediately and written back to the object metadata in
 the background once `--vfs-write-back` elapses, in the same way file
@@ -796,19 +795,22 @@ remote. Buffered changes can be flushed on demand with the
 `vfs/permissions-flush` rc command. The `mode` is not used to
 decide whether to transfer or compare objects during a sync.
 
-Note that rclone does not enforce the stored permissions for access
-checks on the mount itself - they are just reported to the kernel. If
-you want the kernel to enforce them then use `--default-permissions`
-as well.
-
-None of the main cloud backends currently support storing the `mode`,
-`uid` and `gid` keys in metadata. Backends which can do so include the
-local backend (which stores them as xattrs) and the drive backend
-(which stores them as custom properties). On other backends setting
-`--vfs-permissions` will leave the default permissions in place and
-`chmod`/`chown` will fail - check for a warning at startup. Directory
-permissions need the backend to support directory metadata, otherwise
-`chmod`/`chown` on a directory will return an error.
+The permission keys round-trip on any remote which supports metadata,
+but only backends which store those keys themselves interpret them -
+currently the local backend (as xattrs) and pixeldrain. On other
+metadata-capable remotes the keys only appear if they were provided in
+the metadata (e.g. by copying from a POSIX source), and on remotes
+with no metadata support at all `--vfs-permissions` leaves the default
+permissions in place and `chmod`/`chown` fail - rclone prints a
+warning at startup in both cases. Directory permissions need the
+backend to support directory metadata, otherwise `chmod`/`chown` on a
+directory will return an error. Note that rclone does not enforce the
+stored permissions for access checks on the mount itself - they are
+just reported to the kernel; use `--default-permissions` if you want
+the kernel to enforce them. The mode comes from remote metadata, which
+is not trusted, so it is applied as-is like the rest of `--metadata`.
+With the crypt backend the metadata passes through to the underlying
+remote unencrypted.
 
 The buffered permission changes are lost if rclone exits before the
 `--vfs-write-back` time has elapsed (for example a hard crash), so
