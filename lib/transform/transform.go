@@ -423,7 +423,11 @@ func AppyTimeGlobs(s string, t time.Time) string {
 }
 
 func mapper(s string, command string) (string, error) {
-	out, err := exec.Command(command, s).CombinedOutput()
+	cmd := exec.Command(command, s)
+	if err := fs.CheckExec(cmd); err != nil {
+		return s, fmt.Errorf("--name-transform command: %w", err)
+	}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		out = bytes.TrimSpace(out)
 		return s, fmt.Errorf("%s: error running command %q: %v", out, command+" "+s, err)

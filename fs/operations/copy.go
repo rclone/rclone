@@ -419,7 +419,7 @@ func Copy(ctx context.Context, f fs.Fs, dst fs.Object, remote string, src fs.Obj
 		src:         src,
 		ci:          ci,
 		tr:          tr,
-		maxTries:    ci.LowLevelRetries,
+		maxTries:    max(ci.LowLevelRetries, 1), // always try at least once
 		doUpdate:    dst != nil,
 	}
 	c.hashType, c.hashOption = CommonHash(ctx, f, src.Fs())

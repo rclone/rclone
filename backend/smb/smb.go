@@ -134,6 +134,7 @@ Supported formats:
   - DIR:/path/to/ccachedir – Use the primary file inside the specified directory.
   - /path/to/ccache        – Interpreted as a file path.`,
 			Advanced: true,
+			IsPath:   true,
 		}, {
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,

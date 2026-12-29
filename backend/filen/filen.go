@@ -61,6 +61,7 @@ You can download the Filen CLI from https://github.com/FilenCloudDienste/filen-c
 				IsPassword: true,
 				Sensitive:  true,
 				Advanced:   true,
+				Written:    true,
 			},
 			{
 				Name: "upload_concurrency",
