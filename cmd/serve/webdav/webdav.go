@@ -443,35 +443,28 @@ type transferInputKey struct{}
 
 type transferInput struct {
 	method string
-	input  *putBody
+	input  *transferBody
 }
 
 var errPutLength = errors.New("invalid or inconsistent upload length")
 
-// putBody tracks source completion separately from the VFS upload stream.
+// transferBody tracks source completion separately from the VFS upload stream.
 // x/net/webdav closes destinations even after PUT or COPY input failed.
-type putBody struct {
+type transferBody struct {
 	io.ReadCloser
 	expected, received int64
-	complete           bool
 	err                error
 }
 
-func (b *putBody) Read(p []byte) (int, error) {
+func (b *transferBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	b.received += int64(n)
-	if b.expected >= 0 {
-		if b.received > b.expected {
-			n, err = 0, errPutLength
-		} else if err == io.EOF && b.received < b.expected {
-			err = errPutLength
-		}
+	if b.expected >= 0 && b.received > b.expected {
+		n, err = 0, errPutLength
+	} else if err == io.EOF && b.received < b.expected {
+		err = errPutLength
 	}
-	if err == io.EOF {
-		b.complete = true
-	} else if err != nil {
-		b.err = err
-	}
+	b.err = err
 	return n, err
 }
 
@@ -480,7 +473,7 @@ func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		requestResult := &transferInput{method: r.Method}
 		r = r.WithContext(context.WithValue(r.Context(), transferInputKey{}, requestResult))
 		if r.Method == "PUT" {
-			requestResult.input = &putBody{ReadCloser: r.Body, expected: r.ContentLength}
+			requestResult.input = &transferBody{ReadCloser: r.Body, expected: r.ContentLength}
 			r.Body = requestResult.input
 		}
 	}
@@ -666,7 +659,7 @@ func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.F
 	if result.method == "COPY" && flags&(os.O_WRONLY|os.O_RDWR) == 0 {
 		// x/net/webdav opens each source before its destination.
 		if !f.Node().IsDir() {
-			result.input = &putBody{ReadCloser: f, expected: f.Node().Size()}
+			result.input = &transferBody{ReadCloser: f, expected: f.Node().Size()}
 			h.copyReader = result.input
 		}
 		return h, nil
@@ -722,8 +715,8 @@ type Handle struct {
 	vfs.Handle
 	w          *WebDAV
 	ctx        context.Context
-	copyReader *putBody
-	input      *putBody
+	copyReader *transferBody
+	input      *transferBody
 }
 
 // Read tracks COPY source failures for the corresponding destination handle.
@@ -738,10 +731,10 @@ func (h Handle) Read(p []byte) (int, error) {
 func (h Handle) Close() error {
 	if body := h.input; body != nil {
 		reason := body.err
-		if reason == nil {
+		switch reason {
+		case io.EOF:
 			reason = h.ctx.Err()
-		}
-		if reason == nil && !body.complete {
+		case nil:
 			reason = io.ErrUnexpectedEOF
 		}
 		if reason != nil {
