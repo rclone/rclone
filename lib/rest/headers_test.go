@@ -1,11 +1,14 @@
 package rest
 
 import (
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseSizeFromHeaders(t *testing.T) {
@@ -17,6 +20,12 @@ func TestParseSizeFromHeaders(t *testing.T) {
 	}, {
 		"42", "", 42,
 	}, {
+		"0", "", 0,
+	}, {
+		"-5", "", -1,
+	}, {
+		"-5", "bytes 0-1/42", -1,
+	}, {
 		"42", "invalid", -1,
 	}, {
 		"", "bytes 22-33/42", 42,
@@ -26,6 +35,12 @@ func TestParseSizeFromHeaders(t *testing.T) {
 		"12", "otherUnit 22-33/42", -1,
 	}, {
 		"12", "bytes 22-33/*", -1,
+	}, {
+		"", "bytes 0-1/-5", -1,
+	}, {
+		"2", "bytes 0-1/-5", -1,
+	}, {
+		"", "bytes */0", 0,
 	}, {
 		"0", "bytes */42", 42,
 	}}
@@ -147,7 +162,6 @@ func TestCheckContentRange(t *testing.T) {
 			status:        http.StatusPartialContent,
 			contentLength: 3,
 			options:       []fs.OpenOption{&fs.RangeOption{Start: 2, End: 4}},
-			wantErr:       true,
 		},
 		{
 			name:          "wrong unit",
@@ -232,4 +246,35 @@ func TestCheckContentRange(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckContentRangeMissingHeaderHTTPTest(t *testing.T) {
+	body := make([]byte, 100)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(ts.Close)
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set("Range", "bytes=0-99")
+
+	resp, err := ts.Client().Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+
+	assert.Equal(t, http.StatusPartialContent, resp.StatusCode)
+	assert.Empty(t, resp.Header.Get("Content-Range"))
+	assert.Equal(t, int64(100), resp.ContentLength)
+
+	err = CheckContentRange(resp, []fs.OpenOption{&fs.RangeOption{Start: 0, End: 99}}, -1)
+	assert.NoError(t, err)
+
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Len(t, got, 100)
 }

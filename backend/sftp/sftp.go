@@ -6,6 +6,7 @@ package sftp
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -96,8 +97,9 @@ This will generate the single line correctly:
 If specified, it will override the key_file parameter.`,
 			Sensitive: true,
 		}, {
-			Name: "key_file",
-			Help: "Path to PEM-encoded private key file.\n\nLeave blank or set key-use-agent to use ssh-agent." + env.ShellExpandHelp,
+			Name:   "key_file",
+			Help:   "Path to PEM-encoded private key file.\n\nLeave blank or set key-use-agent to use ssh-agent." + env.ShellExpandHelp,
+			IsPath: true,
 		}, {
 			Name: "key_file_pass",
 			Help: `The passphrase to decrypt the PEM-encoded private key file.
@@ -116,6 +118,7 @@ If specified will override pubkey_file.`,
 			Help: `Optional path to public key file.
 
 Set this if you have a signed certificate you want to use for authentication.` + env.ShellExpandHelp,
+			IsPath: true,
 		}, {
 			Name: "known_hosts_file",
 			Help: `Optional path to known_hosts file.
@@ -126,6 +129,7 @@ Set this value to enable server host key validation. Set to ` + "`none`" + ` to 
 				Value: "~/.ssh/known_hosts",
 				Help:  "Use OpenSSH's known_hosts file.",
 			}},
+			IsPath: true,
 		}, {
 			Name:    "pin_host_key",
 			Default: false,
@@ -169,6 +173,7 @@ value directly.
 
 At most ` + strconv.Itoa(maxHostKeys) + ` entries may be pinned.`,
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name: "key_use_agent",
 			Help: `When set forces the usage of the ssh-agent.
@@ -250,7 +255,7 @@ E.g. the second example above should be rewritten as:
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,
 			Advanced: true,
-			Default:  encoder.Display,
+			Default:  encoder.Base,
 		}, {
 			Name:     "set_modtime",
 			Default:  true,
@@ -276,6 +281,7 @@ E.g. the second example above should be rewritten as:
 					Help:  "Windows Command Prompt",
 				},
 			},
+			Written: true,
 		}, {
 			Name:     "hashes",
 			Help:     `Comma separated list of supported checksum types.`,
@@ -286,36 +292,43 @@ E.g. the second example above should be rewritten as:
 			Default:  "",
 			Help:     "The command used to read MD5 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "sha1sum_command",
 			Default:  "",
 			Help:     "The command used to read SHA-1 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "crc32sum_command",
 			Default:  "",
 			Help:     "The command used to read CRC-32 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "sha256sum_command",
 			Default:  "",
 			Help:     "The command used to read SHA-256 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "blake3sum_command",
 			Default:  "",
 			Help:     "The command used to read BLAKE3 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "xxh3sum_command",
 			Default:  "",
 			Help:     "The command used to read XXH3 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     "xxh128sum_command",
 			Default:  "",
 			Help:     "The command used to read XXH128 hashes.\n\nLeave blank for autodetect.",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:    "skip_links",
 			Default: false,
@@ -583,6 +596,7 @@ An example setting might be:
 Note that when using an external ssh binary rclone makes a new ssh
 connection for every hash it calculates.
 `,
+			Exec: true,
 		}, {
 			Name:    "socks_proxy",
 			Default: "",
@@ -693,6 +707,7 @@ type Fs struct {
 	absRoot      string
 	shellRoot    string
 	shellType    string
+	address      string
 	opt          Options          // parsed options
 	ci           *fs.ConfigInfo   // global config
 	m            configmap.Mapper // config
@@ -827,7 +842,7 @@ func (f *Fs) sftpConnection(ctx context.Context) (c *conn, err error) {
 			configCopy.HostKeyCallback = f.hostKeyCallback(&pending)
 			sshConfig = &configCopy
 		}
-		c.sshClient, err = f.newSSHClientInternal(ctx, "tcp", f.opt.Host+":"+f.opt.Port, sshConfig)
+		c.sshClient, err = f.newSSHClientInternal(ctx, "tcp", f.address, sshConfig)
 		if err == nil && pending != nil {
 			// ssh.NewClientConn only returns success once the server is
 			// authenticated, so the stashed key is safe to persist.
@@ -1113,6 +1128,52 @@ func pinnedHostKeyAlgorithms(keys map[string][][]byte) []string {
 	return algos
 }
 
+// knownHostsKeyAlgorithms returns host-key algorithms for the known keys at address.
+func knownHostsKeyAlgorithms(callback ssh.HostKeyCallback, address string) []string {
+	// The probe relies on knownhosts matching by address alone; remote is an empty TCPAddr.
+	key, _ := ssh.NewPublicKey(make(ed25519.PublicKey, ed25519.PublicKeySize))
+	err := callback(address, &net.TCPAddr{}, key)
+	var keyErr *knownhosts.KeyError
+	if !errors.As(err, &keyErr) || len(keyErr.Want) == 0 {
+		return nil
+	}
+	keys := make(map[string][][]byte)
+	for _, knownKey := range keyErr.Want {
+		keys[knownKey.Key.Type()] = nil
+	}
+	supported := ssh.SupportedAlgorithms().HostKeys
+	algos := make([]string, 0, len(supported)+len(keys)+2)
+	seen := make(map[string]struct{}, len(supported)+len(keys)+2)
+	appendUnique := func(algo string) {
+		if _, ok := seen[algo]; ok {
+			return
+		}
+		seen[algo] = struct{}{}
+		algos = append(algos, algo)
+	}
+	// A trusted certificate authority can sign host keys of any type.
+	for _, algo := range supported {
+		if strings.Contains(algo, "-cert-") {
+			appendUnique(algo)
+		}
+	}
+	for _, algo := range pinnedHostKeyAlgorithms(keys) {
+		appendUnique(algo)
+	}
+	for _, algo := range supported {
+		appendUnique(algo)
+	}
+	return algos
+}
+
+// sshAddress returns a host:port address, accepting both bracketed and unbracketed IPv6 hosts.
+func sshAddress(host, port string) string {
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, port)
+}
+
 // formatPinnedFingerprints returns a comma-separated list of SHA256
 // fingerprints for the supplied marshalled public keys, suitable for
 // inclusion in user-facing error messages.
@@ -1274,6 +1335,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if err != nil {
 		return nil, err
 	}
+	// Over the rc there is no terminal to ask for the password on, so
+	// only refuse if there is no other way of logging in
+	if opt.AskPassword && opt.Pass == "" && opt.KeyFile == "" && opt.KeyPem == "" && !opt.KeyUseAgent && len(opt.SSH) == 0 && fs.IsRCRequest(ctx) {
+		return nil, errors.New("ask_password can't be used over the rc as there is no terminal to ask on: set the password in the config instead")
+	}
 	if len(opt.SSH) != 0 && ((opt.User != currentUser && opt.User != "") || opt.Host != "" || (opt.Port != "22" && opt.Port != "")) {
 		fs.Logf(name, "--sftp-ssh is in use - ignoring user/host/port from config - set in the parameters to --sftp-ssh (remove them from the config to silence this warning)")
 	}
@@ -1285,6 +1351,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if opt.Port == "" {
 		opt.Port = "22"
 	}
+	f.address = sshAddress(opt.Host, opt.Port)
 
 	// Set up sshConfig here from opt
 	// **NB** everything else should be setup in NewFsWithConnection
@@ -1344,6 +1411,9 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			return nil, fmt.Errorf("couldn't parse known_hosts_file: %w", err)
 		}
 		sshConfig.HostKeyCallback = hostcallback
+		if len(opt.HostKeyAlgorithms) == 0 {
+			sshConfig.HostKeyAlgorithms = knownHostsKeyAlgorithms(hostcallback, f.address)
+		}
 		if opt.PinHostKey || len(opt.HostKeys) > 0 {
 			fs.Logf(name, "known_hosts_file is set; ignoring pin_host_key and host_keys")
 		}
@@ -1537,7 +1607,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 
 	// Config for password if none was defined and we're allowed to
 	// We don't ask now; we ask if the ssh connection succeeds
-	if opt.Pass == "" && opt.AskPassword {
+	if opt.Pass == "" && opt.AskPassword && !fs.IsRCRequest(ctx) {
 		sshConfig.Auth = append(sshConfig.Auth,
 			ssh.PasswordCallback(f.getPass),
 			ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
@@ -1583,6 +1653,9 @@ func NewFsWithConnection(ctx context.Context, f *Fs, name string, root string, m
 	// Populate the Filesystem Object
 	f.name = name
 	f.opt = *opt
+	if f.address == "" {
+		f.address = sshAddress(opt.Host, opt.Port)
+	}
 	f.root = root
 	f.absRoot = f.opt.Enc.FromStandardPath(root)
 	f.shellRoot = f.absRoot
@@ -1883,8 +1956,7 @@ func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 // mkParentDir makes the parent of remote if necessary and any
 // directories above that
 func (f *Fs) mkParentDir(ctx context.Context, remote string) error {
-	parent := path.Dir(remote)
-	return f.mkdir(ctx, f.remotePath(parent))
+	return f.mkdir(ctx, path.Dir(f.remotePath(remote)))
 }
 
 // mkdir makes the directory and parents using native paths
@@ -2082,7 +2154,7 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 }
 
 // run runds cmd on the remote end returning standard output
-func (f *Fs) run(ctx context.Context, cmd string) ([]byte, error) {
+func (f *Fs) run(ctx context.Context, cmd string) (out []byte, err error) {
 	f.addSession() // Show session in use
 	defer f.removeSession()
 
@@ -2090,7 +2162,9 @@ func (f *Fs) run(ctx context.Context, cmd string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("run: get SFTP connection: %w", err)
 	}
-	defer f.putSftpConnection(&c, err)
+	defer func() {
+		f.putSftpConnection(&c, err)
+	}()
 
 	// Send keepalives while the connection is open
 	defer close(c.sendKeepAlives(keepAliveInterval))
@@ -2459,7 +2533,14 @@ func (o *Object) Hash(ctx context.Context, r hash.Type) (string, error) {
 		return "", hash.ErrUnsupported
 	}
 
-	shellPathArg, err := o.fs.quoteOrEscapeShellPath(o.shellPath())
+	shellPath := o.shellPath()
+	// Some restricted shells, such as rsync.net's, end the command at a
+	// newline even when it is quoted, which would hash a different file.
+	if o.fs.shellType == "unix" && strings.Contains(shellPath, "\n") {
+		fs.Debugf(o, "Can't calculate %v hash of a name containing a newline", r)
+		return "", nil
+	}
+	shellPathArg, err := o.fs.quoteOrEscapeShellPath(shellPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to calculate %v hash: %w", r, err)
 	}
@@ -2546,6 +2627,10 @@ func (f *Fs) remoteShellPath(remote string) string {
 		shellPath := path.Join(f.opt.PathOverride, encodedRemote)
 		if f.opt.PathOverride[0] == '@' {
 			shellPath = path.Join(strings.TrimPrefix(f.opt.PathOverride, "@"), f.absRoot, encodedRemote)
+		}
+		// A relative path starting with "-" would be parsed as an option by the hash command
+		if strings.HasPrefix(shellPath, "-") {
+			shellPath = "./" + shellPath
 		}
 		fs.Debugf(f, "Shell path redirected to %q with option path_override", shellPath)
 		return shellPath
@@ -2832,6 +2917,8 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	}
 	_, err = file.ReadFrom(&sizeReader{Reader: in, size: src.Size()})
 	if err != nil {
+		// Close the handle otherwise the server keeps the removed file's space allocated
+		_ = file.Close()
 		o.fs.putSftpConnection(&c, err)
 		remove()
 		return fmt.Errorf("Update ReadFrom failed: %w", err)

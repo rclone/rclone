@@ -347,7 +347,7 @@ func (m *March) matchListings(srcChan, dstChan <-chan fs.DirEntry, dstCancel fun
 		}
 		if src != nil && srcPrev != nil {
 			if srcName == srcPrevName && fs.DirEntryType(srcPrev) == fs.DirEntryType(src) {
-				fs.Logf(src, "Duplicate %s found in source - ignoring", fs.DirEntryType(src))
+				fs.LogfCtx(m.Ctx, src, "Duplicate %s found in source - ignoring", fs.DirEntryType(src))
 				srcDone() // skip the src and retry the dst
 				continue
 			} else if srcName < srcPrevName {
@@ -357,7 +357,7 @@ func (m *March) matchListings(srcChan, dstChan <-chan fs.DirEntry, dstCancel fun
 		}
 		if dst != nil && dstPrev != nil {
 			if dstName == dstPrevName && fs.DirEntryType(dst) == fs.DirEntryType(dstPrev) {
-				fs.Logf(dst, "Duplicate %s found in destination - ignoring", fs.DirEntryType(dst))
+				fs.LogfCtx(m.Ctx, dst, "Duplicate %s found in destination - ignoring", fs.DirEntryType(dst))
 				dstDone() // skip the dst and retry the src
 				continue
 			} else if dstName < dstPrevName {
@@ -408,6 +408,7 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		wg                     sync.WaitGroup
 		ci                     = fs.GetConfig(m.Ctx)
 		dstCtx, dstCancel      = context.WithCancel(m.Ctx)
+		srcFailed              = make(chan struct{}) // closed if the src directory couldn't be listed
 	)
 	defer dstCancel()
 
@@ -421,6 +422,9 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 				}
 				return nil
 			})
+			if srcListErr != nil {
+				close(srcFailed)
+			}
 			close(srcChan)
 		})
 	} else {
@@ -535,6 +539,13 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 			})
 		}
 	}, func(dst fs.DirEntry) {
+		select {
+		case <-srcFailed:
+			// It isn't known what is in the src directory, so it
+			// isn't known that this is missing from it
+			return
+		default:
+		}
 		recurse := m.Callback.DstOnly(dst)
 		if recurse && job.dstDepth > 0 {
 			jobs = append(jobs, listDirJob{
@@ -563,9 +574,9 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 	wg.Wait()
 	if srcListErr != nil {
 		if job.srcRemote != "" {
-			fs.Errorf(job.srcRemote, "error reading source directory: %v", srcListErr)
+			fs.ErrorfCtx(m.Ctx, job.srcRemote, "error reading source directory: %v", srcListErr)
 		} else {
-			fs.Errorf(m.Fsrc, "error reading source root directory: %v", srcListErr)
+			fs.ErrorfCtx(m.Ctx, m.Fsrc, "error reading source root directory: %v", srcListErr)
 		}
 		srcListErr = fs.CountError(m.Ctx, srcListErr)
 		return nil, srcListErr
@@ -576,9 +587,9 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		// Copy the stuff anyway
 	} else if dstListErr != nil {
 		if job.dstRemote != "" {
-			fs.Errorf(job.dstRemote, "error reading destination directory: %v", dstListErr)
+			fs.ErrorfCtx(m.Ctx, job.dstRemote, "error reading destination directory: %v", dstListErr)
 		} else {
-			fs.Errorf(m.Fdst, "error reading destination root directory: %v", dstListErr)
+			fs.ErrorfCtx(m.Ctx, m.Fdst, "error reading destination root directory: %v", dstListErr)
 		}
 		dstListErr = fs.CountError(m.Ctx, dstListErr)
 		return nil, dstListErr

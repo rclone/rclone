@@ -110,6 +110,10 @@ func CheckContentRange(resp *http.Response, options []fs.OpenOption, size int64)
 	}
 
 	responseRange := resp.Header.Get("Content-Range")
+	if responseRange == "" {
+		fs.Debugf(nil, "No Content-Range in response to range request %q - not checking range", requestRange)
+		return nil
+	}
 	got, err := ParseContentRange(responseRange)
 	if err != nil {
 		return fmt.Errorf("invalid Content-Range %q: %w", responseRange, err)
@@ -165,7 +169,7 @@ func ParseSizeFromHeaders(headers http.Header) (size int64) {
 	var contentLength = headers.Get("Content-Length")
 	if len(contentLength) != 0 {
 		var err error
-		if size, err = strconv.ParseInt(contentLength, 10, 64); err != nil {
+		if size, err = strconv.ParseInt(contentLength, 10, 64); err != nil || size < 0 {
 			return -1
 		}
 	}
@@ -183,7 +187,7 @@ func ParseSizeFromHeaders(headers http.Header) (size int64) {
 		return -1
 	}
 	ret, err := strconv.ParseInt(contentRange[slash+1:], 10, 64)
-	if err != nil {
+	if err != nil || ret < 0 {
 		return -1
 	}
 	return ret

@@ -13,6 +13,7 @@ import (
 
 	"github.com/rclone/rclone/backend/mailru/mrhash"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/rest"
@@ -62,4 +63,11 @@ func TestUploadRetry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, wantHash, gotHash)
 	assert.Equal(t, int32(2), attempts.Load(), "expected exactly one failed attempt and one retry")
+}
+
+// A password which isn't obscured gives an error rather than ending
+// the process
+func TestNewFsBadPassword(t *testing.T) {
+	_, err := NewFs(context.Background(), "test", "", configmap.Simple{"user": "user", "pass": "not obscured"})
+	assert.ErrorContains(t, err, "pass")
 }

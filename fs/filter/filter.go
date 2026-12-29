@@ -40,16 +40,19 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read list of source-file names from file (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "files_from_raw",
 	Default: []string{},
 	Help:    "Read list of source-file names from file without any processing of lines (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "files_from0",
 	Default: []string{},
 	Help:    "Read list of source-file names from file using NUL as separator (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "min_age",
 	Default: fs.DurationOff,
@@ -91,6 +94,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read file filtering patterns from a file (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "exclude",
 	Default: []string{},
@@ -101,6 +105,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read file exclude patterns from file (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "include",
 	Default: []string{},
@@ -111,6 +116,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read file include patterns from file (use - to read from stdin)",
 	Groups:  "Filter",
+	IsPath:  true,
 }, {
 	Name:    "metadata_filter",
 	Default: []string{},
@@ -121,6 +127,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read metadata filtering patterns from a file (use - to read from stdin)",
 	Groups:  "Filter,Metadata",
+	IsPath:  true,
 }, {
 	Name:    "metadata_exclude",
 	Default: []string{},
@@ -131,6 +138,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read metadata exclude patterns from file (use - to read from stdin)",
 	Groups:  "Filter,Metadata",
+	IsPath:  true,
 }, {
 	Name:    "metadata_include",
 	Default: []string{},
@@ -141,6 +149,7 @@ var OptionsInfo = fs.Options{{
 	Default: []string{},
 	Help:    "Read metadata include patterns from file (use - to read from stdin)",
 	Groups:  "Filter,Metadata",
+	IsPath:  true,
 }}
 
 // Options configures the filter
@@ -583,7 +592,7 @@ func (f *Filter) IncludeObject(ctx context.Context, o fs.Object) bool {
 		var err error
 		metadata, err = fs.GetMetadata(ctx, o)
 		if err != nil {
-			fs.Errorf(o, "Failed to read metadata: %v", err)
+			fs.ErrorfCtx(ctx, o, "Failed to read metadata: %v", err)
 			metadata = nil
 		}
 
@@ -653,7 +662,7 @@ func (f *Filter) MakeListR(ctx context.Context, NewObject func(ctx context.Conte
 						// Count and log the error but carry on so that one
 						// unreadable file (e.g. permission denied) doesn't stop
 						// the other --files-from files being processed.
-						fs.Errorf(remote, "--files-from failed to read file: %v", err)
+						fs.ErrorfCtx(ctx, remote, "--files-from failed to read file: %v", err)
 						_ = fs.CountError(gCtx, err)
 					} else {
 						err = callback(entries)
@@ -724,13 +733,15 @@ func CopyConfig(dstCtx, srcCtx context.Context) context.Context {
 	return context.WithValue(dstCtx, configContextKey, c)
 }
 
-// AddConfig returns a mutable config structure based on a shallow
-// copy of that found in ctx and returns a new context with that added
-// to it.
+// AddConfig returns a mutable copy of the config in ctx with independent
+// rule sets and a new context containing it. Other fields are shallow-copied.
 func AddConfig(ctx context.Context) (context.Context, *Filter) {
 	c := GetConfig(ctx)
 	cCopy := new(Filter)
 	*cCopy = *c
+	cCopy.fileRules = c.fileRules.clone()
+	cCopy.dirRules = c.dirRules.clone()
+	cCopy.metaRules = c.metaRules.clone()
 	newCtx := context.WithValue(ctx, configContextKey, cCopy)
 	return newCtx, cCopy
 }

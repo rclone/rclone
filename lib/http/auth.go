@@ -25,9 +25,11 @@ username provided in the configured header with ` + "`--user-from-header`" + `  
 Ensure the proxy is trusted and headers cannot be spoofed, as misconfiguration
 may lead to unauthorized access.
 
-If either of the above authentication methods is not configured and client
-certificates are required by the ` + "`--client-ca`" + ` flag passed to the server, the
-client certificate common name will be considered as the username.
+If none of the above authentication methods are configured and client
+certificates are required by the ` + "`--{{ .Prefix }}client-ca`" + ` flag passed to the server, the
+client certificate common name will be considered as the username. Only the
+client's own certificate is used for this and it is refused if it has no common
+name.
 
 Use ` + "`--{{ .Prefix }}htpasswd /path/to/htpasswd`" + ` to provide an htpasswd file.  This is
 in standard apache format and supports MD5, SHA1 and BCrypt for basic
@@ -41,7 +43,19 @@ htpasswd -B htpasswd user
 htpasswd -B htpasswd anotherUser
 ` + "```" + `
 
+Use the same hash format and cost for every entry in the file. If the
+entries differ, the time taken to reject a wrong password can reveal
+which usernames exist.
+
 The password file can be updated while rclone is running.
+
+When authentication is enabled every request must be authenticated,
+including HTTP OPTIONS requests, as the answer to an OPTIONS request can
+reveal whether a path exists. Health checks or monitoring which use
+unauthenticated OPTIONS requests will need to send credentials. The
+exception is browser CORS preflight requests when ` + "`--{{ .Prefix }}allow-origin`" + `
+is set, which are answered without authentication as browsers never send
+credentials with them.
 
 Use ` + "`--{{ .Prefix }}realm`" + ` to set the authentication realm.
 
@@ -80,6 +94,7 @@ var AuthConfigInfo = fs.Options{{
 	Name:    "htpasswd",
 	Default: "",
 	Help:    "A htpasswd file - if not provided no authentication is done",
+	IsPath:  true,
 }, {
 	Name:    "realm",
 	Default: "",
@@ -89,9 +104,10 @@ var AuthConfigInfo = fs.Options{{
 	Default: "",
 	Help:    "User name for authentication",
 }, {
-	Name:    "pass",
-	Default: "",
-	Help:    "Password for authentication",
+	Name:      "pass",
+	Default:   "",
+	Help:      "Password for authentication",
+	Sensitive: true,
 }, {
 	Name:    "salt",
 	Default: "dlPL2MqE",

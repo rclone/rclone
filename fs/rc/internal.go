@@ -4,6 +4,7 @@ package rc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -87,7 +88,7 @@ func init() {
 	Add(Call{
 		Path:  "rc/fatal",
 		Fn:    rcFatal,
-		Title: "This returns an fatal error",
+		Title: "This returns a fatal error",
 		Help: `
 This returns an error with the input as part of its error string.
 Useful for testing error handling.`,
@@ -305,15 +306,14 @@ func init() {
 
 // Terminates app
 func rcQuit(ctx context.Context, in Params) (out Params, err error) {
-	code, err := in.GetInt64("exitCode")
+	exitCode, err := in.GetInt("exitCode")
 
 	if IsErrParamInvalid(err) {
 		return nil, err
 	}
 	if IsErrParamNotFound(err) {
-		code = 0
+		exitCode = 0
 	}
-	exitCode := int(code)
 
 	go func(exitCode int) {
 		time.Sleep(time.Millisecond * 1500)
@@ -353,11 +353,11 @@ Results:
 }
 
 func rcSetMutexProfileFraction(ctx context.Context, in Params) (out Params, err error) {
-	rate, err := in.GetInt64("rate")
+	rate, err := in.GetInt("rate")
 	if err != nil {
 		return nil, err
 	}
-	previousRate := runtime.SetMutexProfileFraction(int(rate))
+	previousRate := runtime.SetMutexProfileFraction(rate)
 	out = make(Params)
 	out["previousRate"] = previousRate
 	return out, nil
@@ -388,11 +388,11 @@ Parameters:
 }
 
 func rcSetBlockProfileRate(ctx context.Context, in Params) (out Params, err error) {
-	rate, err := in.GetInt64("rate")
+	rate, err := in.GetInt("rate")
 	if err != nil {
 		return nil, err
 	}
-	runtime.SetBlockProfileRate(int(rate))
+	runtime.SetBlockProfileRate(rate)
 	return nil, nil
 }
 
@@ -471,11 +471,11 @@ Parameters:
 }
 
 func rcSetGCPercent(ctx context.Context, in Params) (out Params, err error) {
-	gcPercent, err := in.GetInt64("gc-percent")
+	gcPercent, err := in.GetInt("gc-percent")
 	if err != nil {
 		return nil, err
 	}
-	oldGCPercent := debug.SetGCPercent(int(gcPercent))
+	oldGCPercent := debug.SetGCPercent(gcPercent)
 	out = Params{
 		"existing-gc-percent": oldGCPercent,
 	}
@@ -489,7 +489,11 @@ func init() {
 		NeedsRequest:  true,
 		NeedsResponse: true,
 		Title:         "Run a rclone terminal command over rc.",
-		Help: `This takes the following parameters:
+		Help: `This is only available if rclone was started with --rc-enable-command.
+It runs rclone with any command and flags, so lets the caller do anything
+rclone can do as the user running it.
+
+This takes the following parameters:
 
 - command - a string with the command name.
 - arg - a list of arguments for the backend command.
@@ -532,6 +536,9 @@ OR
 
 // rcRunCommand runs an rclone command with the given args and flags
 func rcRunCommand(ctx context.Context, in Params) (out Params, err error) {
+	if !Opt.EnableCommand {
+		return nil, errors.New("core/command is disabled: start rclone with --rc-enable-command to enable it")
+	}
 	command, err := in.GetString("command")
 	if err != nil {
 		command = ""
@@ -586,6 +593,9 @@ func rcRunCommand(ctx context.Context, in Params) (out Params, err error) {
 	}
 
 	cmd := exec.CommandContext(ctx, ex, allArgs...)
+	if err := fs.CheckExec(cmd); err != nil {
+		return nil, err
+	}
 
 	if returnType == "COMBINED_OUTPUT" {
 		// Run the command and get the output for error and stdout combined.

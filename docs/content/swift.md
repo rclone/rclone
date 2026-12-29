@@ -15,6 +15,7 @@ Commercial implementations of that being:
 - [Oracle Cloud Storage](https://docs.oracle.com/en-us/iaas/integration/doc/configure-object-storage.html)
 - [Blomp Cloud Storage](https://www.blomp.com/cloud-storage/)
 - [IBM Bluemix Cloud ObjectStorage Swift](https://console.bluemix.net/docs/infrastructure/objectstorage-swift/index.html)
+- [Infomaniak Swiss Backup](https://www.infomaniak.com/en/swiss-backup/cloud-storage)
 
 Paths are specified as `remote:container` (or `remote:` for the `lsd`
 command.)  You may put subdirectories in too, e.g. `remote:container/path/to/dir`.
@@ -327,6 +328,14 @@ Properties:
     - OVH
   - "https://authenticate.ain.net"
     - Blomp Cloud Storage
+  - "https://swiss-backup01.infomaniak.com/identity/v3"
+    - Infomaniak Swiss Backup Location 01
+  - "https://swiss-backup02.infomaniak.com/identity/v3"
+    - Infomaniak Swiss Backup Location 02
+  - "https://swiss-backup03.infomaniak.com/identity/v3"
+    - Infomaniak Swiss Backup Location 03
+  - "https://swiss-backup04.infomaniak.com/identity/v3"
+    - Infomaniak Swiss Backup Location 04
 
 #### --swift-user-id
 
@@ -699,6 +708,12 @@ Properties:
 The Swift API doesn't return a correct MD5SUM for segmented files
 (Dynamic or Static Large Objects) so rclone won't check or use the
 MD5SUM for these.
+
+Some providers (eg Blomp) don't allow the account to be listed and
+give each user one container named after their login. If listing the
+account is forbidden then rclone shows the container named after
+`user` as the only container in the root of the remote, so commands
+like `rclone lsd remote:` and `rclone about remote:` work.
 
 ## Troubleshooting
 

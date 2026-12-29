@@ -98,15 +98,18 @@ func init() {
 			Default:  maxUploadParts,
 			Advanced: true,
 		}, {
-			Name:     "token",
-			Help:     "JWT Token for performing Shade FS operations. Don't set this value - rclone will set it automatically",
-			Default:  "",
-			Advanced: true,
+			Name:      "token",
+			Help:      "JWT Token for performing Shade FS operations. Don't set this value - rclone will set it automatically",
+			Default:   "",
+			Advanced:  true,
+			Sensitive: true,
+			Written:   true,
 		}, {
 			Name:     "token_expiry",
 			Help:     "JWT Token Expiration time. Don't set this value - rclone will set it automatically",
 			Default:  "",
 			Advanced: true,
+			Written:  true,
 		}, {
 			Name:     config.ConfigEncoding,
 			Help:     config.ConfigEncodingHelp,
@@ -352,7 +355,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		resp, err := f.srv.Call(ctx, &opts)
 
 		if err != nil && resp != nil && resp.StatusCode == http.StatusBadRequest {
-			fs.Debugf(f, "Bad token from server: %v", token)
+			fs.Debugf(f, "Bad token from server: %s", fs.RedactValue(fs.GetConfig(ctx), token))
 		}
 
 		return shouldRetry(ctx, resp, err)
@@ -380,9 +383,11 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	//Need to check if destination exists
 	fullPath := f.buildFullPath(dstRemote)
 	var response api.ListDirResponse
-	res, _ := f.callAPI(ctx, "GET", fmt.Sprintf("/%s/fs/attr?path=%s", f.drive, fullPath), &response)
-
-	if res.StatusCode != http.StatusNotFound {
+	res, err := f.callAPI(ctx, "GET", fmt.Sprintf("/%s/fs/attr?path=%s", f.drive, fullPath), &response)
+	if res == nil || res.StatusCode != http.StatusNotFound {
+		if err != nil {
+			return fmt.Errorf("failed to check destination directory: %w", err)
+		}
 		return fs.ErrorDirExists
 	}
 

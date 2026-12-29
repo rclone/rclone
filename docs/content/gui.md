@@ -83,6 +83,10 @@ When you run `rclone gui` this is what happens
 - The URL already contains the username & password, in which case the
   GUI will use those values and log you in automatically.
 
+The rc address is passed to the GUI via the `url` query parameter (the
+URL printed in the terminal); append `?url=http://...` to point it at a
+different rc server.
+
 ## Security
 
 It's important to think first about what rclone has access to and what
@@ -112,6 +116,7 @@ Tailscale (all free).
       --enable-metrics         Enable OpenMetrics/Prometheus compatible endpoint at /metrics
   -h, --help                   help for gui
       --no-auth                Don't require auth for the RC API
+      --no-check-usage         Turn off the GUI's automatic remote usage checks
       --no-open-browser        Skip opening the browser automatically
       --pass string            Password for RC authentication
       --user string            User name for RC authentication

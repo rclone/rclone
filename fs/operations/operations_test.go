@@ -31,7 +31,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"testing/iotest"
 	"time"
 
 	_ "github.com/rclone/rclone/backend/all" // import all backends
@@ -39,17 +38,20 @@ import (
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/fserrors"
-	"github.com/rclone/rclone/fs/fshttp"
+	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
+	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/rclone/rclone/lib/pacer"
+	"github.com/rclone/rclone/lib/readers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Some times used in the tests
@@ -428,6 +430,33 @@ func TestDelete(t *testing.T) {
 	r.CheckRemoteItems(t, file3)
 }
 
+// Check Delete doesn't hang when a fatal error stops the deletions
+// before all the objects have been sent to the deleters
+func TestDeleteFatalError(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	ci.Checkers = 2
+	r := fstest.NewRun(t)
+	// More files than the deleters' channel can hold
+	for i := range 20 {
+		r.WriteObject(ctx, fmt.Sprintf("file%d", i), "x", t1)
+	}
+	// Set after writing the files as some backends (eg chunker) delete while uploading
+	ci.MaxDelete = 1
+
+	done := make(chan error, 1)
+	go func() {
+		done <- operations.Delete(ctx, r.Fremote)
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		assert.True(t, fserrors.IsFatalError(err), err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("Delete didn't return - deadlocked sending to the deleters")
+	}
+}
+
 func isChunker(f fs.Fs) bool {
 	return strings.HasPrefix(f.Name(), "TestChunker")
 }
@@ -541,6 +570,68 @@ func TestRetry(t *testing.T) {
 
 }
 
+// TestRetryNoTries checks fn is called once when maxTries is 0 or less.
+func TestRetryNoTries(t *testing.T) {
+	ctx := context.Background()
+	for _, maxTries := range []int{0, -1} {
+		calls := 0
+		err := operations.Retry(ctx, nil, maxTries, func() error {
+			calls++
+			return errors.New("boom")
+		})
+		assert.EqualError(t, err, "boom")
+		assert.Equal(t, 1, calls)
+	}
+}
+
+// Check the wait for a Retry-After error can be interrupted
+func TestRetryAfterContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	retryAfter := pacer.RetryAfterError(errors.New("BANG"), time.Hour)
+	calls := 0
+	fn := func() error {
+		calls++
+		go cancel()
+		return retryAfter
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- operations.Retry(ctx, nil, 5, fn)
+	}()
+	select {
+	case err := <-done:
+		// The error from the call is returned, not the context error
+		assert.Equal(t, retryAfter, err)
+		assert.Equal(t, 1, calls)
+	case <-time.After(30 * time.Second):
+		t.Fatal("Retry didn't return - still sleeping for the Retry-After")
+	}
+}
+
+// Check we don't wait for a Retry-After error on the last try
+func TestRetryAfterLastTry(t *testing.T) {
+	ctx := context.Background()
+	retryAfter := pacer.RetryAfterError(errors.New("BANG"), time.Hour)
+	calls := 0
+	fn := func() error {
+		calls++
+		return retryAfter
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- operations.Retry(ctx, nil, 1, fn)
+	}()
+	select {
+	case err := <-done:
+		assert.Equal(t, retryAfter, err)
+		assert.Equal(t, 1, calls)
+	case <-time.After(30 * time.Second):
+		t.Fatal("Retry didn't return - slept for the Retry-After on the last try")
+	}
+}
+
 func TestCat(t *testing.T) {
 	ctx := context.Background()
 	r := fstest.NewRun(t)
@@ -560,6 +651,8 @@ func TestCat(t *testing.T) {
 		{0, 5, "", "ABCDE", "01234"},
 		{-3, -1, "", "HIJ", "678"},
 		{1, 3, "", "BCD", "123"},
+		{-10, 3, "", "ABC", "012"},
+		{-12, 5, "", "ABCDE", "01234"},
 		{0, -1, "\n", "ABCDEFGHIJ", "012345678"},
 	} {
 		var buf bytes.Buffer
@@ -888,8 +981,6 @@ func TestCopyURL(t *testing.T) {
 
 	// check when reading from unverified HTTPS server
 	ci.InsecureSkipVerify = true
-	fshttp.ResetTransport()
-	defer fshttp.ResetTransport()
 	tss := httptest.NewTLSServer(handler)
 	defer tss.Close()
 
@@ -1008,6 +1099,25 @@ func TestMoveFileWithIgnoreExisting(t *testing.T) {
 	r.CheckRemoteItems(t, file1)
 }
 
+func TestMoveFileImmutable(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	r := fstest.NewRun(t)
+	defer accounting.GlobalStats().ResetCounters()
+
+	ci.Immutable = true
+
+	file1 := r.WriteObject(ctx, "existing", "potato", t1)
+	r.CheckRemoteItems(t, file1)
+
+	// Should fail with ErrorImmutableModified and leave the source in place
+	file2 := r.WriteFile("existing", "tomatoes", t2)
+	err := operations.MoveFile(ctx, r.Fremote, r.Flocal, file2.Path, file2.Path)
+	assert.ErrorIs(t, err, fs.ErrorImmutableModified)
+	r.CheckLocalItems(t, file2)
+	r.CheckRemoteItems(t, file1)
+}
+
 func TestCaseInsensitiveMoveFile(t *testing.T) {
 	ctx := context.Background()
 	r := fstest.NewRun(t)
@@ -1041,6 +1151,75 @@ func TestCaseInsensitiveMoveFile(t *testing.T) {
 	require.NoError(t, err)
 	r.CheckLocalItems(t)
 	r.CheckRemoteItems(t, file2Capitalized)
+}
+
+func TestMoveOntoItself(t *testing.T) {
+	ctx := context.Background()
+	for _, viaSubdir := range []bool{false, true} {
+		for _, disableMove := range []bool{false, true} {
+			t.Run(fmt.Sprintf("viaSubdir=%v,disableMove=%v", viaSubdir, disableMove), func(t *testing.T) {
+				r := fstest.NewRunIndividual(t)
+				file1 := r.WriteObject(ctx, "sub/file1", "file1 contents", t1)
+				src := fstest.NewObject(ctx, t, r.Fremote, file1.Path)
+
+				var err error
+				fdst, remote := r.Fremote, src.Remote()
+				if viaSubdir {
+					fdst, err = fs.NewFs(ctx, fspath.JoinRootPath(fs.ConfigStringFull(r.Fremote), "sub"))
+					require.NoError(t, err)
+					remote = "file1"
+				}
+				if disableMove {
+					fdst.Features().Disable("Move")
+				}
+				_, err = operations.Move(ctx, fdst, nil, remote, src)
+				require.NoError(t, err)
+				r.CheckRemoteItems(t, file1)
+			})
+		}
+	}
+}
+
+func TestMoveUnicodeEquivalentWithoutServerSideMove(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRunIndividual(t)
+	r.Fremote.Features().Disable("Move")
+
+	nfd := norm.NFD.String("sub/équivalent.txt")
+	nfc := norm.NFC.String("sub/équivalent.txt")
+	file1 := fstest.NewItem(nfd, "file1 contents", t1)
+	_, err := r.Fremote.Put(ctx, bytes.NewBufferString("file1 contents"), object.NewStaticObjectInfo(nfd, t1, file1.Size, true, nil, nil))
+	if err != nil {
+		t.Skipf("remote can't store an NFD name: %v", err)
+	}
+	src, err := r.Fremote.NewObject(ctx, nfd)
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		t.Skip("remote doesn't keep an NFD name as written")
+	}
+	require.NoError(t, err)
+
+	_, err = operations.Move(ctx, r.Fremote, nil, nfc, src)
+	require.NoError(t, err)
+	file1.Path = nfc
+	r.CheckRemoteItems(t, file1)
+}
+
+func TestCaseInsensitiveMoveWithoutServerSideMove(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRunIndividual(t)
+	if !r.Fremote.Features().CaseInsensitive {
+		t.Skip("remote is case sensitive")
+	}
+	r.Fremote.Features().Disable("Move")
+
+	file1 := r.WriteObject(ctx, "sub/file1", "file1 contents", t1)
+	src, err := r.Fremote.NewObject(ctx, "sub/file1")
+	require.NoError(t, err)
+
+	_, err = operations.Move(ctx, r.Fremote, nil, "sub/File1", src)
+	require.NoError(t, err)
+	file1.Path = "sub/File1"
+	r.CheckRemoteItems(t, file1)
 }
 
 func TestCaseInsensitiveMoveFileDryRun(t *testing.T) {
@@ -1108,7 +1287,7 @@ func (i *testFsInfo) Precision() time.Duration { return i.precision }
 // Returns the supported hash types of the filesystem
 func (i *testFsInfo) Hashes() hash.Set { return i.hashes }
 
-// Returns the supported hash types of the filesystem
+// Features returns the optional features of this Fs.
 func (i *testFsInfo) Features() *fs.Features { return &i.features }
 
 func TestSameConfig(t *testing.T) {
@@ -1378,6 +1557,90 @@ func TestListFormat(t *testing.T) {
 	assert.Equal(t, "a|encryptedFileName", list.Format(item0))
 	assert.Equal(t, "subdir/|encryptedDirName/", list.Format(item1))
 
+}
+
+// noDirMoveFs wraps an Fs removing DirMove so operations.DirMove has
+// to move the objects one by one, and allows Move to be made to fail.
+type noDirMoveFs struct {
+	fs.Fs
+	features *fs.Features
+	moveCtxs chan context.Context
+}
+
+func (f *noDirMoveFs) Features() *fs.Features { return f.features }
+
+func newNoDirMoveFs(t *testing.T, wrapped fs.Fs, failOn string) *noDirMoveFs {
+	// This tests the core DirMove logic, and on other backends the
+	// objects may not belong to wrapped or there may be no Move.
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping test on non local remote")
+	}
+	move := wrapped.Features().Move
+	require.NotNil(t, move, "the test needs a backend with Move")
+	f := &noDirMoveFs{
+		Fs:       wrapped,
+		moveCtxs: make(chan context.Context, 100),
+	}
+	features := *wrapped.Features()
+	features.DirMove = nil
+	features.Move = func(ctx context.Context, src fs.Object, remote string) (fs.Object, error) {
+		f.moveCtxs <- ctx
+		if src.Remote() == failOn {
+			return nil, errors.New("boom")
+		}
+		return move(ctx, src, remote)
+	}
+	f.features = &features
+	return f
+}
+
+// Check DirMove doesn't hang when moving the objects one by one and
+// one of the moves fails
+func TestDirMoveMoveError(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	ci.Checkers = 2
+	r := fstest.NewRun(t)
+	// More files than the renames channel can hold
+	for i := range 20 {
+		r.WriteObject(ctx, fmt.Sprintf("A/file%d", i), "x", t1)
+	}
+	f := newNoDirMoveFs(t, r.Fremote, "A/file0")
+
+	done := make(chan error, 1)
+	go func() {
+		done <- operations.DirMove(ctx, f, "A", "B")
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "boom")
+	case <-time.After(30 * time.Second):
+		t.Fatal("DirMove didn't return - deadlocked sending to the movers")
+	}
+}
+
+// Check the objects moved one by one by DirMove are moved with the
+// caller's context
+func TestDirMoveContext(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	ci.Checkers = 2
+	r := fstest.NewRun(t)
+	r.WriteObject(ctx, "A/one", "one", t1)
+	r.WriteObject(ctx, "A/two", "two", t1)
+	f := newNoDirMoveFs(t, r.Fremote, "")
+
+	require.NoError(t, operations.DirMove(accounting.WithStatsGroup(ctx, "test-dirmove"), f, "A", "B"))
+	close(f.moveCtxs)
+	moves := 0
+	for moveCtx := range f.moveCtxs {
+		group, ok := accounting.StatsGroupFromContext(moveCtx)
+		assert.True(t, ok, "move wasn't passed the caller's context")
+		assert.Equal(t, "test-dirmove", group)
+		moves++
+	}
+	assert.Equal(t, 2, moves)
 }
 
 func TestDirMove(t *testing.T) {
@@ -2184,7 +2447,7 @@ func TestRcatInputFailurePreservesDestination(t *testing.T) {
 	}
 	for _, inputErr := range []error{errors.New("source interrupted"), io.ErrUnexpectedEOF} {
 		for _, name := range []string{"target", "missing"} {
-			_, err = operations.Rcat(ctx, f, name, io.NopCloser(io.MultiReader(strings.NewReader("prefix"), iotest.ErrReader(inputErr))), time.Now(), nil)
+			_, err = operations.Rcat(ctx, f, name, io.NopCloser(io.MultiReader(strings.NewReader("prefix"), readers.ErrorReader{Err: inputErr})), time.Now(), nil)
 			require.ErrorIs(t, err, inputErr)
 			require.Zero(t, calls)
 			b, readErr := os.ReadFile(root + "/target")
@@ -2193,5 +2456,46 @@ func TestRcatInputFailurePreservesDestination(t *testing.T) {
 			_, statErr := os.Stat(root + "/missing")
 			require.True(t, os.IsNotExist(statErr))
 		}
+	}
+}
+
+// unreadableObject is an object which opens OK but fails when read
+type unreadableObject struct {
+	fs.Object
+	err error
+}
+
+func (o unreadableObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	return io.NopCloser(readers.ErrorReader{Err: o.err}), nil
+}
+
+// Check a failure hashing a download is recorded on the transfer and counted exactly once
+func TestHashSumDownloadError(t *testing.T) {
+	o := mockobject.New("file").WithContent([]byte("hello"), mockobject.SeekModeNone)
+	for _, test := range []struct {
+		name    string
+		o       fs.Object
+		ht      hash.Type
+		wantErr string
+	}{
+		{"unsupported", o, hash.Type(1 << 30), "hash unsupported"},
+		{"unreadable", unreadableObject{o, errors.New("read failed")}, hash.MD5, "read failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := accounting.WithStatsGroup(context.Background(), t.Name())
+
+			_, err := operations.HashSum(ctx, test.ht, false, true, test.o)
+			require.ErrorContains(t, err, test.wantErr)
+			assert.Equal(t, int64(1), accounting.Stats(ctx).GetErrors())
+
+			// The error is recorded on the transfer
+			transferred := accounting.Stats(ctx).Transferred()
+			require.Len(t, transferred, 1)
+			assert.ErrorContains(t, transferred[0].Error, test.wantErr)
+
+			// Callers count the error too
+			_ = fs.CountError(ctx, err)
+			assert.Equal(t, int64(1), accounting.Stats(ctx).GetErrors())
+		})
 	}
 }

@@ -5,19 +5,26 @@ package sftp
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/pkg/sftp"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fstest/fstests"
@@ -25,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 func TestShellEscapeUnix(t *testing.T) {
@@ -144,6 +152,31 @@ func TestRemoteShellPathEncodesPathOverrideNames(t *testing.T) {
 
 	f.opt.PathOverride = "@/volume"
 	assert.Equal(t, "/volume/srv/root/dir/file\uFF1Aname", f.remoteShellPath("dir/file:name"))
+}
+
+func TestRemoteShellPathRelativePathOverrideLeadingDash(t *testing.T) {
+	f := &Fs{
+		absRoot: "/",
+		opt: Options{
+			Enc:          encoder.Display,
+			PathOverride: "@.",
+		},
+	}
+
+	assert.Equal(t, "./-file", f.remoteShellPath("-file"))
+	assert.Equal(t, "dir/-file", f.remoteShellPath("dir/-file"))
+	assert.Equal(t, "file", f.remoteShellPath("file"))
+
+	f.opt.PathOverride = "."
+	assert.Equal(t, "./-file", f.remoteShellPath("-file"))
+}
+
+func TestDefaultEncodingStandardizesControlCharacters(t *testing.T) {
+	ri, err := fs.Find("sftp")
+	require.NoError(t, err)
+	enc := ri.Options.Get(config.ConfigEncoding).Default.(encoder.MultiEncoder)
+	assert.Equal(t, "a␊b", enc.ToStandardName("a\nb"))
+	assert.Equal(t, "a\nb", enc.FromStandardName("a␊b"))
 }
 
 func TestParseHash(t *testing.T) {
@@ -267,7 +300,7 @@ func TestParseHostKeysField(t *testing.T) {
 		require.NoError(t, err)
 		signer, err := ssh.NewSignerFromKey(priv)
 		require.NoError(t, err)
-		cert := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.HostCert, ValidBefore: ssh.CertTimeInfinity}
+		cert := &ssh.Certificate{Key: signer.PublicKey(), CertType: ssh.HostCert, ValidPrincipals: []string{"example.com"}, ValidBefore: ssh.CertTimeInfinity}
 		require.NoError(t, cert.SignCert(rand.Reader, signer))
 		entry := cert.Type() + " " + base64.StdEncoding.EncodeToString(cert.Marshal())
 		_, err = parseHostKeysField(fs.CommaSepList{entry})
@@ -351,6 +384,75 @@ func TestPinnedHostKeyAlgorithms(t *testing.T) {
 			assert.Equal(t, test.want, pinnedHostKeyAlgorithms(test.input))
 		})
 	}
+}
+
+func TestSSHAddress(t *testing.T) {
+	for _, test := range []struct {
+		name, host, port, address, normalized string
+	}{
+		{name: "BracketedIPv6", host: "[::1]", port: "22", address: "[::1]:22", normalized: "::1"},
+		{name: "UnbracketedIPv6", host: "::1", port: "22", address: "[::1]:22", normalized: "::1"},
+		{name: "Hostname", host: "example.com", port: "22", address: "example.com:22", normalized: "example.com"},
+		{name: "IPv4", host: "192.0.2.1", port: "22", address: "192.0.2.1:22", normalized: "192.0.2.1"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			address := sshAddress(test.host, test.port)
+			assert.Equal(t, test.address, address)
+			assert.Equal(t, test.normalized, knownhosts.Normalize(address))
+		})
+	}
+}
+
+func TestKnownHostsKeyAlgorithms(t *testing.T) {
+	edKey, err := ssh.ParsePublicKey(makeTestKeys(t, 1)[0])
+	require.NoError(t, err)
+	rsaKey, err := ssh.ParsePublicKey(makeTestRSAKey(t))
+	require.NoError(t, err)
+	keys := map[string][][]byte{
+		edKey.Type():  {edKey.Marshal()},
+		rsaKey.Type(): {rsaKey.Marshal()},
+	}
+	callback := func(address string, remote net.Addr, _ ssh.PublicKey) error {
+		assert.Equal(t, "example.com:22", address)
+		assert.Equal(t, &net.TCPAddr{}, remote)
+		return &knownhosts.KeyError{Want: []knownhosts.KnownKey{{Key: edKey}, {Key: rsaKey}}}
+	}
+
+	got := knownHostsKeyAlgorithms(callback, "example.com:22")
+	var want []string
+	seen := make(map[string]struct{})
+	appendUnique := func(algo string) {
+		if _, ok := seen[algo]; ok {
+			return
+		}
+		seen[algo] = struct{}{}
+		want = append(want, algo)
+	}
+	supported := ssh.SupportedAlgorithms().HostKeys
+	for _, algo := range supported {
+		if strings.Contains(algo, "-cert-") {
+			appendUnique(algo)
+		}
+	}
+	for _, algo := range pinnedHostKeyAlgorithms(keys) {
+		appendUnique(algo)
+	}
+	for _, algo := range supported {
+		appendUnique(algo)
+	}
+	assert.Equal(t, want, got)
+	assert.Equal(t, len(got), len(seen), "algorithms should not be duplicated")
+	for _, algo := range ssh.InsecureAlgorithms().HostKeys {
+		if strings.Contains(algo, "-cert-") {
+			assert.NotContains(t, got, algo)
+		}
+	}
+	assert.NotContains(t, got, "ssh-rsa-cert-v01@openssh.com")
+
+	unknown := knownHostsKeyAlgorithms(func(string, net.Addr, ssh.PublicKey) error {
+		return &knownhosts.KeyError{}
+	}, "unknown.example:22")
+	assert.Nil(t, unknown)
 }
 
 func TestHostKeyCallbackValidateMatch(t *testing.T) {
@@ -568,6 +670,175 @@ func TestNewFsHostKeysPrecedence(t *testing.T) {
 	})
 }
 
+func TestNewFsKnownHosts(t *testing.T) {
+	_, ed25519Key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	signers := make([]ssh.Signer, 0, 3)
+	for _, key := range []any{ed25519Key, ecdsaKey, rsaKey} {
+		signer, err := ssh.NewSignerFromKey(key)
+		require.NoError(t, err)
+		signers = append(signers, signer)
+	}
+	_, otherEd25519Key, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	otherEd25519Signer, err := ssh.NewSignerFromKey(otherEd25519Key)
+	require.NoError(t, err)
+	// Modern servers need not offer SHA-1 signatures for RSA keys.
+	signers[2], err = ssh.NewSignerWithAlgorithms(signers[2].(ssh.AlgorithmSigner), []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256})
+	require.NoError(t, err)
+	otherKey := otherEd25519Signer.PublicKey()
+	cert := &ssh.Certificate{
+		Key:             signers[2].PublicKey(),
+		CertType:        ssh.HostCert,
+		ValidPrincipals: []string{"127.0.0.1"},
+		ValidBefore:     ssh.CertTimeInfinity,
+	}
+	require.NoError(t, cert.SignCert(rand.Reader, signers[0]))
+	certSigner, err := ssh.NewCertSigner(cert, signers[2])
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		name        string
+		key         ssh.PublicKey
+		hashed      bool
+		otherHost   bool
+		algorithms  string
+		certificate bool
+		knownKeys   []ssh.PublicKey
+		serverKeys  []ssh.Signer
+		wantError   string
+	}{
+		{name: "ED25519", key: signers[0].PublicKey()},
+		{name: "HashedED25519", key: signers[0].PublicKey(), hashed: true},
+		{name: "ECDSA", key: signers[1].PublicKey()},
+		{name: "RSA", key: signers[2].PublicKey()},
+		{name: "ExplicitED25519", key: signers[0].PublicKey(), algorithms: ssh.KeyAlgoED25519},
+		{name: "ExplicitECDSA", key: signers[0].PublicKey(), algorithms: ssh.KeyAlgoECDSA256, wantError: "knownhosts: key mismatch"},
+		{name: "Mismatch", key: otherKey, wantError: "knownhosts: key mismatch"},
+		{
+			// The first Ed25519 entry mismatches the server's Ed25519 key, so success requires RSA.
+			name:       "MultipleKnownHostTypes",
+			knownKeys:  []ssh.PublicKey{otherKey, signers[2].PublicKey()},
+			serverKeys: []ssh.Signer{signers[0], signers[2]},
+		},
+		{
+			name:       "DifferentTypeMismatch",
+			key:        signers[0].PublicKey(),
+			serverKeys: []ssh.Signer{signers[2]},
+			wantError:  "knownhosts: key mismatch",
+		},
+		{name: "UnknownHost", key: signers[0].PublicKey(), otherHost: true, wantError: "knownhosts: key is unknown"},
+		{name: "CertificateAuthority", key: signers[0].PublicKey(), certificate: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			serverConfig := &ssh.ServerConfig{NoClientAuth: true}
+			serverKeys := test.serverKeys
+			if len(serverKeys) == 0 {
+				serverKeys = signers
+			}
+			for _, signer := range serverKeys {
+				serverConfig.AddHostKey(signer)
+			}
+			if test.certificate {
+				serverConfig.AddHostKey(certSigner)
+			}
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			done := make(chan struct{})
+			t.Cleanup(func() {
+				_ = listener.Close()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Error("SSH server did not stop")
+				}
+			})
+			go func() {
+				defer close(done)
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				assert.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+				serverConn, channels, requests, err := ssh.NewServerConn(conn, serverConfig)
+				if err != nil {
+					return // The client can reject the host key.
+				}
+				defer func() { _ = serverConn.Close() }()
+				go ssh.DiscardRequests(requests)
+				for newChannel := range channels {
+					channel, requests, err := newChannel.Accept()
+					if !assert.NoError(t, err) {
+						return
+					}
+					defer func() { _ = channel.Close() }()
+					request, ok := <-requests
+					if !assert.True(t, ok) || !assert.Equal(t, "subsystem", request.Type) {
+						return
+					}
+					assert.NoError(t, request.Reply(true, nil))
+					server := sftp.NewRequestServer(channel, sftp.InMemHandler())
+					err = server.Serve()
+					_ = server.Close()
+					if err != io.EOF {
+						assert.NoError(t, err)
+					}
+				}
+			}()
+
+			host, port, err := net.SplitHostPort(listener.Addr().String())
+			require.NoError(t, err)
+			address := knownhosts.Normalize(listener.Addr().String())
+			if test.otherHost {
+				address = "other.example.com"
+			}
+			if test.hashed {
+				address = knownhosts.HashHostname(address)
+			}
+			knownKeys := test.knownKeys
+			if len(knownKeys) == 0 {
+				knownKeys = []ssh.PublicKey{test.key}
+			}
+			lines := make([]string, 0, len(knownKeys))
+			for _, knownKey := range knownKeys {
+				line := knownhosts.Line([]string{address}, knownKey)
+				if test.certificate {
+					line = "@cert-authority " + line
+				}
+				lines = append(lines, line)
+			}
+			knownHosts := filepath.Join(t.TempDir(), "known_hosts")
+			require.NoError(t, os.WriteFile(knownHosts, []byte(strings.Join(lines, "\n")+"\n"), 0o600))
+			m := configmap.Simple{
+				"host":                host,
+				"port":                port,
+				"user":                "testuser",
+				"pass":                obscure.MustObscure("testpass"),
+				"known_hosts_file":    knownHosts,
+				"host_key_algorithms": test.algorithms,
+				"shell_type":          "unix",
+			}
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.LowLevelRetries = 1
+			f, err := NewFs(ctx, "test", "", fs.ConfigMap("sftp", fs.MustFind("sftp").Options, "", m))
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				return
+			}
+			require.NoError(t, err)
+			if test.certificate {
+				assert.NotContains(t, f.(*Fs).config.HostKeyAlgorithms, "ssh-rsa-cert-v01@openssh.com")
+			}
+			require.NoError(t, f.(*Fs).Shutdown(ctx))
+		})
+	}
+}
+
 func TestCommitHostKey(t *testing.T) {
 	mapper := configmap.Simple{}
 	f := &Fs{
@@ -760,3 +1031,80 @@ func (f *Fs) InternalTest(t *testing.T) {
 
 // Check interface
 var _ fstests.InternalTester = (*Fs)(nil)
+
+// fakeSSHClient is an sshClient whose sessions fail every command with runErr
+type fakeSSHClient struct {
+	sshClient
+	runErr error
+}
+
+func (c *fakeSSHClient) NewSession() (sshSession, error) {
+	return &fakeSSHSession{runErr: c.runErr}, nil
+}
+func (c *fakeSSHClient) CanReuse() bool { return true }
+func (c *fakeSSHClient) SendKeepAlive() {}
+func (c *fakeSSHClient) Close() error   { return nil }
+
+// fakeSSHSession is an sshSession which fails every command with runErr
+type fakeSSHSession struct {
+	sshSession
+	runErr error
+}
+
+func (s *fakeSSHSession) SetStdout(io.Writer) {}
+func (s *fakeSSHSession) SetStderr(io.Writer) {}
+func (s *fakeSSHSession) Run(string) error    { return s.runErr }
+func (s *fakeSSHSession) Close() error        { return nil }
+
+// Check a connection is only returned to the pool after a failed command if it still works
+func TestRunChecksConnectionOnError(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		dead       bool
+		wantPooled int
+	}{
+		{"alive", false, 1},
+		{"dead", true, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clientConn, serverConn := net.Pipe()
+			server := sftp.NewRequestServer(serverConn, sftp.InMemHandler())
+			go func() { _ = server.Serve() }()
+			client, err := sftp.NewClientPipe(clientConn, clientConn)
+			require.NoError(t, err)
+			defer func() {
+				_ = client.Close()
+				_ = server.Close()
+			}()
+			if test.dead {
+				require.NoError(t, serverConn.Close())
+			}
+
+			runErr := &ssh.ExitMissingError{}
+			f := &Fs{pool: []*conn{{
+				sshClient:  &fakeSSHClient{runErr: runErr},
+				sftpClient: client,
+				err:        make(chan error, 1),
+			}}}
+			_, err = f.run(context.Background(), "md5sum file")
+			require.ErrorIs(t, err, runErr)
+			assert.Len(t, f.pool, test.wantPooled)
+		})
+	}
+}
+
+// There is no terminal to ask for the password on over the rc
+func TestNewFsAskPasswordRC(t *testing.T) {
+	ctx := fs.WithRCRequest(context.Background())
+	_, err := NewFs(ctx, "test", "", configmap.Simple{"host": "localhost", "user": "user", "ask_password": "true"})
+	assert.ErrorContains(t, err, "ask_password")
+}
+
+// ask_password is allowed over the rc if there is another way of logging in
+func TestNewFsAskPasswordRCWithKey(t *testing.T) {
+	ctx := fs.WithRCRequest(context.Background())
+	keyFile := filepath.Join(t.TempDir(), "missing")
+	_, err := NewFs(ctx, "test", "", configmap.Simple{"host": "localhost", "user": "user", "ask_password": "true", "key_file": keyFile})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "ask_password")
+}

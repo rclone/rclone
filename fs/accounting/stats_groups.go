@@ -17,6 +17,9 @@ var groups *statsGroups
 func init() {
 	// Init stats container
 	groups = newStatsGroups()
+
+	// Attribute logs to stats groups
+	fs.StatsGroupFromContext = StatsGroupFromContext
 }
 
 func rcListStats(ctx context.Context, in rc.Params) (rc.Params, error) {
@@ -382,6 +385,7 @@ func (sg *statsGroups) sum(ctx context.Context) *StatsInfo {
 		{
 			sum.bytes += stats.bytes
 			sum.errors += stats.errors
+			sum.totalErrors += stats.totalErrors
 			if sum.lastError == nil && stats.lastError != nil {
 				sum.lastError = stats.lastError
 			}

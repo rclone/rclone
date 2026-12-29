@@ -3,11 +3,14 @@ package vfs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -15,6 +18,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -30,6 +34,41 @@ func dirCreate(t *testing.T) (r *fstest.Run, vfs *VFS, dir *Dir, item fstest.Ite
 	require.True(t, node.IsDir())
 
 	return r, vfs, node.(*Dir), file1
+}
+
+// TestDirLinksInvalidName checks that with --links an object called
+// "...rclonelink" doesn't become a directory entry called "..", which
+// would address the parent, whether it comes from a listing or from
+// the cache.
+func TestDirLinksInvalidName(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.Links = true
+	r, vfs := newTestVFSOpt(t, &opt)
+
+	file1 := r.WriteObject(context.Background(), "dir/.."+fs.LinkSuffix, "target", t1)
+	file2 := r.WriteObject(context.Background(), "dir/file1", "file1 contents", t1)
+	r.CheckRemoteItems(t, file1, file2)
+
+	node, err := vfs.Stat("dir")
+	require.NoError(t, err)
+	dir := node.(*Dir)
+
+	checkEntries := func() {
+		t.Helper()
+		entries, err := dir.ReadDirAll()
+		require.NoError(t, err)
+		var names []string
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		assert.Equal(t, []string{"file1"}, names)
+	}
+	checkEntries()
+
+	for _, leaf := range []string{".." + fs.LinkSuffix, "." + fs.LinkSuffix, fs.LinkSuffix} {
+		dir.AddVirtual(leaf, 6, false)
+	}
+	checkEntries()
 }
 
 func TestDirMethods(t *testing.T) {
@@ -346,12 +385,11 @@ func TestDirOpen(t *testing.T) {
 func TestDirCreate(t *testing.T) {
 	_, vfs, dir, _ := dirCreate(t)
 
-	origModTime := dir.ModTime()
-	time.Sleep(100 * time.Millisecond) // for low rez Windows timers
+	before := time.Now()
 	file, err := dir.Create("potato", os.O_WRONLY|os.O_CREATE)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), file.Size())
-	assert.True(t, dir.ModTime().After(origModTime))
+	assert.WithinRange(t, dir.ModTime(), before, time.Now())
 
 	fd, err := file.Open(os.O_WRONLY | os.O_CREATE)
 	require.NoError(t, err)
@@ -391,11 +429,10 @@ func TestDirMkdir(t *testing.T) {
 	_, err := dir.Mkdir("file1")
 	assert.Error(t, err)
 
-	origModTime := dir.ModTime()
-	time.Sleep(100 * time.Millisecond) // for low rez Windows timers
+	before := time.Now()
 	sub, err := dir.Mkdir("sub")
 	assert.NoError(t, err)
-	assert.True(t, dir.ModTime().After(origModTime))
+	assert.WithinRange(t, dir.ModTime(), before, time.Now())
 
 	// check the vfs
 	checkListing(t, dir, []string{"file1,14,false", "sub,0,true"})
@@ -432,6 +469,48 @@ func TestDirMkdirSub(t *testing.T) {
 	vfs.Opt.ReadOnly = true
 	_, err = dir.Mkdir("sausage")
 	assert.Equal(t, EROFS, err)
+}
+
+// TestDirUnsafeName checks that a name which isn't a single safe path
+// element is refused by everything which creates a node, so it can't
+// build a path outside the directory. At the root path.Join("", "..")
+// preserves the "..", so this would otherwise make a node whose path is
+// outside the VFS root.
+func TestDirUnsafeName(t *testing.T) {
+	r, vfs, dir, file1 := dirCreate(t)
+
+	root, err := vfs.Root()
+	require.NoError(t, err)
+
+	for _, d := range []*Dir{root, dir} {
+		for _, name := range []string{"", ".", "..", "sub/dir", "../escape", "escape/.."} {
+			t.Run(fmt.Sprintf("%q in %q", name, d.Path()), func(t *testing.T) {
+				_, err := d.Mkdir(name)
+				assert.Equal(t, EINVAL, err, "Mkdir")
+
+				_, err = d.Create(name, os.O_WRONLY|os.O_CREATE)
+				assert.Equal(t, EINVAL, err, "Create")
+
+				err = dir.Rename("file1", name, d)
+				assert.Equal(t, EINVAL, err, "Rename")
+
+				// The source name is only looked up so isn't found
+				err = d.Rename(name, "renamed", dir)
+				assert.Equal(t, ENOENT, err, "Rename source")
+			})
+		}
+	}
+
+	// such a name can't be looked up either
+	_, err = vfs.Stat("..")
+	assert.Equal(t, ENOENT, err)
+	_, err = vfs.Stat("../escape")
+	assert.Equal(t, ENOENT, err)
+
+	// check nothing was made in the vfs or the underlying r.Fremote
+	checkListing(t, root, []string{"dir,0,true"})
+	checkListing(t, dir, []string{"file1,14,false"})
+	r.CheckRemoteItems(t, file1)
 }
 
 func TestDirRemove(t *testing.T) {
@@ -473,6 +552,24 @@ func TestDirRemove(t *testing.T) {
 	assert.Equal(t, EROFS, err)
 }
 
+// Removing a directory leaves no virtual entries counted in its parent, so the
+// parent can still forget its cache.
+func TestDirRemoveVirtuals(t *testing.T) {
+	_, vfs, dir, _ := dirCreate(t)
+	root, err := vfs.Root()
+	require.NoError(t, err)
+
+	// Remove the directory's contents and then the directory, before a
+	// listing has confirmed the contents are gone.
+	require.NoError(t, dir.RemoveName("file1"))
+	require.NoError(t, root.RemoveName("dir"))
+
+	assert.False(t, root.ForgetAll(), "root holds virtual entries after rmdir")
+
+	dir.ForgetAll()
+	assert.False(t, root.ForgetAll(), "root holds virtual entries after the removed dir is forgotten")
+}
+
 func TestDirRemoveAll(t *testing.T) {
 	r, vfs, dir, _ := dirCreate(t)
 
@@ -497,11 +594,10 @@ func TestDirRemoveAll(t *testing.T) {
 func TestDirRemoveName(t *testing.T) {
 	r, vfs, dir, _ := dirCreate(t)
 
-	origModTime := dir.ModTime()
-	time.Sleep(100 * time.Millisecond) // for low rez Windows timers
+	before := time.Now()
 	err := dir.RemoveName("file1")
 	require.NoError(t, err)
-	assert.True(t, dir.ModTime().After(origModTime))
+	assert.WithinRange(t, dir.ModTime(), before, time.Now())
 	checkListing(t, dir, []string(nil))
 	root, err := vfs.Root()
 	require.NoError(t, err)
@@ -550,11 +646,10 @@ func TestDirRename(t *testing.T) {
 	dir = node.(*Dir)
 
 	// Rename a file
-	origModTime := dir.ModTime()
-	time.Sleep(100 * time.Millisecond) // for low rez Windows timers
+	before := time.Now()
 	err = dir.Rename("file1", "file2", root)
 	assert.NoError(t, err)
-	assert.True(t, dir.ModTime().After(origModTime))
+	assert.WithinRange(t, dir.ModTime(), before, time.Now())
 	checkListing(t, root, []string{"dir2,0,true", "file2,14,false"})
 	checkListing(t, dir, []string{"file3,15,false"})
 
@@ -762,4 +857,77 @@ func TestDirMetadataExtension(t *testing.T) {
 	if features.ReadDirMetadata {
 		assert.Equal(t, modTime.Format(time.RFC3339Nano), metadata["mtime"])
 	}
+
+	// Check metadata for a file being written, which has no object
+	// yet, exists and is empty
+	fd, err := vfs.OpenFile("dir/newfile", os.O_WRONLY|os.O_CREATE, 0666)
+	require.NoError(t, err)
+	node, err = vfs.Stat("dir/newfile.metadata")
+	require.NoError(t, err)
+	require.True(t, node.IsFile())
+	blob, err = vfs.ReadFile("dir/newfile.metadata")
+	require.NoError(t, err)
+	assert.Equal(t, "{}", string(blob))
+	err = fd.Close()
+	if !errors.Is(err, fs.ErrorCantUploadEmptyFiles) {
+		require.NoError(t, err)
+	}
+}
+
+// Check that renaming a directory leaves its parent's directory entries alone,
+// so it can't corrupt the parent's map while the parent is iterating it.
+func TestDirRenameParentEntries(t *testing.T) {
+	_, vfs := newTestVFS(t)
+
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	dir, err := root.Mkdir("dir")
+	require.NoError(t, err)
+
+	// Hold the root's read lock, as ForgetAll and ReadDirAll do while they
+	// iterate the root's entries, and rename the directory underneath it.
+	root.mu.RLock()
+	defer root.mu.RUnlock()
+	before := slices.Sorted(maps.Keys(root.items))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dir.rename(root, fs.NewDir("dir2", t1))
+	}()
+	<-done
+
+	assert.Equal(t, before, slices.Sorted(maps.Keys(root.items)))
+}
+
+// TestDirModTimeRace checks that re-reading a parent's entries doesn't
+// race with reading the modification time of a child directory.
+func TestDirModTimeRace(t *testing.T) {
+	_, _, dir, _ := dirCreate(t)
+	root := dir.parent
+	require.NotNil(t, root)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = dir.ModTime()
+			}
+		}
+	}()
+	for range 2000 {
+		entries := fs.DirEntries{fs.NewDir("dir", time.Now())}
+		root.mu.Lock()
+		err := root._readDirFromEntries(entries, nil, time.Now())
+		root.mu.Unlock()
+		require.NoError(t, err)
+	}
+	close(stop)
+	wg.Wait()
 }
