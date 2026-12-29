@@ -32,8 +32,8 @@ var _ fusefs.Node = (*Dir)(nil)
 func (d *Dir) Attr(ctx context.Context, a *fuse.Attr) (err error) {
 	defer log.Trace(d, "")("attr=%+v, err=%v", a, &err)
 	a.Valid = time.Duration(d.fsys.opt.AttrTimeout)
-	a.Gid = d.Dir.Gid()
-	a.Uid = d.Dir.Uid()
+	a.Gid = d.Dir.GID()
+	a.Uid = d.Dir.UID()
 	a.Mode = d.Mode()
 	modTime := d.ModTime()
 	a.Atime = modTime

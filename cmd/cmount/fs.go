@@ -146,8 +146,8 @@ func (fsys *FS) stat(node vfs.Node, stat *fuse.Stat_t) (errc int) {
 	stat.Ino = node.Inode() // FIXME do we need to set the inode number?
 	stat.Mode = getMode(node)
 	stat.Nlink = 1
-	stat.Uid = node.Uid()
-	stat.Gid = node.Gid()
+	stat.Uid = node.UID()
+	stat.Gid = node.GID()
 	//stat.Rdev
 	stat.Size = int64(Size)
 	t := fuse.NewTimespec(modTime)

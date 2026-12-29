@@ -11,6 +11,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/object"
+	"github.com/rclone/rclone/fstest/mockfs"
 	"github.com/rclone/rclone/vfs/vfscommon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -75,8 +76,8 @@ func TestVFSPermissionsInMetadata(t *testing.T) {
 
 	file := asFile(t, vfs, "permfile")
 	assert.Equal(t, os.FileMode(0o755), file.Mode())
-	assert.Equal(t, uint32(500), file.Uid())
-	assert.Equal(t, uint32(501), file.Gid())
+	assert.Equal(t, uint32(500), file.UID())
+	assert.Equal(t, uint32(501), file.GID())
 
 	// chmod applies the new mode to the in-memory permissions immediately,
 	// so it is visible locally at once...
@@ -102,8 +103,8 @@ func TestVFSPermissionsInMetadata(t *testing.T) {
 	// leaving the mode and other user metadata untouched
 	require.NoError(t, vfs.Chown("permfile", 777, 888))
 	file = asFile(t, vfs, "permfile")
-	assert.Equal(t, uint32(777), file.Uid())
-	assert.Equal(t, uint32(888), file.Gid())
+	assert.Equal(t, uint32(777), file.UID())
+	assert.Equal(t, uint32(888), file.GID())
 	assert.Equal(t, 1, vfs.FlushPermissions())
 	meta, err = fs.GetMetadata(ctx, file.o)
 	require.NoError(t, err)
@@ -135,8 +136,8 @@ func TestVFSPermissionsBackwardCompat(t *testing.T) {
 
 	file := asFile(t, vfs, "permfile_bc")
 	assert.Equal(t, os.FileMode(0o600), file.Mode())
-	assert.Equal(t, uint32(1000), file.Uid())
-	assert.Equal(t, uint32(1001), file.Gid())
+	assert.Equal(t, uint32(1000), file.UID())
+	assert.Equal(t, uint32(1001), file.GID())
 
 	// with permissions disabled, chmod is unsupported
 	assert.Equal(t, ENOSYS, vfs.Chmod("permfile_bc", 0o600))
@@ -262,4 +263,155 @@ func TestVFSPermissionsFreshWriteFlush(t *testing.T) {
 	meta, err := fs.GetMetadata(ctx, obj)
 	require.NoError(t, err)
 	assert.Equal(t, "100600", meta["mode"])
+}
+
+// replaceMetadataObject wraps an object.MemoryObject (which is an fs.Object
+// with Metadata support) but replaces the whole metadata map in SetMetadata
+// rather than merging per-key. This models backends (and SetMetadataer
+// implementations) whose SetMetadata doesn't merge into existing metadata.
+type replaceMetadataObject struct {
+	*object.MemoryObject
+	metadata fs.Metadata // full metadata map, replace semantics on SetMetadata
+	setErr   error       // if set, SetMetadata returns this error
+}
+
+var _ fs.Object = (*replaceMetadataObject)(nil)
+var _ fs.Metadataer = (*replaceMetadataObject)(nil)
+var _ fs.SetMetadataer = (*replaceMetadataObject)(nil)
+
+func (o *replaceMetadataObject) Metadata(ctx context.Context) (fs.Metadata, error) {
+	return o.metadata, nil
+}
+
+func (o *replaceMetadataObject) SetMetadata(ctx context.Context, metadata fs.Metadata) error {
+	if o.setErr != nil {
+		return o.setErr
+	}
+	o.metadata = metadata
+	return nil
+}
+
+// TestVFSPermissionsFlushMergesMetadata checks that flushing a permission
+// change through the VFS preserves unrelated metadata even when the object's
+// SetMetadata replaces the whole metadata map. The pending keys must be merged
+// into the existing metadata before the write.
+func TestVFSPermissionsFlushMergesMetadata(t *testing.T) {
+	ctx, _ := fs.AddConfig(context.Background())
+	fMock, err := mockfs.NewFs(ctx, "mock", "root", nil)
+	require.NoError(t, err)
+	f := fMock.(*mockfs.Fs)
+
+	obj := &replaceMetadataObject{
+		MemoryObject: object.NewMemoryObject("permfile", time.Now(), []byte("hello, permissions")),
+		metadata: fs.Metadata{
+			"mode":   "100644",
+			"potato": "existing",
+		},
+	}
+	f.AddObject(obj)
+
+	opt := &vfscommon.Options{
+		Permissions: true,
+		FilePerms:   0o600,
+		DirPerms:    0o700,
+		UID:         1000,
+		GID:         1001,
+		WriteBack:   fs.Duration(10 * time.Second),
+	}
+	vfs := New(ctx, f, opt)
+	t.Cleanup(func() { vfs.Shutdown() })
+
+	file := asFile(t, vfs, "permfile")
+	require.NoError(t, vfs.Chmod("permfile", 0o600))
+	assert.Equal(t, 1, vfs.FlushPermissions())
+
+	// The mode change was written back and the unrelated metadata survived
+	// even though SetMetadata replaced the whole map.
+	meta, err := fs.GetMetadata(ctx, file.DirEntry())
+	require.NoError(t, err)
+	assert.Equal(t, "100600", meta["mode"])
+	assert.Equal(t, "existing", meta["potato"])
+}
+
+// TestVFSPermissionsFlushErrorNotImplemented checks that when the object
+// refuses SetMetadata with fs.ErrorNotImplemented the pending keys are
+// dropped without erroring the flush (the change can't be persisted).
+func TestVFSPermissionsFlushErrorNotImplemented(t *testing.T) {
+	ctx, _ := fs.AddConfig(context.Background())
+	fMock, err := mockfs.NewFs(ctx, "mock", "root", nil)
+	require.NoError(t, err)
+	f := fMock.(*mockfs.Fs)
+
+	obj := &replaceMetadataObject{
+		MemoryObject: object.NewMemoryObject("permfile", time.Now(), []byte("hello, permissions")),
+		metadata: fs.Metadata{
+			"mode": "100644",
+		},
+		setErr: fs.ErrorNotImplemented,
+	}
+	f.AddObject(obj)
+
+	opt := &vfscommon.Options{
+		Permissions: true,
+		FilePerms:   0o600,
+		DirPerms:    0o700,
+		UID:         1000,
+		GID:         1001,
+		WriteBack:   fs.Duration(10 * time.Second),
+	}
+	vfs := New(ctx, f, opt)
+	t.Cleanup(func() { vfs.Shutdown() })
+
+	require.NoError(t, vfs.Chmod("permfile", 0o600))
+	// Flush drops the pending keys for the permanent failure so the work is
+	// completed, and nothing remains queued afterwards.
+	assert.Equal(t, 1, vfs.FlushPermissions())
+	assert.Equal(t, 0, vfs.FlushPermissions())
+	// the object's metadata was not changed because SetMetadata refused
+	meta, err := fs.GetMetadata(ctx, obj)
+	require.NoError(t, err)
+	assert.Equal(t, "100644", meta["mode"])
+}
+
+// TestVFSPermissionsInMetadataIntegration checks the permission metadata
+// round-trips through an Fs which supports the PermissionsInMetadata feature.
+//
+// This is an integration test which runs on all the backends in the test
+// matrix so it must be prepared to run on backends with limited functionality
+// - backends without the feature are skipped.
+func TestVFSPermissionsInMetadataIntegration(t *testing.T) {
+	ctx, ci := fs.AddConfig(context.Background())
+	// --vfs-permissions implies --metadata, so enable it on this context too
+	// for the read-back to include the permission keys on backends (like
+	// drive) which only surface metadata fields when --metadata is set.
+	ci.Metadata = true
+	opt := vfscommon.Opt
+	opt.Permissions = true
+	r, vfs := newTestVFSOpt(t, &opt)
+	if !r.Fremote.Features().PermissionsInMetadata {
+		t.Skip("backend doesn't support permissions in metadata")
+	}
+
+	// Write a file and read back the permission metadata it has (an
+	// object which was uploaded by rclone may have a mode already).
+	r.WriteObject(ctx, "permfile", "contents", time.Now())
+	file, err := vfs.Stat("permfile")
+	require.NoError(t, err)
+	_ = file
+
+	// chmod writes the new mode to the object metadata after a flush.
+	require.NoError(t, vfs.Chmod("permfile", 0o600))
+	assert.Equal(t, 1, vfs.FlushPermissions())
+
+	// The remote object now carries the new mode - fetch it fresh from
+	// the backend (the VFS may hold a different instance which cached
+	// the pre-chmod metadata).
+	obj, err := r.Fremote.NewObject(ctx, "permfile")
+	require.NoError(t, err)
+	meta, err := fs.GetMetadata(ctx, obj)
+	require.NoError(t, err)
+	perms, found, err := fs.PermissionsFromMetadata(meta)
+	require.NoError(t, err)
+	require.True(t, found, "permissions not found in metadata after chmod")
+	assert.Equal(t, os.FileMode(0o100600), perms.Mode, "mode not written to metadata")
 }

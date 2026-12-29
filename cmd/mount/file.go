@@ -30,8 +30,8 @@ func (f *File) Attr(ctx context.Context, a *fuse.Attr) (err error) {
 	modTime := f.File.ModTime()
 	Size := uint64(f.File.Size())
 	Blocks := (Size + 511) / 512
-	a.Gid = f.File.Gid()
-	a.Uid = f.File.Uid()
+	a.Gid = f.File.GID()
+	a.Uid = f.File.UID()
 	a.Mode = f.File.Mode() &^ os.ModeAppend
 	a.Size = Size
 	a.Atime = modTime
@@ -54,7 +54,7 @@ func (f *File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse
 			err = f.File.SetModTime(time.Now())
 		}
 	}
-	if err == nil && req.Valid.Size() {
+	if req.Valid.Size() {
 		err = f.File.Truncate(int64(req.Size))
 	}
 	if err == nil && f.VFS().Opt.Permissions {

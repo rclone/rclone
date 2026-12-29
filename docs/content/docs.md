@@ -796,6 +796,24 @@ remote. Buffered changes can be flushed on demand with the
 `vfs/permissions-flush` rc command. The `mode` is not used to
 decide whether to transfer or compare objects during a sync.
 
+Note that rclone does not enforce the stored permissions for access
+checks on the mount itself - they are just reported to the kernel. If
+you want the kernel to enforce them then use `--default-permissions`
+as well.
+
+None of the main cloud backends currently support storing the `mode`,
+`uid` and `gid` keys in metadata. Backends which can do so include the
+local backend (which stores them as xattrs) and the drive backend
+(which stores them as custom properties). On other backends setting
+`--vfs-permissions` will leave the default permissions in place and
+`chmod`/`chown` will fail - check for a warning at startup. Directory
+permissions need the backend to support directory metadata, otherwise
+`chmod`/`chown` on a directory will return an error.
+
+The buffered permission changes are lost if rclone exits before the
+`--vfs-write-back` time has elapsed (for example a hard crash), so
+flush them with `vfs/permissions-flush` if that is important.
+
 Hashes are not included in system metadata as there is a well defined
 way of reading those already.
 

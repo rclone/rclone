@@ -188,7 +188,7 @@ var OptionsInfo = fs.Options{{
 }, {
 	Name:    "vfs_permissions",
 	Default: false,
-	Help:    "Read and write file permissions (mode, uid, gid) from object metadata.",
+	Help:    "Read and write file permissions (mode, uid, gid) from object metadata.\nThis only has effect on backends which support it and implies --metadata. Permission changes are written back to the object metadata in the background once --vfs-write-back elapses.",
 	Groups:  "VFS",
 }}
 

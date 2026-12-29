@@ -75,8 +75,8 @@ type Node interface {
 	SetSys(any)
 	Aux(owner any) any
 	SetAux(owner, value any)
-	Uid() uint32
-	Gid() uint32
+	UID() uint32
+	GID() uint32
 }
 
 // Check interfaces
@@ -262,9 +262,14 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 
 	// Queue for buffering permission metadata writes. This is separate
 	// from the file content cache so it works regardless of cache mode.
-	vfs.permWB = writeback.New(vfs.ctx, &vfs.Opt)
-	vfs.pendingPerm = make(map[string]fs.Metadata)
-	vfs.permHandles = make(map[string]writeback.Handle)
+	if vfs.Opt.Permissions {
+		if !f.Features().PermissionsInMetadata {
+			fs.Logf(f, "This backend doesn't support permissions in metadata so chmod/chown won't persist - see --vfs-permissions")
+		}
+		vfs.permWB = writeback.New(vfs.ctx, &vfs.Opt)
+		vfs.pendingPerm = make(map[string]fs.Metadata)
+		vfs.permHandles = make(map[string]writeback.Handle)
+	}
 
 	// Create root directory
 	vfs.root = newDir(vfs, f, nil, fsDir)
@@ -968,6 +973,10 @@ func (vfs *VFS) pendingPermFor(path string) fs.Metadata {
 // path to its object metadata. It is called by the writeback queue once the
 // keys expire, or directly when the object materializes after a write.
 //
+// The pending keys are merged into the existing object metadata before the
+// write so the change works on backends whose SetMetadata replaces the whole
+// metadata map rather than merging per-key.
+//
 // It returns a non-nil error only for transient failures so the writeback
 // queue can retry; permanent conditions drop the pending keys.
 func (vfs *VFS) _flushPerm(ctx context.Context, path string) error {
@@ -993,7 +1002,20 @@ func (vfs *VFS) _flushPerm(ctx context.Context, path string) error {
 		vfs.delPendingPerm(path)
 		return nil
 	}
-	err = setter.SetMetadata(ctx, keys)
+	// Merge the pending permission keys into the existing object metadata so
+	// that a SetMetadata which replaces the whole map doesn't wipe out other
+	// user metadata. Backends which merge per-key are unaffected.
+	metadata, err := fs.GetMetadata(ctx, entry)
+	if err != nil {
+		return err
+	}
+	if metadata == nil {
+		metadata = fs.Metadata{}
+	} else {
+		metadata = maps.Clone(metadata)
+	}
+	metadata.Merge(keys)
+	err = setter.SetMetadata(ctx, metadata)
 	if err != nil {
 		if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorNotImplemented) {
 			// The object is gone or can't be changed so drop the keys.

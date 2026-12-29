@@ -72,8 +72,8 @@ func setAttr(node vfs.Node, attr *fuse.Attr) {
 	Blocks := (Size + BlockSize - 1) / BlockSize
 	modTime := node.ModTime()
 	// set attributes
-	attr.Owner.Gid = node.Gid()
-	attr.Owner.Uid = node.Uid()
+	attr.Owner.Gid = node.GID()
+	attr.Owner.Uid = node.UID()
 	attr.Ino = node.Inode()
 	attr.Mode = getMode(node)
 	attr.Size = Size

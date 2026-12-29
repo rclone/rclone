@@ -192,8 +192,8 @@ func (f *File) _flushPermKeys() {
 	f.d.vfs.flushPerms(f._path())
 }
 
-// Uid returns the user ID of the file - satisfies os.FileInfo/Node
-func (f *File) Uid() uint32 {
+// UID returns the user ID of the file - satisfies os.FileInfo/Node
+func (f *File) UID() uint32 {
 	f._loadPerms()
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -203,8 +203,8 @@ func (f *File) Uid() uint32 {
 	return f.d.vfs.Opt.UID
 }
 
-// Gid returns the group ID of the file - satisfies os.FileInfo/Node
-func (f *File) Gid() uint32 {
+// GID returns the group ID of the file - satisfies os.FileInfo/Node
+func (f *File) GID() uint32 {
 	f._loadPerms()
 	f.mu.RLock()
 	defer f.mu.RUnlock()

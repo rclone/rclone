@@ -212,14 +212,8 @@ func (d *Dir) _setPermKeys(keys fs.Metadata) {
 	d.vfs.pendingSetPerm(d.Path(), keys)
 }
 
-// _flushPermKeys writes this directory's buffered permission keys to the
-// object metadata.
-func (d *Dir) _flushPermKeys() {
-	d.vfs.flushPerms(d.path)
-}
-
-// Uid returns the user ID of the directory - satisfies os.FileInfo/Node
-func (d *Dir) Uid() uint32 {
+// UID returns the user ID of the directory - satisfies os.FileInfo/Node
+func (d *Dir) UID() uint32 {
 	d._loadPerms()
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -229,8 +223,8 @@ func (d *Dir) Uid() uint32 {
 	return d.vfs.Opt.UID
 }
 
-// Gid returns the group ID of the directory - satisfies os.FileInfo/Node
-func (d *Dir) Gid() uint32 {
+// GID returns the group ID of the directory - satisfies os.FileInfo/Node
+func (d *Dir) GID() uint32 {
 	d._loadPerms()
 	d.mu.RLock()
 	defer d.mu.RUnlock()
