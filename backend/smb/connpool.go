@@ -85,6 +85,7 @@ type conn struct {
 	smbSession *smb2.Session
 	smbShare   *smb2.Share
 	shareName  string
+	lastUsed   time.Time
 }
 
 // Closes the connection
@@ -92,16 +93,27 @@ func (c *conn) close() (err error) {
 	if c.smbShare != nil {
 		err = c.smbShare.Umount()
 	}
-	sessionLogoffErr := c.smbSession.Logoff()
-	if err != nil {
-		return err
+	if c.smbSession != nil {
+		sessionLogoffErr := c.smbSession.Logoff()
+		if err != nil {
+			return err
+		}
+		return sessionLogoffErr
 	}
-	return sessionLogoffErr
+	return err
+}
+
+// ping checks whether the underlying SMB session responds to an Echo request.
+func (c *conn) ping() error {
+	if c.smbSession == nil {
+		return errors.New("no SMB session")
+	}
+	return c.smbSession.Echo()
 }
 
 // True if it's closed
 func (c *conn) closed() bool {
-	return c.smbSession.Echo() != nil
+	return c.ping() != nil
 }
 
 // Show that we are using a SMB session
@@ -165,18 +177,41 @@ func (c *conn) mountShare(share string) (err error) {
 // Get a SMB connection from the pool, or open a new one
 func (f *Fs) getConnection(ctx context.Context, share string) (c *conn, err error) {
 	accounting.LimitTPS(ctx)
+	var discarded []*conn
+	idleTimeout := time.Duration(f.opt.IdleTimeout)
+	now := time.Now()
 	f.poolMu.Lock()
+	if idleTimeout > 0 && len(f.pool) > 0 {
+		kept := f.pool[:0]
+		for _, candidate := range f.pool {
+			if !candidate.lastUsed.IsZero() && now.Sub(candidate.lastUsed) >= idleTimeout {
+				discarded = append(discarded, candidate)
+				continue
+			}
+			kept = append(kept, candidate)
+		}
+		clear(f.pool[len(kept):])
+		f.pool = kept
+	}
 	for len(f.pool) > 0 {
-		c = f.pool[0]
-		f.pool = f.pool[1:]
+		// Pop the most recently used connection (LIFO) so active callers reuse
+		// warm connections while genuinely idle ones age out and get closed.
+		idx := len(f.pool) - 1
+		c = f.pool[idx]
+		f.pool[idx] = nil
+		f.pool = f.pool[:idx]
 		err = c.mountShare(share)
 		if err == nil {
 			break
 		}
 		fs.Debugf(f, "Discarding unusable SMB connection: %v", err)
+		discarded = append(discarded, c)
 		c = nil
 	}
 	f.poolMu.Unlock()
+	for _, old := range discarded {
+		_ = old.close()
+	}
 	if c != nil {
 		return c, nil
 	}
@@ -209,7 +244,7 @@ func (f *Fs) putConnection(pc **conn, err error) {
 		// If not a regular SMB error then check the connection
 		if !(errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrPermission) ||
 			errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirExists)) {
-			echoErr := c.smbSession.Echo()
+			echoErr := c.ping()
 			if echoErr != nil {
 				fs.Debugf(f, "Connection failed, closing: %v", echoErr)
 				_ = c.close()
@@ -219,9 +254,10 @@ func (f *Fs) putConnection(pc **conn, err error) {
 		}
 	}
 
+	c.lastUsed = time.Now()
 	f.poolMu.Lock()
 	f.pool = append(f.pool, c)
-	if f.opt.IdleTimeout > 0 {
+	if f.opt.IdleTimeout > 0 && f.drain != nil {
 		f.drain.Reset(time.Duration(f.opt.IdleTimeout)) // nudge on the pool emptying timer
 	}
 	f.poolMu.Unlock()
@@ -233,12 +269,12 @@ func (f *Fs) drainPool(ctx context.Context) (err error) {
 	defer f.poolMu.Unlock()
 	if sessions := f.getSessions(); sessions != 0 {
 		fs.Debugf(f, "Not closing %d unused connections as %d sessions active", len(f.pool), sessions)
-		if f.opt.IdleTimeout > 0 {
+		if f.opt.IdleTimeout > 0 && f.drain != nil {
 			f.drain.Reset(time.Duration(f.opt.IdleTimeout)) // nudge on the pool emptying timer
 		}
 		return nil
 	}
-	if f.opt.IdleTimeout > 0 {
+	if f.opt.IdleTimeout > 0 && f.drain != nil {
 		f.drain.Stop()
 	}
 	if len(f.pool) != 0 {
