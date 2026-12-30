@@ -1248,6 +1248,10 @@ func (f *Fs) copyOrMove(ctx context.Context, src fs.Object, remote string, metho
 		}
 		return nil, fs.ErrorCantMove
 	}
+	// Some WebDAV servers replace collections when Overwrite is T.
+	if _, err := f.NewObject(ctx, remote); errors.Is(err, fs.ErrorIsDir) {
+		return nil, fs.ErrorIsDir
+	}
 	srcFs := srcObj.fs
 	dstPath := f.filePath(remote)
 	err := f.mkParentDir(ctx, dstPath)
@@ -1805,8 +1809,10 @@ func (o *Object) updateSimple(ctx context.Context, body io.Reader, getBody func(
 		// haven't been able to think of a better method to find out if the server has
 		// finished - ncw
 		time.Sleep(1 * time.Second)
-		// Remove failed upload
-		_ = o.Remove(ctx)
+		// A failed PUT against a collection must not delete the collection.
+		if _, checkErr := o.fs.NewObject(ctx, o.remote); !errors.Is(checkErr, fs.ErrorIsDir) {
+			_ = o.Remove(ctx)
+		}
 		return err
 	}
 	return nil
