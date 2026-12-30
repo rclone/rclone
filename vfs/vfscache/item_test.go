@@ -3,6 +3,7 @@ package vfscache
 // FIXME need to test async writeback here
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -282,6 +283,54 @@ func TestItemWriteAtExisting(t *testing.T) {
 	require.NoError(t, item.Close(nil))
 
 	checkObject(t, r, "existing", contents[:10]+"HELLO"+contents[15:95]+"THEND"+zeroes[:20]+"THEVERYEND")
+}
+
+// TestItemWriteAtDuringDownload overwrites an existing object in place while
+// the downloader fetches it for a reader. No old data may stay in the file.
+func TestItemWriteAtDuringDownload(t *testing.T) {
+	const (
+		blockSize = 64 * 1024
+		blocks    = 32
+	)
+	r, c := newItemTestCache(t)
+	_, obj, item := newFileLength(t, r, c, "existing", blocks*blockSize)
+	require.NoError(t, item.Open(obj)) // writer
+	require.NoError(t, item.Open(obj)) // reader
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 32*1024)
+		for off := int64(0); off < blocks*blockSize; off += int64(len(buf)) {
+			_, err := item.ReadAt(buf, off)
+			assert.NoError(t, err)
+		}
+	}()
+	want := bytes.Repeat([]byte{0xa5}, blocks*blockSize)
+	for off := 0; off < len(want); off += blockSize {
+		_, err := item.WriteAt(want[off:off+blockSize], int64(off))
+		require.NoError(t, err)
+	}
+	<-done
+	require.NoError(t, item.Close(nil))
+	require.NoError(t, item.Close(nil))
+
+	o, err := r.Fremote.NewObject(context.Background(), "existing")
+	require.NoError(t, err)
+	in, err := o.Open(context.Background())
+	require.NoError(t, err)
+	defer func() { _ = in.Close() }()
+	var got bytes.Buffer
+	_, err = got.ReadFrom(in)
+	require.NoError(t, err)
+	stale := 0
+	for _, b := range got.Bytes() {
+		if b != 0xa5 {
+			stale++
+		}
+	}
+	assert.Equal(t, len(want), got.Len())
+	assert.Zero(t, stale, "bytes of old data in the uploaded file")
 }
 
 func TestItemLoadMeta(t *testing.T) {
