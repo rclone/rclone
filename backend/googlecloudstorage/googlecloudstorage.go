@@ -122,6 +122,9 @@ func init() {
 			Name: "object_acl",
 			Help: "Access Control List for new objects.",
 			Examples: []fs.OptionExample{{
+				Value: "ignore",
+				Help:  "Use the bucket's default object ACL.",
+			}, {
 				Value: "authenticatedRead",
 				Help:  "Object owner gets OWNER access.\nAll Authenticated Users get READER access.",
 			}, {
@@ -1086,6 +1089,11 @@ func (f *Fs) checkBucket(ctx context.Context, bucket string) error {
 	return f.makeBucket(ctx, bucket)
 }
 
+// useObjectACL reports whether requests should specify a predefined object ACL.
+func (f *Fs) useObjectACL() bool {
+	return !f.opt.BucketPolicyOnly && f.opt.ObjectACL != "ignore"
+}
+
 // Rmdir deletes the bucket if the fs is at the root
 //
 // Returns an error if it isn't empty: Error 409: The bucket you tried
@@ -1161,7 +1169,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	}
 
 	rewriteRequest := f.svc.Objects.Rewrite(srcBucket, srcPath, dstBucket, dstPath, dstObject)
-	if !f.opt.BucketPolicyOnly {
+	if f.useObjectACL() {
 		rewriteRequest.DestinationPredefinedAcl(f.opt.ObjectACL)
 	}
 	var rewriteResponse *storage.RewriteResponse
@@ -1360,7 +1368,7 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) (err error) 
 	var newObject *storage.Object
 	err = o.fs.pacer.Call(func() (bool, error) {
 		copyObject := o.fs.svc.Objects.Copy(bucket, bucketPath, bucket, bucketPath, object)
-		if !o.fs.opt.BucketPolicyOnly {
+		if o.fs.useObjectACL() {
 			copyObject.DestinationPredefinedAcl(o.fs.opt.ObjectACL)
 		}
 		copyObject = copyObject.Context(ctx)
@@ -1484,7 +1492,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	var newObject *storage.Object
 	err = o.fs.pacer.CallNoRetry(func() (bool, error) {
 		insertObject := o.fs.svc.Objects.Insert(bucket, &object).Media(in, googleapi.ContentType("")).Name(object.Name)
-		if !o.fs.opt.BucketPolicyOnly {
+		if o.fs.useObjectACL() {
 			insertObject.PredefinedAcl(o.fs.opt.ObjectACL)
 		}
 		insertObject = insertObject.Context(ctx)
