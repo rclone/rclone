@@ -15,12 +15,13 @@ import (
 )
 
 func TestNewDialerMultipathTCP(t *testing.T) {
+	// MultipathTCP reports the preference without checking OS support.
 	for _, godebug := range []string{"multipathtcp=0", "multipathtcp=1"} {
 		for _, enabled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/enabled=%t", godebug, enabled), func(t *testing.T) {
 				t.Setenv("GODEBUG", godebug)
 				ctx, ci := fs.AddConfig(context.Background())
-				ci.MultipathTCP = enabled
+				ci.MPTCP = enabled
 				assert.Equal(t, enabled, NewDialer(ctx).MultipathTCP())
 			})
 		}
@@ -42,7 +43,7 @@ func TestDialerMultipathTCPFallback(t *testing.T) {
 	defer server.Close()
 
 	ctx, ci := fs.AddConfig(context.Background())
-	ci.MultipathTCP = true
+	ci.MPTCP = true
 	transport := NewTransport(ctx)
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}

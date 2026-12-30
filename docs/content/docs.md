@@ -2476,6 +2476,41 @@ if you are reading and writing to an OS X filing system this will be
 
 This command line flag allows you to override that computed default.
 
+### --mptcp
+
+Use Multipath TCP (MPTCP) for outgoing connections on Linux. This is disabled
+by default and can also be set with `RCLONE_MPTCP=true`.
+
+MPTCP can use multiple network paths for a single connection, for example to
+keep a transfer running when switching networks. It requires a kernel with
+MPTCP support and a server that supports MPTCP. Otherwise connections fall
+back to ordinary TCP. This option has no effect on other operating systems.
+
+This applies to connections made with rclone's shared dialer, including
+HTTP CONNECT and SOCKS5 proxy connections. With a proxy, MPTCP is negotiated
+with the proxy, not the destination server. Third-party SDKs that create
+their own network transport will not pick up this option. For those SDKs,
+see [`mptcpize run` and other alternatives in the MPTCP application setup
+guide](https://www.mptcp.dev/setup.html#force-applications-to-use-mptcp).
+`mptcpize` works with dynamically linked libc networking, not Go's standard
+networking. Independent Go dialers can use `GODEBUG=multipathtcp=1` unless
+they explicitly override it.
+
+There is no multipath benefit when only one network path is available.
+Using additional paths requires a configured MPTCP path manager and routing;
+see the [Linux MPTCP setup guide](https://www.mptcp.dev/setup.html).
+This flag does not configure network interfaces or paths.
+Restrictive firewalls or middleboxes can delay connections before TCP
+fallback; disable this option if connections become slower or unreliable.
+`--bind` selects the source IP of the initial connection. The kernel may
+create additional subflows using other local IPs and interfaces.
+When using `--dscp`, check that traffic class settings work as expected
+on your network paths.
+
+This option takes precedence over `GODEBUG=multipathtcp` for these outgoing
+connections. It does not change the MPTCP settings of listeners used by
+`rclone serve`.
+
 ### --multi-thread-write-buffer-size SizeSuffix
 
 When transferring with multiple threads, rclone will buffer the specified
@@ -2564,32 +2599,6 @@ If the backend has a `--backend-upload-concurrency` setting (eg
 `--s3-upload-concurrency`) then this setting will be used as the
 number of transfers instead if it is larger than the value of
 `--multi-thread-streams` or `--multi-thread-streams` isn't set.
-
-### --multipath-tcp
-
-Use Multipath TCP (MPTCP) for outgoing connections on Linux. This is disabled
-by default and can also be set with `RCLONE_MULTIPATH_TCP=true`.
-
-MPTCP can use multiple network paths for a single connection, for example to
-keep a transfer running when switching networks. It requires a kernel with
-MPTCP support and a server that supports MPTCP. Otherwise connections fall
-back to ordinary TCP. This option has no effect on other operating systems.
-
-This applies to connections made with rclone's shared dialer, including
-HTTP CONNECT and SOCKS5 proxy connections. With a proxy, MPTCP is negotiated
-with the proxy, not the destination server. Backends using their own dialers
-may not honour this option.
-
-There is no multipath benefit when only one network path is available.
-Restrictive firewalls or middleboxes can delay connections before TCP
-fallback; disable this option if connections become slower or unreliable.
-Binding to a particular local IP with `--bind` can restrict the paths
-available to MPTCP. When using `--dscp`, check that traffic class settings
-work as expected on your network paths.
-
-This option takes precedence over `GODEBUG=multipathtcp` for these outgoing
-connections. It does not change the MPTCP settings of listeners used by
-`rclone serve`.
 
 ### --name-transform stringArray
 

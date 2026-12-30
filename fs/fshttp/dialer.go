@@ -33,7 +33,7 @@ func NewDialer(ctx context.Context) *Dialer {
 		timeout: time.Duration(ci.Timeout),
 		tclass:  int(ci.TrafficClass),
 	}
-	dialer.SetMultipathTCP(ci.MultipathTCP)
+	dialer.SetMultipathTCP(ci.MPTCP)
 	if ci.BindAddr != nil {
 		dialer.Dialer.LocalAddr = &net.TCPAddr{IP: ci.BindAddr}
 	}
