@@ -928,17 +928,35 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	})
 	var usedUpstreams []*upstream.Fs
 	var fserr error
-	for i, err := range errs {
+	for _, err := range errs {
 		if err != nil && err != fs.ErrorIsFile {
 			return nil, err
 		}
-		// Only the upstreams returns ErrorIsFile would be used if any
+		// Remember whether any upstream found a file at this path.
 		if err == fs.ErrorIsFile {
-			usedUpstreams = append(usedUpstreams, upstreams[i])
 			fserr = fs.ErrorIsFile
 		}
 	}
 	if fserr == nil {
+		usedUpstreams = upstreams
+	} else {
+		// File roots use the parent directory for every upstream.
+		root = path.Dir(root)
+		if root == "." || root == "/" {
+			root = ""
+		}
+		multithread(len(upstreams), func(i int) {
+			if errs[i] == fs.ErrorIsFile {
+				upstreams[i].RootPath = root
+			} else {
+				upstreams[i], errs[i] = upstream.New(ctx, opt.Upstreams[i], root, opt)
+			}
+		})
+		for _, err := range errs {
+			if err != nil && err != fs.ErrorIsFile {
+				return nil, err
+			}
+		}
 		usedUpstreams = upstreams
 	}
 
@@ -947,13 +965,6 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		root:      root,
 		opt:       *opt,
 		upstreams: usedUpstreams,
-	}
-	// Correct root if definitely pointing to a file
-	if fserr == fs.ErrorIsFile {
-		f.root = path.Dir(f.root)
-		if f.root == "." || f.root == "/" {
-			f.root = ""
-		}
 	}
 	err = upstream.Prepare(f.upstreams)
 	if err != nil {
