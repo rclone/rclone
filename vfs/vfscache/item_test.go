@@ -338,10 +338,10 @@ func TestItemReload(t *testing.T) {
 	delete(c.item, item.name)
 	c.mu.Unlock()
 
-	// Reload the item so we have to load the metadata and restart
+	// Reload the cache so we have to load the metadata and restart
 	// the transfer
-	item2, _ := c._get("existing")
-	require.NoError(t, item2.reload(context.Background()))
+	require.NoError(t, c.reload(context.Background()))
+	item2, _ := c.get("existing")
 	assert.False(t, item2.IsDirty())
 
 	// Check that the item is different

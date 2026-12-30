@@ -52,6 +52,7 @@ type Cache struct {
 	hashOption *fs.HashesOption     // corresponding OpenOption
 	writeback  *writeback.WriteBack // holds Items for writeback
 	avFn       AddVirtualFn         // if set, can be called to add dir entries
+	storeFn    StoreFn              // if set, called with objects uploaded for reloaded items
 
 	mu            sync.Mutex       // protects the following variables
 	cond          sync.Cond        // cond lock for synchronous cache cleaning
@@ -75,9 +76,12 @@ type AddVirtualFn func(remote string, size int64, isDir bool) error
 
 // New creates a new cache hierarchy for fremote
 //
+// If storeFn is set it is called with each object uploaded from items
+// which were still dirty when the cache was loaded.
+//
 // This starts background goroutines which can be cancelled with the
 // context passed in.
-func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVirtualFn) (*Cache, error) {
+func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVirtualFn, storeFn StoreFn) (*Cache, error) {
 	// Get cache root path.
 	// We need it in two variants: OS path as an absolute path with UNC prefix,
 	// OS-specific path separators, and encoded with OS-specific encoder. Standard path
@@ -130,6 +134,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 		hashOption: hashOption,
 		writeback:  writeback.New(ctx, opt),
 		avFn:       avFn,
+		storeFn:    storeFn,
 	}
 
 	// load in the cache and metadata off disk
@@ -540,23 +545,38 @@ func (c *Cache) walk(dir string, fn func(osPath string, fi os.FileInfo, name str
 // It iterates the files first then metadata trees. It doesn't expect
 // to find any new items iterating the metadata but it will clear up
 // orphan files.
+//
+// All the dirty items are added to the directory listings before any of
+// them are uploaded. The VFS doesn't have its cache yet, so it mustn't
+// read directories once files in them have been uploaded.
 func (c *Cache) reload(ctx context.Context) error {
+	var dirty []*Item
 	for _, dir := range []string{c.root, c.metaRoot} {
 		err := c.walk(dir, func(osPath string, fi os.FileInfo, name string) error {
 			if fi.IsDir() {
 				return nil
 			}
 			item, found := c.get(name)
-			if !found {
-				err := item.reload(ctx)
+			if !found && item.IsDirty() {
+				dirty = append(dirty, item)
+				size, err := item.GetSize()
+				if err == nil {
+					err = c.AddVirtual(item.name, size, false)
+				}
 				if err != nil {
-					fs.Errorf(name, "vfs cache: failed to reload item: %v", err)
+					fs.Errorf(name, "vfs cache: failed to add virtual dir entry: %v", err)
 				}
 			}
 			return nil
 		})
 		if err != nil {
 			return fmt.Errorf("failed to walk cache %q: %w", dir, err)
+		}
+	}
+	for _, item := range dirty {
+		err := item.reload(ctx)
+		if err != nil {
+			fs.Errorf(item.name, "vfs cache: failed to reload item: %v", err)
 		}
 	}
 	return nil
