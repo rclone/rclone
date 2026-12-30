@@ -2565,6 +2565,32 @@ If the backend has a `--backend-upload-concurrency` setting (eg
 number of transfers instead if it is larger than the value of
 `--multi-thread-streams` or `--multi-thread-streams` isn't set.
 
+### --multipath-tcp
+
+Use Multipath TCP (MPTCP) for outgoing connections on Linux. This is disabled
+by default and can also be set with `RCLONE_MULTIPATH_TCP=true`.
+
+MPTCP can use multiple network paths for a single connection, for example to
+keep a transfer running when switching networks. It requires a kernel with
+MPTCP support and a server that supports MPTCP. Otherwise connections fall
+back to ordinary TCP. This option has no effect on other operating systems.
+
+This applies to connections made with rclone's shared dialer, including
+HTTP CONNECT and SOCKS5 proxy connections. With a proxy, MPTCP is negotiated
+with the proxy, not the destination server. Backends using their own dialers
+may not honour this option.
+
+There is no multipath benefit when only one network path is available.
+Restrictive firewalls or middleboxes can delay connections before TCP
+fallback; disable this option if connections become slower or unreliable.
+Binding to a particular local IP with `--bind` can restrict the paths
+available to MPTCP. When using `--dscp`, check that traffic class settings
+work as expected on your network paths.
+
+This option takes precedence over `GODEBUG=multipathtcp` for these outgoing
+connections. It does not change the MPTCP settings of listeners used by
+`rclone serve`.
+
 ### --name-transform stringArray
 
 `--name-transform` introduces path name transformations for
