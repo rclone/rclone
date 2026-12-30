@@ -368,10 +368,13 @@ func loadAuthorizedKeys(authorizedKeysPath string) (authorizedKeysMap map[string
 	authorizedKeysMap = make(map[string]struct{})
 	for len(authorizedKeysBytes) > 0 {
 		pubKey, _, _, rest, err := ssh.ParseAuthorizedKey(authorizedKeysBytes)
-		if err == nil {
-			authorizedKeysMap[string(pubKey.Marshal())] = struct{}{}
-			authorizedKeysBytes = bytes.TrimSpace(rest)
+		if err != nil {
+			// ParseAuthorizedKey skips lines it can't parse, so an
+			// error means there are no more keys
+			break
 		}
+		authorizedKeysMap[string(pubKey.Marshal())] = struct{}{}
+		authorizedKeysBytes = bytes.TrimSpace(rest)
 	}
 	return authorizedKeysMap, nil
 }

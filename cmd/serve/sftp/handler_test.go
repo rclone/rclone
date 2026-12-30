@@ -38,6 +38,7 @@ func startTestSSHClient(t *testing.T, vfsOpt *vfscommon.Options) *ssh.Client {
 	opt.ListenAddr = testBindAddress
 	opt.User = testUser
 	opt.Pass = testPass
+	opt.AuthorizedKeys = "" // don't read the user's own authorized_keys
 
 	w, err := newServer(ctx, f, &opt, vfsOpt, &proxy.Opt)
 	require.NoError(t, err)
