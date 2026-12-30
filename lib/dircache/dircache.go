@@ -6,6 +6,7 @@ package dircache
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -16,11 +17,20 @@ import (
 	"github.com/rclone/rclone/fs"
 )
 
+// aliasSet keeps the most recently put path at the front.
+type aliasSet struct {
+	paths  list.List
+	byPath map[string]*list.Element
+}
+
 // DirCache caches paths to directory IDs and vice versa
 type DirCache struct {
-	cacheMu  sync.RWMutex // protects cache and invCache
+	cacheMu  sync.RWMutex // protects cache, invCache and aliases
 	cache    map[string]string
 	invCache map[string]string
+
+	allowAliases bool
+	aliases      map[string]*aliasSet // only IDs with multiple paths
 
 	mu           sync.Mutex // protects the below
 	fs           DirCacher  // Interface to find and make directories
@@ -61,6 +71,15 @@ func New(root string, trueRootID string, fs DirCacher) *DirCache {
 	d.Flush()
 	d.ResetRoot()
 	return d
+}
+
+// NewWithAliases makes a cache for backends where several paths can
+// reach the same directory. GetInv returns the most recently put
+// path still in the cache.
+func NewWithAliases(root, trueRootID string, fs DirCacher) *DirCache {
+	dc := New(root, trueRootID, fs)
+	dc.allowAliases = true
+	return dc
 }
 
 // String returns the directory cache in string form for debugging
@@ -110,9 +129,54 @@ func (dc *DirCache) GetInv(id string) (path string, ok bool) {
 	return path, ok
 }
 
-// Put a (path, directory ID) pair into the cache
+// putAlias records a path conflict with cacheMu held.
+func (dc *DirCache) putAlias(id, oldPath, path string) {
+	if dc.aliases == nil {
+		dc.aliases = make(map[string]*aliasSet)
+	}
+	set := dc.aliases[id]
+	if set == nil {
+		set = &aliasSet{byPath: make(map[string]*list.Element)}
+		set.byPath[oldPath] = set.paths.PushFront(oldPath)
+		dc.aliases[id] = set
+	}
+	if elem := set.byPath[path]; elem != nil {
+		set.paths.MoveToFront(elem)
+	} else {
+		set.byPath[path] = set.paths.PushFront(path)
+	}
+}
+
+// deleteInverse removes path and restores the previous alias, if any.
+// Call with cacheMu held.
+func (dc *DirCache) deleteInverse(path, id string) {
+	set := dc.aliases[id]
+	if set == nil {
+		delete(dc.invCache, id)
+		return
+	}
+	set.paths.Remove(set.byPath[path])
+	delete(set.byPath, path)
+	dc.invCache[id] = set.paths.Front().Value.(string)
+	if set.paths.Len() == 1 {
+		delete(dc.aliases, id)
+	}
+}
+
+// Put stores a pair, replacing any previous ID for the path and,
+// unless aliases are enabled, any previous path for the ID.
 func (dc *DirCache) Put(path, id string) {
 	dc.cacheMu.Lock()
+	if oldID, ok := dc.cache[path]; ok && oldID != id {
+		dc.deleteInverse(path, oldID)
+	}
+	if oldPath, ok := dc.invCache[id]; ok && oldPath != path {
+		if dc.allowAliases {
+			dc.putAlias(id, oldPath, path)
+		} else {
+			delete(dc.cache, oldPath)
+		}
+	}
 	dc.cache[path] = id
 	dc.invCache[id] = path
 	dc.cacheMu.Unlock()
@@ -123,6 +187,7 @@ func (dc *DirCache) Flush() {
 	dc.cacheMu.Lock()
 	dc.cache = make(map[string]string)
 	dc.invCache = make(map[string]string)
+	dc.aliases = nil
 	dc.cacheMu.Unlock()
 }
 
@@ -155,7 +220,7 @@ func (dc *DirCache) FlushDir(dir string) {
 	ID, ok := dc.cache[dir]
 	if ok {
 		delete(dc.cache, dir)
-		delete(dc.invCache, ID)
+		dc.deleteInverse(dir, ID)
 	}
 
 	// And any sub directories
@@ -163,7 +228,7 @@ func (dc *DirCache) FlushDir(dir string) {
 	for key, ID := range dc.cache {
 		if strings.HasPrefix(key, dir) {
 			delete(dc.cache, key)
-			delete(dc.invCache, ID)
+			dc.deleteInverse(key, ID)
 		}
 	}
 
