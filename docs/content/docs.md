@@ -2492,9 +2492,9 @@ with the proxy, not the destination server. Third-party SDKs that create
 their own network transport will not pick up this option. For those SDKs,
 see [`mptcpize run` and other alternatives in the MPTCP application setup
 guide](https://www.mptcp.dev/setup.html#force-applications-to-use-mptcp).
-`mptcpize` works with dynamically linked libc networking, not Go's standard
-networking. Independent Go dialers can use `GODEBUG=multipathtcp=1` unless
-they explicitly override it.
+`mptcpize` v0.14 and later also enable MPTCP for Go's standard networking
+by setting `GODEBUG=multipathtcp=1`. Independent Go dialers can use this
+setting unless they explicitly override it.
 
 There is no multipath benefit when only one network path is available.
 Using additional paths requires a configured MPTCP path manager and routing;
