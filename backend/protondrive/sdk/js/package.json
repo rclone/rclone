@@ -1,0 +1,15 @@
+{
+  "name": "rclone-protondrive-sdk",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@protontech/drive-sdk": "0.25.0",
+    "web-streams-polyfill": "4.3.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

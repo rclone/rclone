@@ -15,13 +15,16 @@ features:
 - About
 - CanHaveEmptyDirectories
 - CleanUp
+- Copy
 - DirCacheFlush
 - DirMove
 - Disconnect
 - Move
 - NoMultiThreading
 - Purge
+- PutStream
 - ReadMimeType
+- Shutdown
 hashes:
 - sha1
 precision: 1000000000
