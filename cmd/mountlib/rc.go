@@ -25,6 +25,9 @@ var (
 
 // ResolveMountMethod returns mount function by name
 func ResolveMountMethod(mountType string) (string, MountFn) {
+	mountMu.Lock()
+	defer mountMu.Unlock()
+
 	if mountType != "" {
 		return mountType, mountFns[mountType]
 	}
@@ -121,10 +124,6 @@ func mountRc(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	}
 
 	mountType, err := in.GetString("mountType")
-
-	mountMu.Lock()
-	defer mountMu.Unlock()
-
 	if err != nil {
 		mountType = ""
 	}
@@ -133,7 +132,7 @@ func mountRc(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 		return nil, errors.New("mount option specified is not registered, or is invalid")
 	}
 
-	// Get Fs.fs to be mounted from fs parameter in the params
+	// Open the remote outside mountMu since this can block on network I/O.
 	fdst, err := rc.GetFs(ctx, in)
 	if err != nil {
 		return nil, err
@@ -150,6 +149,10 @@ func mountRc(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 
 	mnt := NewMountPoint(mountFn, mountPoint, fdst, &mountOpt, &vfsOpt)
 	mnt.Ctx = ctx
+
+	mountMu.Lock()
+	defer mountMu.Unlock()
+
 	_, err = mnt.Mount()
 	if err != nil {
 		fs.Logf(nil, "mount FAILED: %v", err)
