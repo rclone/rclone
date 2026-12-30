@@ -22,6 +22,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/chunkedreader"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
@@ -205,24 +206,19 @@ func NewFs(ctx context.Context, name, rpath string, m configmap.Mapper) (fs.Fs, 
 		return nil, errors.New("can't point press remote at itself - check the value of the remote setting")
 	}
 
-	wInfo, wName, wPath, wConfig, err := fs.ConfigFs(remote)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse remote %q to wrap: %w", remote, err)
-	}
-
 	// Strip trailing slashes if they exist in rpath
 	rpath = strings.TrimRight(rpath, "\\/")
 
 	// First, check for a file
 	// If a metadata file was found, return an error. Otherwise, check for a directory
-	remotePath := fspath.JoinRootPath(wPath, makeMetadataName(rpath))
-	wrappedFs, err := wInfo.NewFs(ctx, wName, remotePath, wConfig)
+	remotePath := fspath.JoinRootPath(remote, makeMetadataName(rpath))
+	wrappedFs, err := cache.Get(ctx, remotePath)
 	if err != fs.ErrorIsFile {
-		remotePath = fspath.JoinRootPath(wPath, rpath)
-		wrappedFs, err = wInfo.NewFs(ctx, wName, remotePath, wConfig)
+		remotePath = fspath.JoinRootPath(remote, rpath)
+		wrappedFs, err = cache.Get(ctx, remotePath)
 	}
 	if err != nil && err != fs.ErrorIsFile {
-		return nil, fmt.Errorf("failed to make remote %s:%q to wrap: %w", wName, remotePath, err)
+		return nil, fmt.Errorf("failed to make remote %q to wrap: %w", remotePath, err)
 	}
 
 	compressionMode := compressionModeFromName(opt.CompressionMode)
@@ -256,6 +252,7 @@ func NewFs(ctx context.Context, name, rpath string, m configmap.Mapper) (fs.Fs, 
 		mode:        compressionMode,
 		modeHandler: modeHandler,
 	}
+	cache.PinUntilFinalized(f.Fs, f)
 	// Correct root if definitely pointing to a file
 	if err == fs.ErrorIsFile {
 		f.root = path.Dir(f.root)
