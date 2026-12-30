@@ -300,6 +300,11 @@ func (f *Fs) createUpload(ctx context.Context, name string, size int64, parentID
 		req.Header.Set("upload-metadata", fmt.Sprintf("name %s,no-torrent %s,parent_id %s,updated-at %s", b64name, b64true, b64parentID, b64modifiedAt))
 		fs.OpenOptionAddHTTPHeaders(req.Header, options)
 		resp, err := f.oAuthClient.Do(req)
+		if resp != nil && resp.Body != nil {
+			defer func() {
+				_ = resp.Body.Close()
+			}()
+		}
 		retry, err := shouldRetry(ctx, err)
 		if retry {
 			return true, err
@@ -405,6 +410,11 @@ func (f *Fs) getServerOffset(ctx context.Context, location string) (offset int64
 		return 0, err
 	}
 	resp, err := f.oAuthClient.Do(req)
+	if resp != nil && resp.Body != nil {
+		defer func() {
+			_ = resp.Body.Close()
+		}()
+	}
 	if err != nil {
 		return 0, err
 	}
