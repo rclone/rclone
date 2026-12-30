@@ -19,12 +19,14 @@ import (
 
 // Implement the sshClient interface for external ssh programs
 type sshClientExternal struct {
-	f       *Fs
+	ssh     fs.SpaceSepList // the ssh command to run
+	name    string          // name of the backend for logging
 	session *sshSessionExternal
 }
 
 func (f *Fs) newSSHClientExternal() (sshClient, error) {
-	return &sshClientExternal{f: f}, nil
+	// Don't refer to f, as pooled connections must not keep it alive
+	return &sshClientExternal{ssh: f.opt.SSH, name: f.String()}, nil
 }
 
 // Wait for connection to close
@@ -50,12 +52,12 @@ func (s *sshClientExternal) Close() error {
 
 // NewSession makes a new external SSH connection
 func (s *sshClientExternal) NewSession() (sshSession, error) {
-	session := s.f.newSSHSessionExternal()
+	session := newSSHSessionExternal(s.ssh, s.name)
 	if s.session == nil {
 		// Store the first session so Wait() and Close() can use it
 		s.session = session
 	} else {
-		fs.Debugf(s.f, "ssh external: creating additional session")
+		fs.Debugf(s.name, "ssh external: creating additional session")
 	}
 	return session, nil
 }
@@ -67,7 +69,7 @@ func (s *sshClientExternal) CanReuse() bool {
 	}
 	exited := s.session.exited()
 	canReuse := !exited && s.session.runningSFTP
-	// fs.Debugf(s.f, "ssh external: CanReuse %v, exited=%v runningSFTP=%v", canReuse, exited, s.session.runningSFTP)
+	// fs.Debugf(s.name, "ssh external: CanReuse %v, exited=%v runningSFTP=%v", canReuse, exited, s.session.runningSFTP)
 	return canReuse
 }
 
@@ -76,7 +78,7 @@ var _ sshClient = &sshClientExternal{}
 
 // implement the sshSession interface for external ssh binary
 type sshSessionExternal struct {
-	f           *Fs
+	name        string // name of the backend for logging
 	cmd         *exec.Cmd
 	cancel      func()
 	startCalled bool
@@ -87,8 +89,12 @@ type sshSessionExternal struct {
 }
 
 func (f *Fs) newSSHSessionExternal() *sshSessionExternal {
+	return newSSHSessionExternal(f.opt.SSH, f.String())
+}
+
+func newSSHSessionExternal(sshCommand fs.SpaceSepList, name string) *sshSessionExternal {
 	s := &sshSessionExternal{
-		f: f,
+		name: name,
 	}
 
 	// Make a cancellation function for this to call in Close()
@@ -98,7 +104,7 @@ func (f *Fs) newSSHSessionExternal() *sshSessionExternal {
 	// Connect to a remote host and request the sftp subsystem via
 	// the 'ssh' command. This assumes that passwordless login is
 	// correctly configured.
-	ssh := slices.Clone(s.f.opt.SSH)
+	ssh := slices.Clone(sshCommand)
 	s.cmd = exec.CommandContext(ctx, ssh[0], ssh[1:]...)
 
 	// Allow the command a short time only to shut down
@@ -133,7 +139,7 @@ func (s *sshSessionExternal) Start(cmd string) error {
 		s.runningSFTP = false
 	}
 
-	fs.Debugf(s.f, "ssh external: running: %v", fs.SpaceSepList(s.cmd.Args))
+	fs.Debugf(s.name, "ssh external: running: %v", fs.SpaceSepList(s.cmd.Args))
 
 	// start the process
 	err := fs.CheckExec(s.cmd)
@@ -194,9 +200,9 @@ func (s *sshSessionExternal) Wait() error {
 		s.waitErr = s.cmd.Wait()
 		s.hasExited.Store(true)
 		if s.waitErr == nil {
-			fs.Debugf(s.f, "ssh external: command exited OK")
+			fs.Debugf(s.name, "ssh external: command exited OK")
 		} else {
-			fs.Debugf(s.f, "ssh external: command exited with error: %v", s.waitErr)
+			fs.Debugf(s.name, "ssh external: command exited with error: %v", s.waitErr)
 		}
 	})
 	return s.waitErr
@@ -216,7 +222,7 @@ func (s *sshSessionExternal) Run(cmd string) error {
 
 // Close the external ssh
 func (s *sshSessionExternal) Close() error {
-	fs.Debugf(s.f, "ssh external: close")
+	fs.Debugf(s.name, "ssh external: close")
 	// Cancel the context which kills the process
 	s.cancel()
 	// Wait for it to finish

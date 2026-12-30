@@ -17,12 +17,14 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/pkg/sftp"
 	"github.com/rclone/rclone/fs"
@@ -57,6 +59,7 @@ var (
 	currentUser          = env.CurrentUser()
 	posixWinAbsPathRegex = regexp.MustCompile(`^/[a-zA-Z]\:($|/)`) // E.g. "/C:" or anything starting with "/C:/"
 	unixShellEscapeRegex = regexp.MustCompile("[^A-Za-z0-9_.,:/\\@\u0080-\uFFFFFFFF\n-]")
+	errFreed             = errors.New("sftp: backend has been freed")
 )
 
 func init() {
@@ -716,8 +719,7 @@ type Fs struct {
 	url          string
 	mkdirLock    *stringLock
 	cachedHashes *hash.Set
-	poolMu       sync.Mutex
-	pool         []*conn
+	pool         *connPool
 	drain        *time.Timer // used to drain the pool when we stop using the connections
 	pacer        *fs.Pacer   // pacer for operations
 	savedpswd    string
@@ -763,6 +765,25 @@ type conn struct {
 	sshClient  sshClient
 	sftpClient *sftp.Client
 	err        chan error
+}
+
+// connPool holds the idle connections. It doesn't refer to the Fs, so
+// it can be closed once the Fs is garbage collected.
+type connPool struct {
+	mu    sync.Mutex
+	conns []*conn
+}
+
+// closeAll closes every connection in the pool
+func (p *connPool) closeAll() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range p.conns {
+		if c.closed() == nil {
+			_ = c.close()
+		}
+	}
+	p.conns = nil
 }
 
 // Wait for connection to close
@@ -925,10 +946,10 @@ func (f *Fs) getSftpConnection(ctx context.Context) (c *conn, err error) {
 	if f.opt.Connections > 0 {
 		f.tokens.Get()
 	}
-	f.poolMu.Lock()
-	for len(f.pool) > 0 {
-		c = f.pool[0]
-		f.pool = f.pool[1:]
+	f.pool.mu.Lock()
+	for len(f.pool.conns) > 0 {
+		c = f.pool.conns[0]
+		f.pool.conns = f.pool.conns[1:]
 		err := c.closed()
 		if err == nil {
 			break
@@ -936,7 +957,7 @@ func (f *Fs) getSftpConnection(ctx context.Context) (c *conn, err error) {
 		fs.Errorf(f, "Discarding closed SSH connection: %v", err)
 		c = nil
 	}
-	f.poolMu.Unlock()
+	f.pool.mu.Unlock()
 	if c != nil {
 		return c, nil
 	}
@@ -992,20 +1013,20 @@ func (f *Fs) putSftpConnection(pc **conn, err error) {
 			fs.Debugf(f, "Connection OK after error: %v", err)
 		}
 	}
-	f.poolMu.Lock()
-	f.pool = append(f.pool, c)
+	f.pool.mu.Lock()
+	f.pool.conns = append(f.pool.conns, c)
 	if f.opt.IdleTimeout > 0 {
 		f.drain.Reset(time.Duration(f.opt.IdleTimeout)) // nudge on the pool emptying timer
 	}
-	f.poolMu.Unlock()
+	f.pool.mu.Unlock()
 }
 
 // Drain the pool of any connections
 func (f *Fs) drainPool(ctx context.Context) (err error) {
-	f.poolMu.Lock()
-	defer f.poolMu.Unlock()
+	f.pool.mu.Lock()
+	defer f.pool.mu.Unlock()
 	if sessions := f.getSessions(); sessions != 0 {
-		fs.Debugf(f, "Not closing %d unused connections as %d sessions active", len(f.pool), sessions)
+		fs.Debugf(f, "Not closing %d unused connections as %d sessions active", len(f.pool.conns), sessions)
 		if f.opt.IdleTimeout > 0 {
 			f.drain.Reset(time.Duration(f.opt.IdleTimeout)) // nudge on the pool emptying timer
 		}
@@ -1014,19 +1035,19 @@ func (f *Fs) drainPool(ctx context.Context) (err error) {
 	if f.opt.IdleTimeout > 0 {
 		f.drain.Stop()
 	}
-	if len(f.pool) != 0 {
-		fs.Debugf(f, "Closing %d unused connections", len(f.pool))
+	if len(f.pool.conns) != 0 {
+		fs.Debugf(f, "Closing %d unused connections", len(f.pool.conns))
 	}
-	for i, c := range f.pool {
+	for i, c := range f.pool.conns {
 		if cErr := c.closed(); cErr == nil {
 			cErr = c.close()
 			if cErr != nil {
 				fs.Debugf(f, "Ignoring error closing connection: %v", cErr)
 			}
 		}
-		f.pool[i] = nil
+		f.pool.conns[i] = nil
 	}
-	f.pool = nil
+	f.pool.conns = nil
 	return nil
 }
 
@@ -1199,7 +1220,14 @@ func formatPinnedFingerprints(algo string, keys [][]byte) string {
 // commit once its authentication succeeds. A nil pending disables
 // accept-on-first-use, making the callback validate-only.
 func (f *Fs) hostKeyCallback(pending **pendingKey) ssh.HostKeyCallback {
+	// Connections keep their config, so refer to f weakly to let it
+	// be garbage collected
+	wf := weak.Make(f)
 	return func(hostname string, _ net.Addr, key ssh.PublicKey) error {
+		f := wf.Value()
+		if f == nil {
+			return errFreed
+		}
 		// SSH host certificates cannot be byte-pinned meaningfully: the
 		// certificate changes whenever it's re-signed even though the
 		// underlying CA is unchanged.
@@ -1329,6 +1357,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	f := &Fs{
 		ci: fs.GetConfig(ctx),
 	}
+	wf := weak.Make(f)
 	// Parse config into Options struct
 	opt := new(Options)
 	err := configstruct.Set(m, opt)
@@ -1600,6 +1629,10 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		sshConfig.Auth = append(sshConfig.Auth,
 			ssh.Password(clearpass),
 			ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+				f := wf.Value()
+				if f == nil {
+					return nil, errFreed
+				}
 				return f.keyboardInteractiveReponse(user, instruction, questions, echos, clearpass)
 			}),
 		)
@@ -1609,8 +1642,18 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	// We don't ask now; we ask if the ssh connection succeeds
 	if opt.Pass == "" && opt.AskPassword && !fs.IsRCRequest(ctx) {
 		sshConfig.Auth = append(sshConfig.Auth,
-			ssh.PasswordCallback(f.getPass),
+			ssh.PasswordCallback(func() (string, error) {
+				f := wf.Value()
+				if f == nil {
+					return "", errFreed
+				}
+				return f.getPass()
+			}),
 			ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+				f := wf.Value()
+				if f == nil {
+					return nil, errFreed
+				}
 				pass, _ := f.getPass()
 				return f.keyboardInteractiveReponse(user, instruction, questions, echos, pass)
 			}),
@@ -1663,6 +1706,10 @@ func NewFsWithConnection(ctx context.Context, f *Fs, name string, root string, m
 	f.config = sshConfig
 	f.url = "sftp://" + opt.User + "@" + opt.Host + ":" + opt.Port + "/" + root
 	f.mkdirLock = newStringLock()
+	f.pool = &connPool{}
+	// With no idle timeout nothing drains the pool, so close it
+	// when the Fs is garbage collected
+	runtime.AddCleanup(f, (*connPool).closeAll, f.pool)
 	f.pacer = fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(minSleep), pacer.MaxSleep(maxSleep), pacer.DecayConstant(decayConstant)))
 	f.savedpswd = ""
 
