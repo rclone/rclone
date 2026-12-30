@@ -238,9 +238,6 @@ func TestOptionsSetUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	var main Params
 	require.NoError(t, out.GetStruct("main", &main))
-	// TODO: an empty BwTimetable doesn't round trip through JSON
-	delete(main, "BwLimit")
-	delete(main, "BwLimitFile")
 	main["Transfers"] = ci.Transfers + 1
 	_, err = Calls.Get("options/set").Fn(context.Background(), Params{"main": main})
 	require.NoError(t, err)

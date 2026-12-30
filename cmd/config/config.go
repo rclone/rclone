@@ -224,9 +224,9 @@ This will look something like (some irrelevant detail removed):
     "Required": false,
     "IsPassword": false,
     "Type": "bool",
-    "Exclusive": true,
+    "Exclusive": true
   },
-  "Error": "",
+  "Error": ""
 }
 |||
 
