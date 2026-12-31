@@ -205,11 +205,10 @@ Here are [some hints](https://github.com/rclone/rclone/blob/bc23bf11db1c78c6ebbf
 
 ### Using OAuth Client Credential flow
 
-OAuth Client Credential flow will allow rclone to use permissions
-directly associated with the Azure AD Enterprise application, rather
-that adopting the context of an Azure AD user account.
-
-This flow can be enabled by following the steps below:
+The client credentials flow uses the application's permissions without
+signing in a user. For SharePoint Online, you can authenticate with
+[a certificate](#using-a-client-certificate). To use a client secret,
+follow these steps.
 
 1. Create the Enterprise App registration in the Azure AD portal and obtain a
    Client ID and Client Secret as described above.
@@ -227,7 +226,7 @@ correct drive ID type it in manually with the "driveid" option.
 
 To back up any user's data using this flow, grant your Azure AD
 application the necessary Microsoft Graph *Application permissions*
-(such as `Files.Read.All`, `Sites.Read.All` and/or `Sites.Selected`).
+(such as `Files.Read.All` or `Sites.Read.All`).
 With these permissions, rclone can access drives across the tenant,
 but it needs to know *which user or drive* you want. Supply a specific
 `drive_id` corresponding to that user's OneDrive, or a SharePoint site
@@ -240,6 +239,124 @@ credentials.
 **NOTE** Assigning permissions directly to the application means that
 anyone with the *Client ID* and *Client Secret* can access your
 OneDrive files. Take care to safeguard these credentials.
+
+#### Using a client certificate
+
+For unattended access to a SharePoint document library, register the
+[public certificate](https://learn.microsoft.com/en-us/entra/identity-platform/certificate-credentials)
+with your Microsoft Entra application. For a file-based key, put the certificate and matching
+unencrypted RSA private key (PKCS#1 or PKCS#8) in one PEM file. Restrict
+read access to the account running rclone. Encrypted PEM keys and
+password-protected PFX files are unsupported.
+
+For a read-only copy through Microsoft Graph, the application can use
+[`Sites.Selected`](https://learn.microsoft.com/en-us/graph/permissions-selected-overview)
+with admin consent and an explicit `read` grant for the target site.
+The grant covers the whole site. The drive ID selects a document library
+within that site. You can use its ID directly without site search or
+tenant-wide file permissions.
+
+```ini
+[spcert]
+type = onedrive
+region = global
+tenant = <tenant-id>
+client_id = <application-client-id>
+client_credentials = true
+client_certificate_path = /etc/rclone/spcert.pem
+drive_id = <library-drive-id>
+drive_type = documentLibrary
+```
+
+In `rclone config`, leave the client secret blank and set
+`client_credentials` and `client_certificate_path` in the advanced options.
+Enter the drive ID when prompted. Leave `tenant_url` unset.
+The global `--client-cert` and `--client-key` options configure mutual TLS
+and are unrelated to application authentication.
+
+```sh
+rclone lsd spcert:
+rclone copy spcert:Testdaten /srv/backup/Testdaten
+```
+
+Rclone ignores stored user tokens in this mode. The Azure SDK obtains
+and renews tokens in memory for the regional Graph endpoint and each
+SharePoint host separately. Rclone disables HTTP dumps for this remote
+to protect the signed assertions and tokens. Restart long-running
+commands after replacing the certificate file.
+
+When an operation makes an authenticated request directly to SharePoint,
+the application also needs [SharePoint `Sites.Selected`](https://devblogs.microsoft.com/microsoft365dev/updates-on-controlling-app-specific-access-on-specific-sharepoint-sites-sites-selected/)
+with admin consent for that API. The same site grant applies to both
+APIs. Graph-only requests and pre-authenticated downloads do not need
+this additional permission. See [pre-authenticated URLs](#pre-authenticated-urls).
+
+#### Signing with an operating system key
+
+To keep the private key outside the PEM file, register the public
+certificate with Entra and set `client_certificate_key` to an existing
+RSA signing key. Choose the setting for the system running rclone.
+
+| Platform | Example value for `client_certificate_key` |
+| --- | --- |
+| Linux TPM 2.0 | `linux-tpm:0x81000001` |
+| Windows TPM, current user | `windows-tpm:user:rclone-backup` |
+| Windows TPM, local machine | `windows-tpm:machine:rclone-backup` |
+| macOS Keychain | `macos-keychain:rclone-backup` |
+
+For example, replace the certificate settings in the remote above
+with the following lines on Linux.
+
+```ini
+client_certificate_path = /etc/rclone/public.pem
+client_certificate_key = linux-tpm:0x81000001
+```
+
+The PEM file must contain only the matching public X.509 certificate.
+Use an RSA key of at least 2048 bits supporting RSA-PSS with SHA-256
+and a 32-byte salt. Rclone checks each signature locally before
+sending it to Entra. It never creates or removes platform keys.
+A missing key, unsupported platform or invalid signature stops
+authentication. Rclone does not fall back to another credential.
+
+##### Linux TPM 2.0
+
+Replace the example handle with the persistent handle of a dedicated
+signing key created on that machine. Rclone uses `/dev/tpmrm0`.
+The alternative settings `client_certificate_tpm = true` and
+`client_certificate_tpm_handle = 0x81000001` select the same key.
+Leave both settings unset when using `client_certificate_key`.
+
+Use an unrestricted, signing-only RSA key with
+`fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `userWithAuth`,
+`sign` and `noDA`. This mode uses empty key authorization. It rejects keys
+subject to dictionary attack protection to avoid triggering TPM lockout.
+PINs and policy sessions are unsupported.
+
+**Restrict access to the TPM device.** Any process with access to the
+device can use this key to sign. Use a separate key per client and
+register a replacement certificate before retiring a device. Software
+TPMs are useful for testing but their state can be copied.
+
+##### Windows TPM
+
+Use the CNG key name in the [Microsoft Platform Crypto Provider](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptopenstorageprovider).
+The certificate thumbprint and the display name of the certificate
+are different from the key name. Select `user` for the current
+account's key or `machine` for a machine key accessible to the service
+account. The provider must allow signing without an interactive
+prompt. Rclone requests only the public key and signatures.
+
+##### macOS Keychain
+
+Use the unique label of an RSA private key in the account's Keychain
+search list. The key must be accessible without user interaction.
+A locked keychain or a key requiring approval can prevent unattended
+operation. The macOS implementation checks that it can disable
+interaction for the selected key and fails if this is unavailable.
+
+This mode uses the Keychain. Apple's [Secure Enclave](https://developer.apple.com/documentation/security/protecting-keys-with-the-secure-enclave)
+does not provide the RSA signing operation used for these assertions.
 
 ### Non-admin access to Business OneDrive
 
@@ -1263,9 +1380,10 @@ this case rclone uploads files smaller than 250 MiB in a single
 request instead and copies files by downloading and uploading them,
 but bigger files can't be uploaded and downloads may fail.
 
-SharePoint does not accept tokens from the client credentials flow
-which were got with a client secret, so this affects
-`client_credentials` users.
+SharePoint does not accept app-only tokens obtained with a client secret.
+For `client_credentials` remotes that need direct SharePoint access, use
+[a client certificate](#using-a-client-certificate) with the appropriate
+SharePoint application permissions.
 
 ### Excessive throttling or blocked on SharePoint
 
