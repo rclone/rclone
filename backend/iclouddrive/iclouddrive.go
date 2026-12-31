@@ -9,11 +9,13 @@ import (
 	"path"
 
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/fserrors"
@@ -87,6 +89,7 @@ type Object struct {
 	itemID      string    // item ID of the object
 	etag        string
 	downloadURL string
+	share       *api.ShareID // set if the object is in a folder shared by another Apple ID
 }
 
 // find item by path. Will not return any children for the item
@@ -161,6 +164,18 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 		return err
 	}
 
+	if share := f.service.FolderShare(directoryID); share != nil && api.IsSharedFolderChildID(directoryID) {
+		if !check {
+			// Only empty folders can be deleted there
+			return fs.ErrorCantPurge
+		}
+		if err := f.rmdirShared(ctx, share, directoryID); err != nil {
+			return err
+		}
+		f.dirCache.FlushDir(dir)
+		return nil
+	}
+
 	if check {
 		item, found, err := f.findItem(ctx, dir)
 		if err != nil {
@@ -185,6 +200,25 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 	f.dirCache.FlushDir(dir)
 
 	return nil
+}
+
+// rmdirShared deletes an empty folder below a folder shared by another Apple ID.
+//
+// It can't be moved to the trash like our own folders, so it is deleted with
+// CloudKit instead.
+func (f *Fs) rmdirShared(ctx context.Context, share *api.ShareID, directoryID string) error {
+	items, err := f.listAll(ctx, directoryID)
+	if err != nil {
+		return err
+	}
+	if len(items) > 0 {
+		return fs.ErrorDirectoryNotEmpty
+	}
+	cd, err := f.icloud.CloudDocsService(f.pacer, shouldRetry, share)
+	if err != nil {
+		return err
+	}
+	return cd.DeleteDirectory(ctx, share.FolderRecordName(directoryID))
 }
 
 // Purge all files in the directory specified
@@ -347,7 +381,7 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 
 	var item *api.DriveItem
 	if err = f.pacer.Call(func() (bool, error) {
-		item, resp, err = f.service.UpdateFile(ctx, &r, api.ZoneFromDriveID(pathID))
+		item, resp, err = f.service.UpdateFile(ctx, &r, pathID)
 		return retryResultUnknown(ctx, resp, err)
 	}); err != nil {
 		return nil, err
@@ -542,6 +576,18 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	srcDirectoryID, srcEtag := f.parseNormalizedID(jsrcDirectoryID)
 	dstDirectoryID, _ := f.parseNormalizedID(jdstDirectoryID)
 
+	id, _ := f.parseNormalizedID(srcID)
+	srcShare, dstShare := srcFs.service.FolderShare(id), f.service.FolderShare(dstDirectoryID)
+	// The shared folder itself is in our own drive, so it can be moved like our other folders there
+	if dstShare != nil || api.IsSharedFolderChildID(id) {
+		if err := f.dirMoveShared(ctx, id, srcShare, dstDirectoryID, dstShare, dstLeaf); err != nil {
+			return err
+		}
+		srcFs.dirCache.FlushDir(srcRemote)
+		f.dirCache.FlushDir(dstRemote)
+		return nil
+	}
+
 	_, err = f.move(ctx, srcID, srcDirectoryID, srcLeaf, srcEtag, dstDirectoryID, dstLeaf)
 	if err != nil {
 		return err
@@ -550,6 +596,22 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	srcFs.dirCache.FlushDir(srcRemote)
 
 	return nil
+}
+
+// dirMoveShared moves or renames a folder within a folder shared by another Apple ID.
+//
+// The drivews move endpoint only works in our own drive, so this uses CloudKit. It
+// returns fs.ErrorCantDirMove for moves in or out of the share.
+func (f *Fs) dirMoveShared(ctx context.Context, srcID string, srcShare *api.ShareID, dstParentID string, dstShare *api.ShareID, dstLeaf string) error {
+	if srcShare == nil || dstShare == nil || !api.IsSharedFolderChildID(srcID) ||
+		srcShare.RecordName != dstShare.RecordName || srcShare.ZoneID != dstShare.ZoneID {
+		return fs.ErrorCantDirMove
+	}
+	cd, err := f.icloud.CloudDocsService(f.pacer, shouldRetry, dstShare)
+	if err != nil {
+		return err
+	}
+	return cd.ReparentDirectory(ctx, srcShare.FolderRecordName(srcID), dstShare.FolderRecordName(dstParentID), f.opt.Enc.FromStandardName(dstLeaf))
 }
 
 func (f *Fs) move(ctx context.Context, ID, srcDirectoryID, srcLeaf, srcEtag, dstDirectoryID, dstLeaf string) (*api.DriveItem, error) {
@@ -600,6 +662,11 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	dstLeaf, dstDirectoryID, _, err := f.FindPath(ctx, remote, true)
 	if err != nil {
 		return nil, err
+	}
+
+	// Files in folders shared by another Apple ID are copied and deleted instead
+	if srcObj.share != nil || f.service.FolderShare(dstDirectoryID) != nil {
+		return nil, fs.ErrorCantMove
 	}
 
 	item, err := f.move(ctx, srcObj.driveID, srcDirectoryID, srcLeaf, srcObj.etag, dstDirectoryID, dstLeaf)
@@ -820,6 +887,7 @@ func (o *Object) setMetaData(item *api.DriveItem) (err error) {
 	o.modTime = item.DateModified
 	o.createdTime = item.DateCreated
 	o.driveID = item.Drivewsid
+	o.share = item.ReceivedShare()
 	o.docID = item.Docwsid
 	o.itemID = item.Itemid
 	o.etag = item.Etag
@@ -868,7 +936,10 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		//}
 
 		// Can not get the download url on a item to work, so do it the hard way.
-		url, _, err = o.fs.service.GetDownloadURLByDriveID(ctx, o.driveID)
+		url, resp, err = o.fs.service.GetDownloadURLByDriveID(ctx, o.driveID, o.share)
+		if err != nil {
+			return shouldRetry(ctx, resp, err)
+		}
 
 		resp, err = o.fs.service.DownloadFile(ctx, url, options)
 		return shouldRetry(ctx, resp, err)
@@ -886,6 +957,15 @@ func (o *Object) Remote() string {
 
 // Remove implements fs.Object.
 func (o *Object) Remove(ctx context.Context) error {
+	if o.share != nil {
+		// Files shared by another Apple ID can't be moved to the trash
+		cd, err := o.fs.icloud.CloudDocsService(o.fs.pacer, shouldRetry, o.share)
+		if err != nil {
+			return err
+		}
+		return cd.DeleteFile(ctx, api.GetDocIDFromDriveID(o.driveID))
+	}
+
 	if o.itemID == "" {
 		return nil
 	}
@@ -925,6 +1005,39 @@ func (o *Object) String() string {
 	return o.remote
 }
 
+// sharedUploadTempName returns the name a new version of leaf is uploaded under
+// before it replaces the old one. It keeps the extension as the content type is
+// taken from it.
+func sharedUploadTempName(leaf, token string) string {
+	ext := ""
+	if !strings.HasSuffix(leaf, ".") {
+		if i := strings.LastIndexByte(leaf, '.'); i > 0 {
+			ext = leaf[i:]
+		}
+	}
+	return ".rclone-upload-" + token + ext
+}
+
+// replaceShared replaces the file oldID in the folder dirID shared by another Apple
+// ID with newID, which was uploaded to the same folder as tempName. name is the
+// final name.
+//
+// If the old file can't be deleted then it is left in place and the new one is
+// removed. All IDs are drivewsids.
+func (f *Fs) replaceShared(ctx context.Context, cd *api.CloudDocs, share *api.ShareID, dirID, oldID, newID, tempName, name string) error {
+	newDocID := api.GetDocIDFromDriveID(newID)
+	if err := cd.DeleteFile(ctx, api.GetDocIDFromDriveID(oldID)); err != nil {
+		if cleanupErr := cd.DeleteFile(ctx, newDocID); cleanupErr != nil {
+			fs.Errorf(f, "Failed to remove temporary upload %q: %v", tempName, cleanupErr)
+		}
+		return fmt.Errorf("failed to delete the old version: %w", err)
+	}
+	if err := cd.ReparentStructure(ctx, newDocID, share.FolderRecordName(dirID), name); err != nil {
+		return fmt.Errorf("failed to rename the new version from %q: %w", tempName, err)
+	}
+	return nil
+}
+
 // Update implements fs.Object.
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
 	size := src.Size()
@@ -940,21 +1053,35 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		return err
 	}
 
-	// Move current file to trash
-	if o.driveID != "" {
+	finalName := o.fs.opt.Enc.FromStandardName(leaf)
+	name := finalName
+
+	var cd *api.CloudDocs
+	oldID := o.driveID
+	share := o.fs.service.FolderShare(dirID)
+	replace := oldID != "" && share != nil
+	if replace {
+		// There is no trash to get the current file back from if the upload fails,
+		// so upload the new version next to it first.
+		cd, err = o.fs.icloud.CloudDocsService(o.fs.pacer, shouldRetry, share)
+		if err != nil {
+			return err
+		}
+		name = o.fs.opt.Enc.FromStandardName(sharedUploadTempName(leaf, uuid.NewString()))
+	} else if oldID != "" {
+		// Move current file to trash
 		err = o.Remove(ctx)
 		if err != nil {
 			return err
 		}
 	}
 
-	name := o.fs.opt.Enc.FromStandardName(leaf)
 	var resp *http.Response
 
 	// Create document
 	var uploadInfo *api.UploadResponse
 	if err = o.fs.pacer.Call(func() (bool, error) {
-		uploadInfo, resp, err = o.fs.service.CreateUpload(ctx, size, name, api.ZoneFromDriveID(dirID))
+		uploadInfo, resp, err = o.fs.service.CreateUpload(ctx, size, name, dirID)
 		return ignoreResultUnknown(ctx, resp, err)
 	}); err != nil {
 		return err
@@ -993,10 +1120,17 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	// Update metadata
 	var item *api.DriveItem
 	if err = o.fs.pacer.Call(func() (bool, error) {
-		item, resp, err = o.fs.service.UpdateFile(ctx, &r, api.ZoneFromDriveID(dirID))
+		item, resp, err = o.fs.service.UpdateFile(ctx, &r, dirID)
 		return ignoreResultUnknown(ctx, resp, err)
 	}); err != nil {
 		return err
+	}
+
+	if replace {
+		err = o.fs.replaceShared(ctx, cd, share, dirID, oldID, item.Drivewsid, name, finalName)
+		if err != nil {
+			return err
+		}
 	}
 
 	err = o.setMetaData(item)
