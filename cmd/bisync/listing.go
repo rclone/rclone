@@ -502,6 +502,7 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 
 	srcWinners := newFileList()
 	dstWinners := newFileList()
+	dstFromSrc := bilib.Names{}
 	errors := newFileList()
 	ctxRecheck, filterRecheck := filter.AddConfig(ctx)
 
@@ -527,6 +528,11 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 		// build dst winners list
 		if result.IsWinner && result.Winner.Side != "none" && (result.Winner.Err == nil || result.Flags == "d") {
 			dstWinners.put(result.Name, result.Size, result.Modtime, result.Hash, "-", result.Flags)
+			if result.Winner.Side == "src" {
+				dstFromSrc.Add(result.Name)
+			} else {
+				delete(dstFromSrc, result.Name)
+			}
 			prettyprint(result, "winner: copy to dst", fs.LogLevelDebug)
 		}
 
@@ -540,7 +546,8 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 	}
 
 	ci := fs.GetConfig(ctx)
-	updateLists := func(side string, winners, list *fileList) {
+	diffHashTypes := !b.opt.IgnoreListingChecksum && srcList.hash != dstList.hash
+	updateLists := func(side string, winners, list *fileList) error {
 		for _, queueFile := range queue.ToList() {
 			if !winners.has(queueFile) && list.has(queueFile) && !errors.has(queueFile) {
 				// removals from side
@@ -549,6 +556,7 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 			} else if winners.has(queueFile) {
 				// copies to side
 				new := winners.get(queueFile)
+				fromSrc := side == "dst" && dstFromSrc.Has(queueFile)
 
 				// handle normalization
 				if side == "dst" {
@@ -565,7 +573,25 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 					}
 				}
 
-				list.put(queueFile, new.size, new.time, new.hash, new.id, new.flags)
+				hashVal := new.hash
+				if diffHashTypes && fromSrc && new.flags != "d" {
+					if b.opt.DryRun {
+						hashVal = ""
+					} else {
+						var hashErr error
+						hashVal, hashErr = b.listingHash(ctx, dst, queueFile, list.hash, new.size)
+						if hashErr != nil {
+							if b.InGracefulShutdown {
+								fs.Debugf(queueFile, "ignoring hash lookup error during graceful shutdown: %v", hashErr)
+								hashVal = ""
+							} else {
+								return hashErr
+							}
+						}
+					}
+				}
+
+				list.put(queueFile, new.size, new.time, hashVal, new.id, new.flags)
 				fs.Debugf(nil, "decision: copied to %s: %v", side, queueFile)
 			} else {
 				fs.Debugf(queueFile, "file in queue but missing from %s transfers", side)
@@ -574,9 +600,14 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 				}
 			}
 		}
+		return nil
 	}
-	updateLists("src", srcWinners, srcList)
-	updateLists("dst", dstWinners, dstList)
+	if err = updateLists("src", srcWinners, srcList); err != nil {
+		return err
+	}
+	if err = updateLists("dst", dstWinners, dstList); err != nil {
+		return err
+	}
 
 	// account for "deltaOthers" we handled separately
 	if queues.deletedonboth.NotEmpty() {
@@ -619,8 +650,20 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 					fs.PrettyPrint(srcList, "srcList for debugging", fs.LogLevelNotice)
 					continue
 				}
+				dstHash := new.hash
+				if diffHashTypes && new.flags != "d" {
+					if dstWinners.has(srcNewName) && dstList.has(srcNewName) {
+						dstHash = dstList.getHash(srcNewName)
+					} else {
+						var hashErr error
+						dstHash, hashErr = b.listingHash(ctx, dst, srcNewName, dstList.hash, new.size)
+						if hashErr != nil {
+							return hashErr
+						}
+					}
+				}
 				srcList.put(srcNewName, new.size, new.time, new.hash, new.id, new.flags)
-				dstList.put(srcNewName, new.size, new.time, new.hash, new.id, new.flags)
+				dstList.put(srcNewName, new.size, new.time, dstHash, new.id, new.flags)
 			}
 			// the winner of a conflict keeps the old name and is copied to the other side
 			if srcNewName != srcOldName && dstNewName != srcOldName {
@@ -725,6 +768,32 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 	b.handleErr(dstList, "error saving dstList from modifyListing", err, true, true)
 
 	return err
+}
+
+// listingHash fetches the listing hash for remote on f, verifying its size when known.
+func (b *bisyncRun) listingHash(ctx context.Context, f fs.Fs, remote string, hashType hash.Type, expectedSize int64) (string, error) {
+	if hashType == hash.None {
+		return "", nil
+	}
+	obj, err := f.NewObject(ctx, remote)
+	if err != nil {
+		return "", fmt.Errorf("failed to find %q on %s for hash lookup: %w", remote, f, err)
+	}
+	if expectedSize >= 0 && obj.Size() >= 0 && obj.Size() != expectedSize {
+		return "", fmt.Errorf("size mismatch for %q on %s during hash lookup: listing has %d, remote has %d", remote, f, expectedSize, obj.Size())
+	}
+	var hashVal string
+	if f.Hashes().Contains(hashType) {
+		hashVal, err = obj.Hash(ctx, hashType)
+		if err != nil {
+			return "", fmt.Errorf("failed to get %s hash for %q on %s: %w", hashType, remote, f, err)
+		}
+	}
+	hashVal, err = b.tryDownloadHash(ctx, obj, hashVal)
+	if err != nil && !errors.Is(err, hash.ErrUnsupported) {
+		return "", fmt.Errorf("failed to download hash for %q on %s: %w", remote, f, err)
+	}
+	return hashVal, nil
 }
 
 // recheck the ones we're not sure about
