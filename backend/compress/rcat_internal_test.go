@@ -135,3 +135,50 @@ func TestIsCompressible(t *testing.T) {
 		})
 	}
 }
+
+type maxReadReader struct {
+	r       io.Reader
+	maxRead int
+}
+
+func (r *maxReadReader) Read(p []byte) (int, error) {
+	if len(p) > r.maxRead {
+		p = p[:r.maxRead]
+	}
+	return r.r.Read(p)
+}
+
+// TestCheckCompressAndTypeShortReads checks that the complete sample is used
+// for classification and that all input bytes are returned to the caller.
+func TestCheckCompressAndTypeShortReads(t *testing.T) {
+	const shortReadSize = 4 * 1024
+	tests := []struct {
+		name string
+		size int
+	}{
+		{name: "full sample", size: heuristicBytes + shortReadSize + 17},
+		{name: "small file", size: shortReadSize + 1024},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			content := make([]byte, test.size)
+			_, err := io.ReadFull(rand.Reader, content[:shortReadSize])
+			require.NoError(t, err)
+			phrase := []byte("compress me ")
+			for i := shortReadSize; i < len(content); i++ {
+				content[i] = phrase[(i-shortReadSize)%len(phrase)]
+			}
+
+			in, compressible, _, err := checkCompressAndType(&maxReadReader{
+				r:       bytes.NewReader(content),
+				maxRead: shortReadSize,
+			}, Gzip, &gzipModeHandler{})
+			require.NoError(t, err)
+			assert.True(t, compressible)
+
+			got, err := io.ReadAll(in)
+			require.NoError(t, err)
+			assert.Equal(t, content, got)
+		})
+	}
+}
