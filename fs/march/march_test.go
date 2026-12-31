@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -47,6 +49,47 @@ type marchTester struct {
 	noRetryErr error
 	fatalErr   error
 	noTraverse bool
+}
+
+type marchTestFs struct {
+	fs.Fs
+	listFn      func(ctx context.Context, dir string) (fs.DirEntries, error)
+	newObjectFn func(ctx context.Context, remote string) (fs.Object, error)
+}
+
+func (f *marchTestFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	if f.listFn != nil {
+		return f.listFn(ctx, dir)
+	}
+	return f.Fs.List(ctx, dir)
+}
+
+func (f *marchTestFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	if f.newObjectFn != nil {
+		return f.newObjectFn(ctx, remote)
+	}
+	return f.Fs.NewObject(ctx, remote)
+}
+
+func newMarchTestFs(t *testing.T) (fs.Fs, string) {
+	t.Helper()
+	root := t.TempDir()
+	f, err := fs.NewFs(context.Background(), root)
+	require.NoError(t, err)
+	return f, root
+}
+
+func writeMarchTestFile(t *testing.T, root, remote, content string) {
+	t.Helper()
+	filename := filepath.Join(root, filepath.FromSlash(remote))
+	require.NoError(t, os.MkdirAll(filepath.Dir(filename), 0o755))
+	require.NoError(t, os.WriteFile(filename, []byte(content), 0o600))
+}
+
+func newMarchTestContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ctx, _ = fs.AddConfig(ctx)
+	return ctx, cancel
 }
 
 // DstOnly have an object which is in the destination only
@@ -274,6 +317,97 @@ func TestMarch(t *testing.T) {
 			fstest.CompareItems(t, mt.match, match, test.dirMatch, precision, "match")
 		})
 	}
+}
+
+func TestMarchDestinationListErrorDoesNotReportSourceOnly(t *testing.T) {
+	srcFs, srcRoot := newMarchTestFs(t)
+	dstBase, dstRoot := newMarchTestFs(t)
+	writeMarchTestFile(t, srcRoot, "file", "new")
+	writeMarchTestFile(t, dstRoot, "file", "old")
+
+	listErr := errors.New("destination listing failed")
+	dstFs := &marchTestFs{
+		Fs: dstBase,
+		listFn: func(ctx context.Context, dir string) (fs.DirEntries, error) {
+			if dir == "" {
+				return nil, listErr
+			}
+			return dstBase.List(ctx, dir)
+		},
+	}
+
+	ctx, cancel := newMarchTestContext()
+	defer cancel()
+	mt := &marchTester{ctx: ctx, cancel: cancel}
+	m := &March{Ctx: ctx, Fdst: dstFs, Fsrc: srcFs, Callback: mt}
+
+	err := m.Run(ctx)
+	assert.ErrorIs(t, err, listErr)
+	assert.Empty(t, mt.srcOnly, "a failed destination listing must not classify source entries as missing")
+}
+
+func TestMarchNoTraverseDestinationLookupError(t *testing.T) {
+	srcFs, srcRoot := newMarchTestFs(t)
+	dstBase, dstRoot := newMarchTestFs(t)
+	writeMarchTestFile(t, srcRoot, "file", "new")
+	writeMarchTestFile(t, dstRoot, "file", "old")
+
+	lookupErr := errors.New("destination lookup failed")
+	dstFs := &marchTestFs{
+		Fs: dstBase,
+		newObjectFn: func(ctx context.Context, remote string) (fs.Object, error) {
+			if remote == "file" {
+				return nil, lookupErr
+			}
+			return dstBase.NewObject(ctx, remote)
+		},
+	}
+
+	ctx, cancel := newMarchTestContext()
+	defer cancel()
+	mt := &marchTester{ctx: ctx, cancel: cancel}
+	m := &March{Ctx: ctx, Fdst: dstFs, Fsrc: srcFs, NoTraverse: true, Callback: mt}
+
+	err := m.Run(ctx)
+	assert.ErrorIs(t, err, lookupErr)
+	assert.Empty(t, mt.srcOnly, "a failed destination lookup must not classify the source object as missing")
+}
+
+func TestMarchSourceOnlyDirectoryAfterUnlistableDestinationDirectory(t *testing.T) {
+	srcFs, srcRoot := newMarchTestFs(t)
+	dstBase, dstRoot := newMarchTestFs(t)
+	writeMarchTestFile(t, srcRoot, "dir/sub/file", "new")
+	writeMarchTestFile(t, dstRoot, "dir/sub/file", "old")
+
+	// Model a backend which cannot list dir but can list a subdirectory
+	// beneath it.
+	dstFs := &marchTestFs{
+		Fs: dstBase,
+		listFn: func(ctx context.Context, dir string) (fs.DirEntries, error) {
+			if dir == "dir" {
+				return nil, fs.ErrorDirNotFound
+			}
+			return dstBase.List(ctx, dir)
+		},
+	}
+
+	ctx, cancel := newMarchTestContext()
+	defer cancel()
+	mt := &marchTester{ctx: ctx, cancel: cancel}
+	m := &March{Ctx: ctx, Fdst: dstFs, Fsrc: srcFs, Callback: mt}
+
+	assert.NoError(t, m.Run(ctx))
+	for _, entry := range mt.srcOnly {
+		assert.NotEqual(t, "dir/sub/file", entry.Remote(), "a source-only directory must not make its descendants skip destination checks")
+	}
+	matchedFile := false
+	for _, entry := range mt.match {
+		if entry.Remote() == "dir/sub/file" {
+			matchedFile = true
+			break
+		}
+	}
+	assert.True(t, matchedFile, "file in a listable destination subdirectory should be matched")
 }
 
 func TestMarchNoProcessDstOnly(t *testing.T) {
