@@ -2318,15 +2318,7 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) (
 	}()
 	// wait until the all workers to finish
 	for range f.ci.Checkers {
-		e := <-out
-		mu.Lock()
-		// if one worker returns an error early, close the input so all other workers exit
-		if e != nil && in != nil {
-			err = e
-			close(in)
-			in = nil
-		}
-		mu.Unlock()
+		recordListRError(&mu, &in, &err, <-out)
 	}
 
 	close(out)
@@ -2349,6 +2341,23 @@ func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) (
 	}
 
 	return nil
+}
+
+// recordListRError records the first error from a ListR worker and closes
+// the input channel so the other workers stop.
+func recordListRError(mu *sync.Mutex, in *chan listREntry, err *error, e error) {
+	if e == nil {
+		return
+	}
+	if *err == nil {
+		*err = e
+	}
+	mu.Lock()
+	if *in != nil {
+		close(*in)
+		*in = nil
+	}
+	mu.Unlock()
 }
 
 // refillListRInput moves queued directory jobs back onto in.

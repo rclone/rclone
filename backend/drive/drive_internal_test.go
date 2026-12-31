@@ -917,6 +917,32 @@ func (f *Fs) InternalTest(t *testing.T) {
 
 var _ fstests.InternalTester = (*Fs)(nil)
 
+func TestRecordListRErrorAfterInputClosed(t *testing.T) {
+	mu := stdsync.Mutex{}
+	in := (chan listREntry)(nil)
+	var err error
+	want := errors.New("listing refused")
+
+	recordListRError(&mu, &in, &err, want)
+	require.ErrorIs(t, err, want)
+}
+
+func TestRecordListRErrorStopsWorkersAndKeepsFirstError(t *testing.T) {
+	mu := stdsync.Mutex{}
+	in := make(chan listREntry)
+	var err error
+	first := errors.New("first listing error")
+
+	recordListRError(&mu, &in, &err, first)
+	require.ErrorIs(t, err, first)
+	require.Nil(t, in)
+
+	second := errors.New("second listing error")
+	recordListRError(&mu, &in, &err, second)
+	require.ErrorIs(t, err, first)
+	require.Nil(t, in)
+}
+
 func TestRefillListRInputStopsWhenInputClosed(t *testing.T) {
 	mu := stdsync.Mutex{}
 	wg := stdsync.WaitGroup{}
