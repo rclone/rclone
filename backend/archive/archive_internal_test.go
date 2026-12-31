@@ -27,6 +27,7 @@ import (
 	"github.com/rclone/rclone/fs/sync"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
+	"github.com/rclone/rclone/lib/transform"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -561,4 +562,37 @@ func TestArchiveZipSymlinkEscape(t *testing.T) {
 
 	_, err = os.Stat(filepath.Join(dir, "outside", "pwned.txt"))
 	assert.True(t, os.IsNotExist(err), "the archive wrote outside the destination")
+}
+
+func TestPassthroughObjectBelongsToArchiveFs(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	err := os.WriteFile(filepath.Join(dir, "file.txt"), []byte("hello"), 0o644)
+	require.NoError(t, err)
+
+	f, err := cache.Get(ctx, ":archive:"+dir)
+	require.NoError(t, err)
+
+	obj, err := f.NewObject(ctx, "file.txt")
+	require.NoError(t, err)
+	assert.Equal(t, f, obj.Fs())
+
+	entries, err := f.List(ctx, "")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	listed, ok := entries[0].(fs.Object)
+	require.True(t, ok)
+	assert.Equal(t, f, listed.Fs())
+
+	// convmv uses TransformFile, which allows a move onto the same name.
+	// A passthrough file whose name is unchanged must survive that move.
+	err = transform.SetOptions(ctx, "lowercase")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = transform.SetOptions(ctx)
+	})
+	err = operations.TransformFile(ctx, f, "file.txt")
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(dir, "file.txt"))
+	require.NoError(t, err)
 }

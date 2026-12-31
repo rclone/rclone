@@ -320,12 +320,11 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if do == nil {
 		return nil, fs.ErrorCantCopy
 	}
-	// FIXME
-	// o, ok := src.(*Object)
-	// if !ok {
-	// 	return nil, fs.ErrorCantCopy
-	// }
-	return do(ctx, src, remote)
+	o, err := do(ctx, unwrapObject(src), remote)
+	if err != nil {
+		return nil, err
+	}
+	return f.wrapObject(o), nil
 }
 
 // Move src to this remote using server-side move operations.
@@ -342,12 +341,11 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if do == nil {
 		return nil, fs.ErrorCantMove
 	}
-	// FIXME
-	// o, ok := src.(*Object)
-	// if !ok {
-	// 	return nil, fs.ErrorCantMove
-	// }
-	return do(ctx, src, remote)
+	o, err := do(ctx, unwrapObject(src), remote)
+	if err != nil {
+		return nil, err
+	}
+	return f.wrapObject(o), nil
 }
 
 // DirMove moves src, srcRemote to this remote at dstRemote
@@ -412,7 +410,7 @@ func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, stream bo
 	if err != nil {
 		return nil, err
 	}
-	return o, nil
+	return f.wrapObject(o), nil
 }
 
 // Put in to the remote path with the modTime given of the given size
@@ -520,6 +518,9 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 			if archive != nil {
 				// Overwrite entry with directory
 				entry = fs.NewDir(remote, o.ModTime(ctx))
+			} else {
+				// Wrap passthrough files so their Fs is the archive remote.
+				entry = f.wrapObject(o)
 			}
 		}
 		entries = append(entries, entry)
@@ -565,7 +566,90 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 		fs.Debugf(f, "Ignoring object %q returned for %q", o.Remote(), remote)
 		return nil, fs.ErrorObjectNotFound
 	}
-	return o, nil
+	return f.wrapObject(o), nil
+}
+
+// Object wraps a file stored outside an archive so Fs() reports the archive remote.
+type Object struct {
+	fs.Object
+	f *Fs
+}
+
+func (f *Fs) wrapObject(o fs.Object) fs.Object {
+	if o == nil {
+		return nil
+	}
+	if _, ok := o.(*Object); ok {
+		return o
+	}
+	return &Object{Object: o, f: f}
+}
+
+// Fs returns the archive Fs this object belongs to
+func (o *Object) Fs() fs.Info {
+	return o.f
+}
+
+// UnWrap returns the underlying object
+func (o *Object) UnWrap() fs.Object {
+	return o.Object
+}
+
+// ID returns the ID of the underlying object if possible
+func (o *Object) ID() string {
+	if doer, ok := o.Object.(fs.IDer); ok {
+		return doer.ID()
+	}
+	return ""
+}
+
+// GetTier returns the tier of the underlying object if possible
+func (o *Object) GetTier() string {
+	if doer, ok := o.Object.(fs.GetTierer); ok {
+		return doer.GetTier()
+	}
+	return ""
+}
+
+// SetTier sets the tier of the underlying object if possible
+func (o *Object) SetTier(tier string) error {
+	if doer, ok := o.Object.(fs.SetTierer); ok {
+		return doer.SetTier(tier)
+	}
+	return fs.ErrorNotImplemented
+}
+
+// MimeType returns the MIME type of the underlying object if known
+func (o *Object) MimeType(ctx context.Context) string {
+	if doer, ok := o.Object.(fs.MimeTyper); ok {
+		return doer.MimeType(ctx)
+	}
+	return ""
+}
+
+// Metadata returns metadata for the underlying object
+func (o *Object) Metadata(ctx context.Context) (fs.Metadata, error) {
+	do, ok := o.Object.(fs.Metadataer)
+	if !ok {
+		return nil, nil
+	}
+	return do.Metadata(ctx)
+}
+
+// SetMetadata sets metadata on the underlying object
+func (o *Object) SetMetadata(ctx context.Context, metadata fs.Metadata) error {
+	do, ok := o.Object.(fs.SetMetadataer)
+	if !ok {
+		return fs.ErrorNotImplemented
+	}
+	return do.SetMetadata(ctx, metadata)
+}
+
+func unwrapObject(src fs.Object) fs.Object {
+	if o, ok := src.(*Object); ok {
+		return o.Object
+	}
+	return src
 }
 
 // Precision is the greatest precision of all the archivers
@@ -599,7 +683,7 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	if err != nil {
 		return nil, err
 	}
-	return o, nil
+	return f.wrapObject(o), nil
 }
 
 // MergeDirs merges the contents of all the directories passed
