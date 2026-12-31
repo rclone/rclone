@@ -47,6 +47,7 @@ import (
 	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/readers"
+	"github.com/rclone/rclone/lib/transform"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/text/cases"
@@ -2501,4 +2502,31 @@ func TestHashSumDownloadError(t *testing.T) {
 			assert.Equal(t, int64(1), accounting.Stats(ctx).GetErrors())
 		})
 	}
+}
+
+func TestMoveAndCopyFileNameTransformKeepsUntransformedDest(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+
+	err := transform.SetOptions(ctx, "prefix=p-")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = transform.SetOptions(ctx)
+	})
+
+	src := r.WriteObject(ctx, "src/file.txt", "NEWDATA", t1)
+	old := r.WriteObject(ctx, "dst/file.txt", "OLD", t2)
+	r.CheckRemoteItems(t, src, old)
+
+	err = operations.MoveFile(ctx, r.Fremote, r.Fremote, "dst/file.txt", "src/file.txt")
+	require.NoError(t, err)
+
+	// The untransformed destination must still be there.
+	r.CheckRemoteItems(t, old, fstest.Item{Path: "dst/p-file.txt", Size: int64(len("NEWDATA")), ModTime: src.ModTime})
+
+	src2 := r.WriteObject(ctx, "src2/file.txt", "COPYDATA", t1)
+	old2 := r.WriteObject(ctx, "dst2/file.txt", "OLD2", t2)
+	err = operations.CopyFile(ctx, r.Fremote, r.Fremote, "dst2/file.txt", "src2/file.txt")
+	require.NoError(t, err)
+	r.CheckRemoteItems(t, old, fstest.Item{Path: "dst/p-file.txt", Size: int64(len("NEWDATA")), ModTime: src.ModTime}, src2, old2, fstest.Item{Path: "dst2/p-file.txt", Size: int64(len("COPYDATA")), ModTime: src2.ModTime})
 }

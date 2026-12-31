@@ -2139,10 +2139,17 @@ func moveOrCopyFile(ctx context.Context, fdst fs.Fs, fsrc fs.Fs, dstFileName str
 		return err
 	}
 
-	// Find dst object if it exists
+	// Find dst object if it exists.
+	// copyto/moveto pass the name before --name-transform, but Copy and move
+	// write the transformed name. Look up the object that will actually be
+	// replaced so an unrelated file at the untransformed name is left alone.
 	var dstObj fs.Object
 	if !ci.NoCheckDest {
-		dstObj, err = fdst.NewObject(ctx, dstFileName)
+		dstLookupName := dstFileName
+		if transform.Transforming(ctx) {
+			dstLookupName = transform.Path(ctx, dstFileName, false)
+		}
+		dstObj, err = fdst.NewObject(ctx, dstLookupName)
 		if errors.Is(err, fs.ErrorObjectNotFound) {
 			dstObj = nil
 		} else if err != nil {
