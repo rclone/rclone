@@ -100,3 +100,29 @@ func TestDirTransferEntry(t *testing.T) {
 		assert.Equal(t, test.want, got.Remote(), fmt.Sprintf("dst=%v, dir=%q", test.dst, test.dir))
 	}
 }
+
+func TestDedupeFindDuplicateDirsIgnoresDuplicateIDs(t *testing.T) {
+	ctx := context.Background()
+	f, err := mockfs.NewFs(ctx, "mock", "", nil)
+	require.NoError(t, err)
+
+	dirA1 := fs.NewDir("dup", time.Time{}).SetID("idA")
+	dirA2 := fs.NewDir("dup", time.Time{}).SetID("idA")
+	dirB := fs.NewDir("dup", time.Time{}).SetID("idB")
+
+	var entries fs.DirEntries
+	f.Features().ListR = func(ctx context.Context, dir string, callback fs.ListRCallback) error {
+		return callback(entries)
+	}
+
+	entries = fs.DirEntries{dirA1, dirA2}
+	dups, err := dedupeFindDuplicateDirs(ctx, f)
+	require.NoError(t, err)
+	assert.Empty(t, dups)
+
+	entries = fs.DirEntries{dirA1, dirB, dirA2}
+	dups, err = dedupeFindDuplicateDirs(ctx, f)
+	require.NoError(t, err)
+	require.Len(t, dups, 1)
+	assert.Len(t, dups[0], 2)
+}
