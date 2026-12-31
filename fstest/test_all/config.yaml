@@ -772,3 +772,10 @@ backends:
      - TestIndexChangedDirTime
    fastlist: true
    extratime: 2.0
+ - backend: "harbor0"
+   remote: "TestHarbor0:"
+   ignore:
+     # The bisync normalization test fails as the harbor0 server normalizes file names to NFC
+     - TestBisyncRemoteRemote/normalization
+   fastlist: false
+   extratime: 2.0
