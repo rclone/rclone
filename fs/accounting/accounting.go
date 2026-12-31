@@ -358,12 +358,7 @@ func (acc *Account) limitPerFileBandwidth(n int) {
 	tokenBucket := acc.tokenBucket[TokenBucketSlotAccounting]
 	acc.values.mu.Unlock()
 
-	if tokenBucket != nil {
-		err := tokenBucket.WaitN(context.Background(), n)
-		if err != nil {
-			fs.Errorf(nil, "Token bucket error: %v", err)
-		}
-	}
+	waitLimiter(tokenBucket, n)
 }
 
 // Account the read

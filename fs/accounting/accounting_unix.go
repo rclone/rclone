@@ -22,27 +22,33 @@ func (tb *tokenBucket) startSignalHandler() {
 		// This runs forever, but blocks until the signal is received.
 		for {
 			<-signals
-
-			func() {
-				tb.mu.Lock()
-				defer tb.mu.Unlock()
-
-				// if there's no bandwidth limit configured now, do nothing
-				if !tb.currLimit.Bandwidth.IsSet() {
-					fs.Debugf(nil, "SIGUSR2 received but no bandwidth limit configured right now, ignoring")
-					return
-				}
-
-				tb.toggledOff = !tb.toggledOff
-				tb.curr, tb.prev = tb.prev, tb.curr
-				s, limit := "disabled", "off"
-				if !tb.curr._isOff() {
-					s = "enabled"
-					limit = tb.currLimit.Bandwidth.String()
-				}
-
-				fs.Logf(nil, "Bandwidth limit %s by user (now %s)", s, limit)
-			}()
+			tb.toggleBandwidthLimit()
 		}
 	}()
+}
+
+func (tb *tokenBucket) toggleBandwidthLimit() {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	// if there's no bandwidth limit configured now, do nothing
+	if !tb.currLimit.Bandwidth.IsSet() {
+		fs.Debugf(nil, "SIGUSR2 received but no bandwidth limit configured right now, ignoring")
+		return
+	}
+
+	tb.toggledOff = !tb.toggledOff
+	prev := tb.curr
+	// Detach current limiters before restoring the saved ones.
+	// A core/bwlimit override can leave both sets active.
+	tb._setBuckets(buckets{})
+	tb._setBuckets(tb.prev)
+	tb.prev = prev
+	s, limit := "disabled", "off"
+	if !tb.curr._isOff() {
+		s = "enabled"
+		limit = tb.currLimit.Bandwidth.String()
+	}
+
+	fs.Logf(nil, "Bandwidth limit %s by user (now %s)", s, limit)
 }
