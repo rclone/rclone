@@ -150,6 +150,23 @@ func TestRW(t *testing.T) {
 		assert.Equal(t, errSeekPastEnd, err)
 		assert.Equal(t, 10, int(pos))
 
+		// Seek past end from non-zero SeekCurrent and from SeekEnd should also return size
+		pos, err = rw.Seek(5, io.SeekStart)
+		assert.NoError(t, err)
+		assert.Equal(t, int64(5), pos)
+		pos, err = rw.Seek(6, io.SeekCurrent)
+		assert.Equal(t, errSeekPastEnd, err)
+		assert.Equal(t, 10, int(pos))
+
+		pos, err = rw.Seek(1, io.SeekEnd)
+		assert.Equal(t, errSeekPastEnd, err)
+		assert.Equal(t, 10, int(pos))
+
+		// Restore position to start for subsequent assertions
+		pos, err = rw.Seek(0, io.SeekStart)
+		assert.NoError(t, err)
+		assert.Equal(t, int64(0), pos)
+
 		// Should not allow seek to negative position start
 		pos, err = rw.Seek(-1, io.SeekCurrent)
 		assert.Equal(t, errNegativeSeek, err)

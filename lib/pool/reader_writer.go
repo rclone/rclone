@@ -356,7 +356,7 @@ func (rw *RW) Seek(offset int64, whence int) (int64, error) {
 		return 0, errNegativeSeek
 	}
 	if abs > size {
-		return offset - (abs - size), errSeekPastEnd
+		return size, errSeekPastEnd
 	}
 	rw.out = int(abs)
 	return abs, nil
