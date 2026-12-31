@@ -956,6 +956,60 @@ func TestParseUsage(t *testing.T) {
 	}
 }
 
+func TestUsageFromDf(t *testing.T) {
+	usage, err := usageFromDf([]byte("Filesystem     1K-blocks     Used Available Use% Mounted on\n/dev/root       91283092 81111888  10154820  89% /"))
+	require.NoError(t, err)
+	require.NotNil(t, usage.Total)
+	require.NotNil(t, usage.Used)
+	require.NotNil(t, usage.Free)
+	assert.Equal(t, int64(93473886208), *usage.Total)
+	assert.Equal(t, int64(83058573312), *usage.Used)
+	assert.Equal(t, int64(10398535680), *usage.Free)
+
+	// A row with one unparseable column keeps the parsed fields.
+	usage, err = usageFromDf([]byte("Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/root nope 81111888 10154820 89% /"))
+	require.NoError(t, err)
+	assert.Nil(t, usage.Total)
+	require.NotNil(t, usage.Used)
+	require.NotNil(t, usage.Free)
+	assert.Equal(t, int64(83058573312), *usage.Used)
+	assert.Equal(t, int64(10398535680), *usage.Free)
+
+	usage, err = usageFromDf([]byte("garbage"))
+	assert.Nil(t, usage)
+	assert.ErrorContains(t, err, "couldn't parse df output")
+}
+
+func TestUsageFromPowerShell(t *testing.T) {
+	usage, err := usageFromPowerShell([]byte("100 200\n"))
+	require.NoError(t, err)
+	require.NotNil(t, usage.Total)
+	require.NotNil(t, usage.Used)
+	require.NotNil(t, usage.Free)
+	assert.Equal(t, int64(300), *usage.Total)
+	assert.Equal(t, int64(100), *usage.Used)
+	assert.Equal(t, int64(200), *usage.Free)
+
+	// Partial output keeps only the fields that parse.
+	usage, err = usageFromPowerShell([]byte("100 nope"))
+	require.NoError(t, err)
+	require.NotNil(t, usage.Used)
+	assert.Equal(t, int64(100), *usage.Used)
+	assert.Nil(t, usage.Free)
+	assert.Nil(t, usage.Total)
+
+	usage, err = usageFromPowerShell([]byte("nope 200"))
+	require.NoError(t, err)
+	require.NotNil(t, usage.Free)
+	assert.Equal(t, int64(200), *usage.Free)
+	assert.Nil(t, usage.Used)
+	assert.Nil(t, usage.Total)
+
+	usage, err = usageFromPowerShell([]byte("garbage"))
+	assert.Nil(t, usage)
+	assert.ErrorContains(t, err, "PowerShell")
+}
+
 // internalTestHostKeyPinning exercises the full PinHostKey host-key flow
 // against the live SFTP server by mirroring the running Fs's connection
 // details into a fresh configmap, then driving NewFs through
