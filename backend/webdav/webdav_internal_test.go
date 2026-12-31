@@ -464,6 +464,145 @@ func TestCopyFallsBackWhenRangeIgnored(t *testing.T) {
 	assert.Equal(t, int32(1), fullRequests.Load())
 }
 
+type directoryOverwriteTestServer struct {
+	mu               sync.Mutex
+	destinationIsDir bool
+	keepExists       bool
+	copyMoveRequests int
+	deleteRequests   int
+}
+
+func (s *directoryOverwriteTestServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	switch r.Method {
+	case "PROPFIND":
+		isDir := false
+		exists := true
+		switch r.URL.Path {
+		case "/source.txt":
+		case "/dest":
+			isDir = s.destinationIsDir
+		case "/dest/keep.txt":
+			exists = s.keepExists
+		default:
+			exists = false
+		}
+		if !exists {
+			http.NotFound(w, r)
+			return
+		}
+		resourceType := ""
+		if isDir {
+			resourceType = "<d:collection/>"
+		}
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = fmt.Fprintf(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>%s</d:href><d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength><d:resourcetype>%s</d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`, r.URL.Path, resourceType)
+	case "COPY", "MOVE":
+		s.copyMoveRequests++
+		if r.Header.Get("Overwrite") != "T" {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		// Model servers which replace an existing collection when Overwrite is T.
+		s.destinationIsDir = false
+		s.keepExists = false
+		w.WriteHeader(http.StatusCreated)
+	case "PUT":
+		w.WriteHeader(http.StatusConflict)
+	case "DELETE":
+		s.deleteRequests++
+		s.destinationIsDir = false
+		s.keepExists = false
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "unexpected request", http.StatusMethodNotAllowed)
+	}
+}
+
+func prepareDirectoryOverwriteTestFs(ctx context.Context, t *testing.T) (fs.Fs, *directoryOverwriteTestServer, func()) {
+	t.Helper()
+	server := &directoryOverwriteTestServer{
+		destinationIsDir: true,
+		keepExists:       true,
+	}
+	ts := httptest.NewServer(server)
+	configfile.Install()
+	f, err := webdav.NewFs(ctx, remoteName, "", configmap.Simple{
+		"type": "webdav",
+		"url":  ts.URL,
+	})
+	require.NoError(t, err)
+	return f, server, ts.Close
+}
+
+func TestCopyMoveToExistingDirectory(t *testing.T) {
+	for _, method := range []string{"COPY", "MOVE"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := context.Background()
+			f, server, tidy := prepareDirectoryOverwriteTestFs(ctx, t)
+			defer tidy()
+
+			src, err := f.NewObject(ctx, "source.txt")
+			require.NoError(t, err)
+			var dst fs.Object
+			if method == "COPY" {
+				dst, err = f.Features().Copy(ctx, src, "dest")
+			} else {
+				dst, err = f.Features().Move(ctx, src, "dest")
+			}
+
+			assert.ErrorIs(t, err, fs.ErrorIsDir)
+			assert.Nil(t, dst)
+			server.mu.Lock()
+			defer server.mu.Unlock()
+			assert.Equal(t, 0, server.copyMoveRequests)
+			assert.True(t, server.destinationIsDir)
+			assert.True(t, server.keepExists)
+		})
+	}
+}
+
+func TestCopyMoveOverwritesFile(t *testing.T) {
+	for _, method := range []string{"COPY", "MOVE"} {
+		t.Run(method, func(t *testing.T) {
+			ctx := context.Background()
+			f, server, tidy := prepareDirectoryOverwriteTestFs(ctx, t)
+			defer tidy()
+			server.destinationIsDir = false
+			server.keepExists = false
+
+			src, err := f.NewObject(ctx, "source.txt")
+			require.NoError(t, err)
+			if method == "COPY" {
+				_, err = f.Features().Copy(ctx, src, "dest")
+			} else {
+				_, err = f.Features().Move(ctx, src, "dest")
+			}
+			require.NoError(t, err)
+			server.mu.Lock()
+			defer server.mu.Unlock()
+			assert.Equal(t, 1, server.copyMoveRequests)
+		})
+	}
+}
+
+func TestFailedUploadPreservesExistingDirectory(t *testing.T) {
+	ctx := context.Background()
+	f, server, tidy := prepareDirectoryOverwriteTestFs(ctx, t)
+	defer tidy()
+
+	src := object.NewStaticObjectInfo("dest", time.Now(), 3, true, nil, f)
+	_, err := f.Put(ctx, strings.NewReader("new"), src)
+	assert.Error(t, err)
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	assert.Equal(t, 0, server.deleteRequests)
+	assert.True(t, server.destinationIsDir)
+	assert.True(t, server.keepExists)
+}
+
 // TestListAllRetryDoesNotConcatenate verifies that when a listing PROPFIND
 // fails after having partially decoded and is retried, the final listing is
 // exactly the retried response, with no entries carried over from the
