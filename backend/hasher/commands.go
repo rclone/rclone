@@ -154,7 +154,7 @@ func (f *Fs) dbImport(ctx context.Context, hashName, sumRemote string, sticky bo
 		rootPath := f.Fs.Root()
 		for remote, hashVal := range hashes {
 			key := path.Join(rootPath, remote)
-			hashSums := operations.HashSums{hashName: hashVal}
+			hashSums := operations.HashSums{hashType.String(): hashVal}
 			if err := f.putRawHashes(ctx, key, anyFingerprint, hashSums); err != nil {
 				fs.Errorf(nil, "%s: failed to import: %v", remote, err)
 			}
