@@ -3,6 +3,7 @@
 package makefiles
 
 import (
+	"fmt"
 	"io"
 	"math"
 	"math/rand"
@@ -104,7 +105,11 @@ var makefilesCmd = &cobra.Command{
 			if maxFileSize > minFileSize {
 				size += randSource.Int63n(int64(maxFileSize - minFileSize))
 			}
-			writeFile(dir, fileName(), size)
+			name, err := fileName()
+			if err != nil {
+				fs.Fatalf(nil, "Failed to make file name: %v", err)
+			}
+			writeFile(dir, name, size)
 			totalBytes += size
 		}
 		dt := time.Since(start)
@@ -231,17 +236,21 @@ func (r *chargenReader) Read(p []byte) (n int, err error) {
 	return len(p), err
 }
 
+// maxFileNameAttempts is how many random names fileName tries before
+// deciding that the names allowed by the name length flags are used up.
+const maxFileNameAttempts = 10000
+
 // fileName creates a unique random file or directory name
-func fileName() (name string) {
-	for {
+func fileName() (name string, err error) {
+	for range maxFileNameAttempts {
 		length := randSource.Intn(maxFileNameLength-minFileNameLength) + minFileNameLength
 		name = random.StringFn(length, randSource)
 		if _, found := fileNames[name]; !found {
-			break
+			fileNames[name] = struct{}{}
+			return name, nil
 		}
 	}
-	fileNames[name] = struct{}{}
-	return name
+	return "", fmt.Errorf("no unused name found after %d attempts - increase --max-name-length or reduce --files", maxFileNameAttempts)
 }
 
 // dir is a directory in the directory hierarchy being built up
@@ -255,8 +264,12 @@ type dir struct {
 // Create a random directory hierarchy under d
 func (d *dir) createDirectories() {
 	for totalDirectories < directoriesToCreate {
+		name, err := fileName()
+		if err != nil {
+			fs.Fatalf(nil, "Failed to make directory name: %v", err)
+		}
 		newDir := &dir{
-			name:   fileName(),
+			name:   name,
 			depth:  d.depth + 1,
 			parent: d,
 		}
