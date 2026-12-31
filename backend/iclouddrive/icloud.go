@@ -36,6 +36,7 @@ type configAuthState struct {
 	ClientID       string     `json:"c"`
 	AccountCountry string     `json:"ac"`
 	DomainToUse    string     `json:"d,omitempty"`
+	AuthType       string     `json:"at,omitempty"`
 	Phones         []smsPhone `json:"p,omitempty"`
 }
 
@@ -55,6 +56,7 @@ func saveAuthSession(m configmap.Mapper, s *api.Session, phones []smsPhone) {
 		ClientID:       s.ClientID,
 		AccountCountry: s.AccountCountry,
 		DomainToUse:    s.DomainToUse,
+		AuthType:       s.AuthType,
 		Phones:         phones,
 	}
 	data, err := json.Marshal(st)
@@ -89,6 +91,7 @@ func restoreAuthSession(icloud *api.Client, st *configAuthState) error {
 	icloud.Session.SessionToken = st.SessionToken
 	icloud.Session.ClientID = st.ClientID
 	icloud.Session.AccountCountry = st.AccountCountry
+	icloud.Session.AuthType = st.AuthType
 	if st.DomainToUse != "" {
 		return icloud.Session.SetDomainToUse(st.DomainToUse)
 	}
@@ -178,6 +181,12 @@ func finishConfigAuthentication(ctx context.Context, name string, m configmap.Ma
 	m.Set(configCookies, icloud.Session.GetCookieString())
 	saveSessionRegion(m, icloud.Session)
 	if icloud.Session.Requires2FA() {
+		if icloud.Session.IsManagedAccount() {
+			// Managed Apple Accounts check the code at /verify/managed,
+			// so skip the trusted device push
+			saveAuthSession(m, icloud.Session, nil)
+			return fs.ConfigInputSensitive("2fa_do", "config_2fa", "Managed Apple Account: enter the 6-digit verification code")
+		}
 		authState, err := icloud.Session.GetAuthState(ctx)
 		if err == nil && authState.NoTrustedDevices && len(authState.TrustedPhoneNumbers) > 0 {
 			return triggerSMSFlow(ctx, icloud, authState.TrustedPhoneNumbers, m)

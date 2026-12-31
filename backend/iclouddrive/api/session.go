@@ -36,6 +36,7 @@ type Session struct {
 	ClientID       string         `json:"client_id"`
 	AuthAttributes string         `json:"auth_attributes"`
 	FrameID        string         `json:"frame_id"`
+	AuthType       string         `json:"auth_type,omitempty"` // second-factor type from signin/complete, e.g. "managed"
 	Cookies        []*http.Cookie `json:"cookies"`
 	AccountInfo    AccountInfo    `json:"account_info"`
 
@@ -232,9 +233,19 @@ func (s *Session) Requires2FA() bool {
 	return s.AccountInfo.DsInfo != nil && s.AccountInfo.DsInfo.HsaVersion == 2 && s.AccountInfo.HsaChallengeRequired
 }
 
+// authTypeManaged is the authType idmsa reports for Managed Apple Accounts
+// (accounts owned by a school or business), whose code is checked at /verify/managed
+const authTypeManaged = "managed"
+
+// IsManagedAccount returns true if the pending 2FA step is for a Managed Apple Account
+func (s *Session) IsManagedAccount() bool {
+	return strings.EqualFold(s.AuthType, authTypeManaged)
+}
+
 // SignIn performs SRP-based authentication against Apple's idmsa endpoint
 func (s *Session) SignIn(ctx context.Context, appleID, password string) error {
 	s.needs2FA = false
+	s.AuthType = ""
 	// Step 1: Initialize the auth session
 	if err := s.authStart(ctx); err != nil {
 		return fmt.Errorf("authStart: %w", err)
@@ -432,7 +443,7 @@ func (s *Session) authSRPComplete(ctx context.Context, accountName, m1Base64, m2
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	respBody, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 
 	s.extractHeaders(resp)
@@ -442,8 +453,14 @@ func (s *Session) authSRPComplete(ctx context.Context, accountName, m1Base64, m2
 		fs.Debugf(nil, "iclouddrive: SRP sign in successful")
 		return nil
 	case http.StatusConflict:
-		// 409 = 2FA required
-		fs.Debugf(nil, "iclouddrive: SRP sign in requires 2FA")
+		// 409 = 2FA required. The body names the second factor,
+		// e.g. {"authType":"managed"} for Managed Apple Accounts
+		var conflict struct {
+			AuthType string `json:"authType"`
+		}
+		_ = json.Unmarshal(respBody, &conflict)
+		s.AuthType = conflict.AuthType
+		fs.Debugf(nil, "iclouddrive: SRP sign in requires 2FA (authType=%q)", s.AuthType)
 		s.needs2FA = true
 		return nil
 	case http.StatusPreconditionFailed:
@@ -693,6 +710,9 @@ func (s *Session) RequestPushNotification(ctx context.Context) error {
 
 // Validate2FACode validates the 2FA code from a trusted device push notification
 func (s *Session) Validate2FACode(ctx context.Context, code string) error {
+	if s.IsManagedAccount() {
+		return s.validateManagedCode(ctx, code)
+	}
 	values := map[string]any{"securityCode": map[string]string{"code": code}}
 	body, err := IntoReader(values)
 	if err != nil {
@@ -721,6 +741,33 @@ func (s *Session) Validate2FACode(ctx context.Context, code string) error {
 	}
 
 	return fmt.Errorf("validate2FACode failed: %w", err)
+}
+
+// validateManagedCode validates the verification code of a Managed Apple Account.
+// idmsa takes {"code": ...} at /verify/managed and returns an
+// X-Apple-OAuth-Grant-Code header when the code is accepted. The trusted device
+// endpoint also answers 200 for these accounts, but it ignores the code.
+func (s *Session) validateManagedCode(ctx context.Context, code string) error {
+	body, err := IntoReader(map[string]any{"code": code})
+	if err != nil {
+		return err
+	}
+	opts := rest.Opts{
+		Method:       "POST",
+		Path:         "/verify/managed",
+		ExtraHeaders: s.GetAuthHeaders(map[string]string{"X-Apple-App-Id": s.ClientID}),
+		RootURL:      s.endpoints().auth,
+		Body:         body,
+		NoResponse:   true,
+	}
+	resp, err := s.Request(ctx, opts, nil, nil)
+	if err != nil && !s.acceptedDespiteConflict(resp) {
+		return fmt.Errorf("validateManagedCode failed: %w", err)
+	}
+	if resp.Header.Get("X-Apple-OAuth-Grant-Code") == "" {
+		return errors.New("validateManagedCode failed: code not accepted (no grant code returned)")
+	}
+	return s.TrustSession(ctx)
 }
 
 // TrustedPhoneNumber represents a phone number that can receive SMS verification codes
