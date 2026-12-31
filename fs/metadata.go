@@ -97,6 +97,7 @@ func metadataMapper(ctx context.Context, cmdLine SpaceSepList, dstFs Fs, o DirEn
 	if err := CheckExec(cmd); err != nil {
 		return nil, fmt.Errorf("metadata mapper: %w", err)
 	}
+	_, isDir := o.(Directory)
 	in := mapItem{
 		DstFs:     ConfigString(dstFs),
 		DstFsType: Type(dstFs),
@@ -104,7 +105,7 @@ func metadataMapper(ctx context.Context, cmdLine SpaceSepList, dstFs Fs, o DirEn
 		Size:      o.Size(),
 		MimeType:  MimeType(ctx, o),
 		ModTime:   o.ModTime(ctx),
-		IsDir:     false,
+		IsDir:     isDir,
 		Metadata:  metadata,
 	}
 	fInfo := o.Fs()

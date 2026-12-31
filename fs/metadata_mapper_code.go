@@ -36,15 +36,19 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Metadata key not found\n")
 		os.Exit(1)
 	}
-	check(in, "Size", 5.0)
-	check(in, "SrcFs", "memory:")
-	check(in, "SrcFsType", "object.memoryFs")
 	check(in, "DstFs", "dstFs:dstFsRoot")
 	check(in, "DstFsType", "mockfs")
-	check(in, "Remote", "file.txt")
-	check(in, "MimeType", "text/plain; charset=utf-8")
 	check(in, "ModTime", "2001-02-03T04:05:06.000000007Z")
-	check(in, "IsDir", false)
+	if in["Remote"] == "folder" {
+		check(in, "IsDir", true)
+	} else {
+		check(in, "Size", 5.0)
+		check(in, "SrcFs", "memory:")
+		check(in, "SrcFsType", "object.memoryFs")
+		check(in, "Remote", "file.txt")
+		check(in, "MimeType", "text/plain; charset=utf-8")
+		check(in, "IsDir", false)
+	}
 	//check(in, "ID", "Potato")
 
 	// Map the metadata
