@@ -113,6 +113,16 @@ func (dc *DirCache) GetInv(id string) (path string, ok bool) {
 // Put a (path, directory ID) pair into the cache
 func (dc *DirCache) Put(path, id string) {
 	dc.cacheMu.Lock()
+	if oldID, ok := dc.cache[path]; ok && oldID != id {
+		if oldPath, ok := dc.invCache[oldID]; ok && oldPath == path {
+			delete(dc.invCache, oldID)
+		}
+	}
+	if oldPath, ok := dc.invCache[id]; ok && oldPath != path {
+		if oldID, ok := dc.cache[oldPath]; ok && oldID == id {
+			delete(dc.cache, oldPath)
+		}
+	}
 	dc.cache[path] = id
 	dc.invCache[id] = path
 	dc.cacheMu.Unlock()
