@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/walk"
@@ -58,6 +59,48 @@ func TestDeduplicateInteractive(t *testing.T) {
 	require.NoError(t, err)
 
 	r.CheckRemoteItems(t, file1)
+}
+
+func TestDeduplicateInteractiveDeleteAll(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		answer  string
+		dryRun  bool
+		deleted bool
+	}{
+		{"confirm", "y", false, true},
+		{"decline", "n", false, false},
+		{"default", "", false, false},
+		{"dry-run", "y", true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := fstest.NewRun(t)
+			one := r.WriteFile("one", "duplicate", t1)
+			two := r.WriteFile("two", "duplicate", t2)
+			other := r.WriteFile("other", "unique", t3)
+
+			answers := []string{"d", test.answer}
+			oldReadLine := config.ReadLine
+			t.Cleanup(func() { config.ReadLine = oldReadLine })
+			config.ReadLine = func(prompt string) string {
+				require.NotEmpty(t, answers, "unexpected prompt: %s", prompt)
+				answer := answers[0]
+				answers = answers[1:]
+				return answer
+			}
+
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.DryRun = test.dryRun
+			err := operations.Deduplicate(ctx, r.Flocal, operations.DeduplicateInteractive, true)
+			require.NoError(t, err)
+			assert.Empty(t, answers)
+			if test.deleted {
+				r.CheckLocalItems(t, other)
+			} else {
+				r.CheckLocalItems(t, one, two, other)
+			}
+		})
+	}
 }
 
 func TestDeduplicateSkip(t *testing.T) {
