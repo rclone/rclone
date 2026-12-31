@@ -14,6 +14,7 @@ import (
 
 	_ "github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/list"
@@ -140,6 +141,164 @@ func (mt *marchTester) currentError() error {
 
 func (mt *marchTester) aborting() bool {
 	return mt.ctx.Err() != nil
+}
+
+// marchTesterListError records SrcListError calls when used as Callback.
+type marchTesterListError struct {
+	marchTester
+	srcListErrors []string
+}
+
+// SrcListError records that listing the source directory failed.
+func (mt *marchTesterListError) SrcListError(srcRemote string) {
+	mt.entryMutex.Lock()
+	mt.srcListErrors = append(mt.srcListErrors, srcRemote)
+	mt.entryMutex.Unlock()
+}
+
+// partialErrorListFs returns a subset of entries for dir and notes a
+// listing error with RecordListError while returning a nil error.
+type partialErrorListFs struct {
+	fs.Fs
+	dir string
+}
+
+func (f *partialErrorListFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	entries, err := f.Fs.List(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	if dir != f.dir {
+		return entries, nil
+	}
+	_ = accounting.RecordListError(ctx, fserrors.NoRetryError(fmt.Errorf("partial listing of %q failed", dir)))
+	var partial fs.DirEntries
+	for _, entry := range entries {
+		if _, ok := entry.(fs.Object); ok {
+			partial = append(partial, entry)
+		}
+	}
+	return partial, nil
+}
+
+// countedErrorListFs notes a listing error with RecordListError and
+// returns no entries with a nil error, like the local permission path.
+type countedErrorListFs struct {
+	fs.Fs
+	dir string
+}
+
+func (f *countedErrorListFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	if dir == f.dir {
+		_ = accounting.RecordListError(ctx, fserrors.NoRetryError(fmt.Errorf("failed to open directory %q: permission denied", dir)))
+		return nil, nil
+	}
+	return f.Fs.List(ctx, dir)
+}
+
+// remotesOf returns the Remote() values of the entries.
+func remotesOf(entries fs.DirEntries) []string {
+	out := make([]string, len(entries))
+	for i, entry := range entries {
+		out[i] = entry.Remote()
+	}
+	return out
+}
+
+// TestMarchSrcListErrorPartialListing checks that a recorded listing
+// error still counts as a failed listing when some entries were returned.
+func TestMarchSrcListErrorPartialListing(t *testing.T) {
+	r := fstest.NewRun(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r.WriteFile("z/listed", "src", t1)
+	r.WriteFile("z/sub/hidden", "hidden", t1)
+	r.WriteObject(ctx, "z/listed", "dst", t1)
+	r.WriteObject(ctx, "z/dstOnly", "only", t1)
+	r.WriteObject(ctx, "z/sub/c", "keep", t1)
+
+	fsrc := &partialErrorListFs{Fs: r.Flocal, dir: "z"}
+
+	t.Run("WithSrcListErrorer", func(t *testing.T) {
+		accounting.GlobalStats().ResetCounters()
+		mt := &marchTesterListError{
+			marchTester: marchTester{ctx: ctx, cancel: cancel},
+		}
+		m := &March{
+			Ctx:      ctx,
+			Fdst:     r.Fremote,
+			Fsrc:     fsrc,
+			Dir:      "",
+			Callback: mt,
+		}
+		require.NoError(t, m.Run(ctx))
+		assert.Contains(t, mt.srcListErrors, "z")
+		assert.NotContains(t, remotesOf(mt.dstOnly), "z/dstOnly")
+		assert.NotContains(t, remotesOf(mt.dstOnly), "z/sub")
+	})
+
+	t.Run("WithoutSrcListErrorer", func(t *testing.T) {
+		accounting.GlobalStats().ResetCounters()
+		mt := &marchTester{ctx: ctx, cancel: cancel}
+		m := &March{
+			Ctx:      ctx,
+			Fdst:     r.Fremote,
+			Fsrc:     fsrc,
+			Dir:      "",
+			Callback: mt,
+		}
+		require.NoError(t, m.Run(ctx))
+		assert.Contains(t, remotesOf(mt.dstOnly), "z/dstOnly")
+		assert.Contains(t, remotesOf(mt.dstOnly), "z/sub")
+	})
+}
+
+// TestMarchSrcListErrorCountedEmpty keeps the old DstOnly behaviour for
+// marchers that do not implement SrcListErrorer when a counted error
+// listing returns no entries.
+func TestMarchSrcListErrorCountedEmpty(t *testing.T) {
+	r := fstest.NewRun(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r.WriteFile("ok/a", "1", t1)
+	require.NoError(t, r.Flocal.Mkdir(ctx, "z"))
+	r.WriteObject(ctx, "z/dstOnly", "only", t1)
+	r.WriteObject(ctx, "ok/a", "1", t1)
+
+	fsrc := &countedErrorListFs{Fs: r.Flocal, dir: "z"}
+
+	t.Run("WithSrcListErrorer", func(t *testing.T) {
+		accounting.GlobalStats().ResetCounters()
+		mt := &marchTesterListError{
+			marchTester: marchTester{ctx: ctx, cancel: cancel},
+		}
+		m := &March{
+			Ctx:      ctx,
+			Fdst:     r.Fremote,
+			Fsrc:     fsrc,
+			Dir:      "",
+			Callback: mt,
+		}
+		require.NoError(t, m.Run(ctx))
+		assert.Contains(t, mt.srcListErrors, "z")
+		assert.NotContains(t, remotesOf(mt.dstOnly), "z/dstOnly")
+	})
+
+	t.Run("WithoutSrcListErrorer", func(t *testing.T) {
+		accounting.GlobalStats().ResetCounters()
+		mt := &marchTester{ctx: ctx, cancel: cancel}
+		m := &March{
+			Ctx:      ctx,
+			Fdst:     r.Fremote,
+			Fsrc:     fsrc,
+			Dir:      "",
+			Callback: mt,
+		}
+		require.NoError(t, m.Run(ctx))
+		assert.Contains(t, remotesOf(mt.dstOnly), "z/dstOnly")
+	})
 }
 
 func TestMarch(t *testing.T) {

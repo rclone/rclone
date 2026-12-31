@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/dirtree"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/list"
@@ -56,10 +57,23 @@ type March struct {
 type Marcher interface {
 	// SrcOnly is called for a DirEntry found only in the source
 	SrcOnly(src fs.DirEntry) (recurse bool)
-	// DstOnly is called for a DirEntry found only in the destination
+	// DstOnly is called for a DirEntry found only in the destination.
+	// When the Callback also implements SrcListErrorer and the source
+	// listing for that directory failed, DstOnly is not called for the
+	// held destination-only entries of that directory.
 	DstOnly(dst fs.DirEntry) (recurse bool)
 	// Match is called for a DirEntry found both in the source and destination
 	Match(ctx context.Context, dst, src fs.DirEntry) (recurse bool)
+}
+
+// SrcListErrorer is an optional extension of Marcher.
+//
+// Marchers that implement it opt into skipping DstOnly for a directory
+// whose source listing failed. Marchers that do not keep the previous
+// behaviour and still receive every destination-only entry.
+type SrcListErrorer interface {
+	// SrcListError is called with the source remote whose listing failed.
+	SrcListError(srcRemote string)
 }
 
 // init sets up a march over opt.Fsrc, and opt.Fdst calling back callback for each match
@@ -408,23 +422,22 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		wg                     sync.WaitGroup
 		ci                     = fs.GetConfig(m.Ctx)
 		dstCtx, dstCancel      = context.WithCancel(m.Ctx)
-		srcFailed              = make(chan struct{}) // closed if the src directory couldn't be listed
+		listFailed             = func() bool { return false }
 	)
 	defer dstCancel()
 
 	// List the src and dst directories
 	if !job.noSrc {
 		srcChan := srcChan // duplicate this as we may override it later
+		var srcCtx context.Context
+		srcCtx, listFailed = accounting.WithListErrors(m.Ctx)
 		wg.Go(func() {
-			srcListErr = m.srcListDir(m.Ctx, job.srcRemote, func(entries fs.DirEntries) error {
+			srcListErr = m.srcListDir(srcCtx, job.srcRemote, func(entries fs.DirEntries) error {
 				for _, entry := range entries {
 					srcChan <- entry
 				}
 				return nil
 			})
-			if srcListErr != nil {
-				close(srcFailed)
-			}
 			close(srcChan)
 		})
 	} else {
@@ -527,7 +540,11 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 		close(dstChan)
 	}
 
-	// Work out what to do and do it
+	// Hold destination-only entries until the source listing has finished.
+	// That means deletes for a directory run after that directory's matches
+	// rather than interleaved as entries stream in, and the slice retains
+	// every destination-only entry until the listing finishes.
+	var dstOnly []fs.DirEntry
 	err := m.matchListings(srcChan, dstChan, dstCancel, func(src fs.DirEntry) {
 		recurse := m.Callback.SrcOnly(src)
 		if recurse && job.srcDepth > 0 {
@@ -539,22 +556,7 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 			})
 		}
 	}, func(dst fs.DirEntry) {
-		select {
-		case <-srcFailed:
-			// It isn't known what is in the src directory, so it
-			// isn't known that this is missing from it
-			return
-		default:
-		}
-		recurse := m.Callback.DstOnly(dst)
-		if recurse && job.dstDepth > 0 {
-			jobs = append(jobs, listDirJob{
-				srcRemote: dst.Remote(),
-				dstRemote: dst.Remote(),
-				dstDepth:  job.dstDepth - 1,
-				noSrc:     true,
-			})
-		}
+		dstOnly = append(dstOnly, dst)
 	}, func(dst, src fs.DirEntry) {
 		recurse := m.Callback.Match(m.Ctx, dst, src)
 		if recurse && job.srcDepth > 0 && job.dstDepth > 0 {
@@ -572,6 +574,26 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 
 	// Wait for listings to complete and report errors
 	wg.Wait()
+	// Any returned or recorded listing error means the directory was not
+	// listed completely, including a partial listing that still returned
+	// some entries through RecordListError.
+	srcFailed := srcListErr != nil || listFailed()
+	le, skipDstOnly := m.Callback.(SrcListErrorer)
+	if srcFailed && skipDstOnly {
+		le.SrcListError(job.srcRemote)
+	} else {
+		for _, dst := range dstOnly {
+			recurse := m.Callback.DstOnly(dst)
+			if recurse && job.dstDepth > 0 {
+				jobs = append(jobs, listDirJob{
+					srcRemote: dst.Remote(),
+					dstRemote: dst.Remote(),
+					dstDepth:  job.dstDepth - 1,
+					noSrc:     true,
+				})
+			}
+		}
+	}
 	if srcListErr != nil {
 		if job.srcRemote != "" {
 			fs.ErrorfCtx(m.Ctx, job.srcRemote, "error reading source directory: %v", srcListErr)
