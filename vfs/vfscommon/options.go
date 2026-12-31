@@ -131,6 +131,11 @@ var OptionsInfo = fs.Options{{
 	Help:    "Time to writeback files after last use when using cache",
 	Groups:  "VFS",
 }, {
+	Name:    "vfs_upload_exclude",
+	Default: []string{},
+	Help:    "Keep files matching pattern in the cache and never upload them",
+	Groups:  "VFS",
+}, {
 	Name:    "vfs_read_ahead",
 	Default: 0 * fs.Mebi,
 	Help:    "Extra read ahead over --buffer-size when using cache-mode full",
@@ -220,6 +225,7 @@ type Options struct {
 	WriteWait           fs.Duration   `config:"vfs_write_wait"`                  // time to wait for in-sequence write
 	ReadWait            fs.Duration   `config:"vfs_read_wait"`                   // time to wait for in-sequence read
 	WriteBack           fs.Duration   `config:"vfs_write_back"`                  // time to wait before writing back dirty files
+	UploadExclude       []string      `config:"vfs_upload_exclude"`              // files to keep in the cache and never upload
 	ReadAhead           fs.SizeSuffix `config:"vfs_read_ahead"`                  // bytes to read ahead in cache mode "full"
 	DownloaderIdleTime  fs.Duration   `config:"vfs_cache_downloader_idle_time"`  // time a downloader can be idle before it stops
 	DownloaderMaxErrors int           `config:"vfs_cache_downloader_max_errors"` // errors a downloader tolerates before giving up

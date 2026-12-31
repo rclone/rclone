@@ -18,11 +18,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newTestWriteBack(t *testing.T) (wb *WriteBack, cancel func()) {
+func newTestWriteBack(t *testing.T, uploadExclude ...string) (wb *WriteBack, cancel func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	opt := vfscommon.Opt
+	opt.UploadExclude = uploadExclude
 	opt.WriteBack = fs.Duration(100 * time.Millisecond)
-	wb = New(ctx, &opt)
+	wb, err := New(ctx, &opt)
+	require.NoError(t, err)
 	return wb, cancel
 }
 
@@ -780,5 +782,33 @@ func TestWriteBackCancelUpload(t *testing.T) {
 	assert.True(t, wb.cancelUpload(id))
 	checkOnHeap(t, wb, wbItem)
 	checkInLookup(t, wb, wbItem)
+	assert.True(t, pi.cancelled)
+}
+
+func TestWriteBackUploadExclude(t *testing.T) {
+	wb, cancel := newTestWriteBack(t, "*.tmp")
+	defer cancel()
+
+	pi := newPutItem(t)
+	id := wb.Add(0, "dir/file.tmp", 10, true, pi.put)
+	wbItem := wb.lookup[id]
+	checkNotOnHeap(t, wb, wbItem)
+	checkInLookup(t, wb, wbItem)
+
+	// changing it again must not queue it
+	wb.Add(id, "dir/file.tmp", 20, true, pi.put)
+	checkNotOnHeap(t, wb, wbItem)
+	assert.Empty(t, wb.Queue())
+	assert.Equal(t, ErrorIDNotFound, wb.SetExpiry(id, time.Now(), 0))
+
+	// renaming to an included name uploads it
+	wb.Rename(id, "dir/file")
+	checkOnHeap(t, wb, wbItem)
+	<-pi.started
+	assert.True(t, pi.called)
+
+	// renaming back while uploading cancels the upload
+	wb.Rename(id, "dir/file.tmp")
+	checkNotOnHeap(t, wb, wbItem)
 	assert.True(t, pi.cancelled)
 }

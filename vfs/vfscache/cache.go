@@ -115,6 +115,11 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 	}
 	hashType, hashOption := operations.CommonHash(ctx, fdata, fremote)
 
+	wb, err := writeback.New(ctx, opt)
+	if err != nil {
+		return nil, err
+	}
+
 	// Create the cache object
 	c := &Cache{
 		ctx:        ctx,
@@ -128,7 +133,7 @@ func New(ctx context.Context, fremote fs.Fs, opt *vfscommon.Options, avFn AddVir
 		errItems:   make(map[string]error),
 		hashType:   hashType,
 		hashOption: hashOption,
-		writeback:  writeback.New(ctx, opt),
+		writeback:  wb,
 		avFn:       avFn,
 	}
 

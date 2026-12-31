@@ -829,8 +829,13 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 
 	// upload the file to backing store if changed
 	if item.info.Dirty {
-		fs.Infof(item.name, "vfs cache: queuing for upload in %v", item.c.opt.WriteBack)
-		if syncWriteBack {
+		excluded := item.c.writeback.Excluded(item.name)
+		if excluded {
+			fs.Infof(item.name, "vfs cache: not uploading as excluded by --vfs-upload-exclude")
+		} else {
+			fs.Infof(item.name, "vfs cache: queuing for upload in %v", item.c.opt.WriteBack)
+		}
+		if syncWriteBack && !excluded {
 			// do synchronous writeback
 			checkErr(item._store(item.c.ctx, storeFn))
 		} else {

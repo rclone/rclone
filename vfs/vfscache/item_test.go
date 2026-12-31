@@ -24,8 +24,9 @@ import (
 
 var zeroes = string(make([]byte, 100))
 
-func newItemTestCache(t *testing.T) (r *fstest.Run, c *Cache) {
+func newItemTestCache(t *testing.T, uploadExclude ...string) (r *fstest.Run, c *Cache) {
 	opt := vfscommon.Opt
+	opt.UploadExclude = uploadExclude
 
 	// Disable the cache cleaner as it interferes with these tests
 	opt.CachePollInterval = 0
@@ -120,6 +121,34 @@ func TestItemDirty(t *testing.T) {
 
 	assert.Equal(t, true, item.IsDirty())
 	checkObject(t, r, "potato", "hello")
+}
+
+func TestItemUploadExclude(t *testing.T) {
+	r, c := newItemTestCache(t, "*.tmp")
+
+	write := func(name string) *Item {
+		item, _ := c.get(name)
+		require.NoError(t, item.Open(nil))
+		_, err := item.WriteAt([]byte("hello"), 0)
+		require.NoError(t, err)
+		require.NoError(t, item.Close(nil))
+		return item
+	}
+
+	// Sync writeback so expect clean here
+	assert.False(t, write("potato").IsDirty())
+	checkObject(t, r, "potato", "hello")
+
+	// Excluded so not uploaded
+	item := write("dir/potato.tmp")
+	assert.True(t, item.IsDirty())
+	_, err := r.Fremote.NewObject(context.Background(), "dir/potato.tmp")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+
+	// Uploaded when no longer excluded
+	require.NoError(t, c.Rename("dir/potato.tmp", "dir/potato", nil))
+	assert.Eventually(t, func() bool { return !item.IsDirty() }, 10*time.Second, 10*time.Millisecond)
+	checkObject(t, r, "dir/potato", "hello")
 }
 
 func TestItemSync(t *testing.T) {
