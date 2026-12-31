@@ -51,6 +51,18 @@ func TestRCRequestContext(t *testing.T) {
 	assert.False(t, IsRCRequest(CopyConfig(context.Background(), ctx)))
 }
 
+// HTTP/2 multiplexes all concurrent transfers over a single TCP
+// connection, which performs badly on lossy networks - see #8379.
+// The disable_http2 default must stay on so that multi-threaded
+// downloads get multiple connections.
+func TestDisableHTTP2Default(t *testing.T) {
+	opt := ConfigOptionsInfo.Get("disable_http2")
+	assert.NotNil(t, opt)
+	if opt != nil {
+		assert.Equal(t, true, opt.Default)
+	}
+}
+
 // setReloadHooks replaces the reload hooks for the duration of the test
 func setReloadHooks(t *testing.T, hooks ...func(*ConfigInfo) error) {
 	reloadHooksMu.Lock()
