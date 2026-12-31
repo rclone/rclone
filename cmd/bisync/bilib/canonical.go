@@ -3,11 +3,14 @@ package bilib
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
@@ -41,7 +44,25 @@ var nonCanonicalChars = regexp.MustCompile(`[\s\\/:?*]`)
 
 // SessionName makes a unique base name for the sync operation
 func SessionName(fs1, fs2 fs.Fs) string {
-	return StripHexString(CanonicalPath(FsPath(fs1))) + ".." + StripHexString(CanonicalPath(FsPath(fs2)))
+	name := StripHexString(CanonicalPath(FsPath(fs1))) + ".." + StripHexString(CanonicalPath(FsPath(fs2)))
+	return shortenSessionName(name)
+}
+
+// maxSessionNameBytes leaves room for the longest suffix used by bisync on filesystems with a 255-byte NAME_MAX.
+const maxSessionNameBytes = 255 - len(".path1.lst-dry-new")
+
+func shortenSessionName(name string) string {
+	if len(name) <= maxSessionNameBytes {
+		return name
+	}
+
+	sum := sha256.Sum256([]byte(name))
+	hash := hex.EncodeToString(sum[:])
+	prefixLen := maxSessionNameBytes - len(hash) - 1
+	for prefixLen > 0 && !utf8.ValidString(name[:prefixLen]) {
+		prefixLen--
+	}
+	return name[:prefixLen] + "-" + hash
 }
 
 // StripHexString strips the (first) canonical {hexstring} suffix
