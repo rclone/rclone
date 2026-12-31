@@ -483,6 +483,9 @@ func shouldRetry(ctx context.Context, err error) (bool, error) {
 			err = pacer.RetryAfterError(err, time.Duration(e.RateLimitError.RetryAfter)*time.Second)
 		}
 		return true, err
+	case auth.ServerError:
+		// HTTP 500-599. The SDK does not set StatusCode on this type.
+		return true, err
 	}
 	// Keep old behavior for backward compatibility
 	errString := err.Error()
