@@ -29,6 +29,7 @@ import (
 	"maps"
 	"os"
 	"path"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -270,6 +271,8 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 		ft := f.Features()
 		if !ft.ReadMetadata || !ft.WriteMetadata {
 			fs.Logf(f, "--vfs-permissions is set but this remote doesn't support metadata so permissions won't be read or written - see --vfs-permissions")
+		} else if ft.IsLocal && runtime.GOOS == "windows" {
+			fs.Logf(f, "--vfs-permissions is set but the local backend on Windows cannot store mode or uid/gid (only the read-only bit of mode is honoured) - see --vfs-permissions")
 		} else if !metadataSupportsPermissions(f) {
 			fs.Logf(f, "--vfs-permissions is set but this remote doesn't store mode/uid/gid itself - permissions only appear if they arrived in the metadata (e.g. from a POSIX source)")
 		}
