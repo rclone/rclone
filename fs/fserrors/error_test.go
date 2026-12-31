@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"testing"
 	"time"
@@ -137,6 +138,9 @@ func TestShouldRetry(t *testing.T) {
 		{&url.Error{Op: "post", URL: "/", Err: io.EOF}, true},
 		{&url.Error{Op: "post", URL: "/", Err: errUseOfClosedNetworkConnection}, true},
 		{&url.Error{Op: "post", URL: "/", Err: fmt.Errorf("net/http: HTTP/1.x transport connection broken: %v", fmt.Errorf("http: ContentLength=%d with Body length %d", 100663336, 99590598))}, true},
+		{&url.Error{Op: "post", URL: "/", Err: &net.OpError{Op: "remote error", Err: errors.New("tls: bad record MAC")}}, true},
+		{&url.Error{Op: "post", URL: "/", Err: &net.OpError{Op: "remote error", Err: errors.New("tls: unexpected message")}}, true},
+		{&url.Error{Op: "post", URL: "/", Err: &net.OpError{Op: "remote error", Err: errors.New("tls: handshake failure")}}, false},
 		{errHTTP2GoAway, true},
 		{fmt.Errorf("operation error S3: ListObjectsV2, deserialization failed, failed to decode response body: %w", errHTTP2GoAway), true},
 	} {
