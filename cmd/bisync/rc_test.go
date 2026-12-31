@@ -2,6 +2,7 @@ package bisync_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,7 +11,10 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/cmd"
+	"github.com/rclone/rclone/cmd/bisync"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/fs/rc/jobs"
 	"github.com/rclone/rclone/fstest"
@@ -245,6 +249,39 @@ func rcParamName(flag string) string {
 		words[i] = strings.ToUpper(words[i][:1]) + words[i][1:]
 	}
 	return strings.Join(words, "")
+}
+
+// A resilient retry clears errors from the caller's stats group, as used by rc jobs.
+func TestRcResilientRetryResetsGroupErrors(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping test on non local remote")
+	}
+	path1, path2, _ := newRcBisync(t, 2)
+	workdir := filepath.Join(filepath.Dir(path1), "workdir")
+	require.NoError(t, os.WriteFile(filepath.Join(path1, "file0.txt"), []byte("changed"), 0o644))
+
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.Retries = 2
+	ci.RetriesInterval = fs.Duration(time.Millisecond)
+	ctx = accounting.WithStatsGroup(ctx, "bisync-resilient-test")
+	fs1, err := cache.Get(ctx, path1)
+	require.NoError(t, err)
+	fs2, err := cache.Get(ctx, path2)
+	require.NoError(t, err)
+
+	attempts := 0
+	opt := &bisync.Options{Workdir: workdir, Resilient: true}
+	opt.TestFn = func() {
+		attempts++
+		if attempts == 1 {
+			accounting.Stats(ctx).Error(errors.New("simulated transfer error"))
+		}
+	}
+	require.NoError(t, bisync.Bisync(ctx, fs1, fs2, opt))
+	assert.Equal(t, 2, attempts)
+	contents, err := os.ReadFile(filepath.Join(path2, "file0.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "changed", string(contents))
 }
 
 // Test every bisync flag can be set through the rc

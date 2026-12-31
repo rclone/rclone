@@ -268,10 +268,11 @@ func (b *bisyncRun) fastCopy(ctx context.Context, fsrc, fdst fs.Fs, files bilib.
 func (b *bisyncRun) retryFastCopy(ctx context.Context, fsrc, fdst fs.Fs, files bilib.Names, queueName string, results []Results, err error) ([]Results, error) {
 	ci := fs.GetConfig(ctx)
 	if err != nil && b.opt.Resilient && !b.InGracefulShutdown && ci.Retries > 1 {
+		stats := accounting.Stats(ctx)
 		for tries := 1; tries <= ci.Retries; tries++ {
 			fs.Logf(queueName, Color(terminal.YellowFg, "Received error: %v - retrying as --resilient is set. Retry %d/%d"), err, tries, ci.Retries)
-			accounting.GlobalStats().ResetErrors()
-			if retryAfter := accounting.GlobalStats().RetryAfter(); !retryAfter.IsZero() {
+			stats.ResetErrors()
+			if retryAfter := stats.RetryAfter(); !retryAfter.IsZero() {
 				d := time.Until(retryAfter)
 				if d > 0 {
 					fs.Logf(nil, "Received retry after error - sleeping until %s (%v)", retryAfter.Format(time.RFC3339Nano), d)
