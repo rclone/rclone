@@ -16,6 +16,7 @@ import (
 	_ "github.com/rclone/rclone/backend/local"
 	"github.com/rclone/rclone/backend/onedrive/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
@@ -749,6 +750,24 @@ func TestChangeNotifyFollowsNextLink(t *testing.T) {
 	assert.Equal(t, "/nextpage?$skiptoken=abc", urls[1], "the nextLink should be used as-is, without the delta token")
 }
 
+// TestChangeNotifyStartFailure checks that the poll interval is still read if
+// polling can't be started, as the VFS blocks when mounting until it is.
+func TestChangeNotifyStartFailure(t *testing.T) {
+	f, _ := newChangeNotifyTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	pollInterval := make(chan time.Duration)
+	f.ChangeNotify(context.Background(), func(string, fs.EntryType) {}, pollInterval)
+	defer close(pollInterval)
+	for range 2 {
+		select {
+		case pollInterval <- time.Minute:
+		case <-time.After(10 * time.Second):
+			t.Fatal("poll interval was not read")
+		}
+	}
+}
+
 // TestListDirectorySize checks that a listed directory carries the size
 // OneDrive reports for it, the total size of its contents, instead of -1.
 func TestListDirectorySize(t *testing.T) {
@@ -868,4 +887,200 @@ func TestWaitForJobRedirectCompleted(t *testing.T) {
 	defer cancel()
 	err := f.waitForJob(ctx, server.URL+"/monitor", &Object{remote: "file.txt", hasMetaData: true})
 	require.NoError(t, err)
+}
+
+// TestAppFolderScopes checks that app_folder requests only the app folder
+// permission whatever the other scope options are set to.
+func TestAppFolderScopes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opt  Options
+		want fs.SpaceSepList
+	}{
+		{"default", Options{AccessScopes: scopeAccess}, scopeAccess},
+		{"app folder", Options{AccessScopes: scopeAccess, AppFolder: true}, scopeAccessAppFolder},
+		{"app folder without sites", Options{AccessScopes: scopeAccess, AppFolder: true, DisableSitePermission: true}, scopeAccessAppFolder},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf, err := makeOauthConfig(context.Background(), &tc.opt)
+			require.NoError(t, err)
+			assert.Equal(t, []string(tc.want), conf.Scopes)
+		})
+	}
+}
+
+// TestAppFolderPaths checks that requests which aren't relative to an item
+// ID are relative to the app folder when app_folder is set.
+func TestAppFolderPaths(t *testing.T) {
+	for _, tc := range []struct {
+		appFolder bool
+		region    string
+		root      string
+	}{
+		{false, regionGlobal, "/root"},
+		{true, regionGlobal, "/special/approot"},
+		{false, regionCN, "/root"},
+		{true, regionCN, "/special/approot"},
+	} {
+		t.Run(fmt.Sprintf("%s,app_folder=%v", tc.region, tc.appFolder), func(t *testing.T) {
+			f := &Fs{driveID: "testdrive", opt: Options{Region: tc.region, AppFolder: tc.appFolder}}
+			assert.Equal(t, tc.root, f.newOptsCallWithPath(context.Background(), "", "GET", "").Path)
+			wantPath := tc.root + ":/dir/file.txt:/content"
+			if tc.region == regionCN {
+				wantPath = tc.root + "/children('@a1')/content?@a1=%27dir%2Ffile.txt%27"
+			}
+			assert.Equal(t, wantPath, f.newOptsCallWithRootPath("dir/file.txt", "PUT", "/content").Path)
+			assert.Equal(t, "/testdrive"+tc.root+"/delta", f.buildDriveDeltaOpts("latest", "").Path)
+		})
+	}
+}
+
+// TestAppFolderConfig checks that configuring with app_folder set reads the
+// drive from the app folder instead of asking which drive to use.
+func TestAppFolderConfig(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"approotid","name":"rclone","parentReference":{"driveId":"testdrive","driveType":"personal"}}`))
+	}))
+	t.Cleanup(server.Close)
+	m := configmap.Simple{
+		"app_folder": "true",
+		"region":     regionGlobal,
+		"tenant_url": server.URL,
+		"token":      `{"access_token":"token","token_type":"Bearer","expiry":"2999-01-01T00:00:00Z"}`,
+	}
+
+	out, err := Config(context.Background(), "TestAppFolderConfig", m, fs.ConfigIn{State: "choose_type"})
+	require.NoError(t, err)
+	assert.Equal(t, "app_folder", out.State)
+
+	out, err = Config(context.Background(), "TestAppFolderConfig", m, fs.ConfigIn{State: out.State})
+	require.NoError(t, err)
+	assert.Nil(t, out, "config should be finished")
+	assert.Equal(t, []string{"/v2.0/me/drive/special/approot"}, paths)
+	assert.Equal(t, "testdrive", m[configDriveID])
+	assert.Equal(t, driveTypePersonal, m[configDriveType])
+}
+
+// TestAppFolderChangeNotify checks that changes are notified relative to the
+// app folder, whatever path the API returns for them.
+func TestAppFolderChangeNotify(t *testing.T) {
+	f, _ := newChangeNotifyTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v2.0/drives/testdrive/special/approot/delta", r.URL.Path)
+		item := func(name, parentID, parentPath string) api.Item {
+			i := deltaItem(name, "")
+			i.ParentReference = &api.ItemReference{DriveID: "testdrive", ID: parentID, Path: parentPath}
+			return i
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(api.DeltaResponse{
+			Value: []api.Item{
+				item("My App", "appsid", "/drive/root:/Apps"),
+				item("file1.txt", "approotid", "/drive/root:/Apps/My App"),
+				item("file2.txt", "subid", ""),
+				item("file3.txt", "unlistedid", "/drive/root:/Apps/My App/unlisted"),
+			},
+			DeltaLink: "https://example.com/delta?token=newtoken",
+		})
+	}))
+	f.opt.AppFolder = true
+	f.dirCache = dircache.New("", "testdrive#approotid", f)
+	require.NoError(t, f.dirCache.FindRoot(context.Background(), false))
+	f.dirCache.Put("sub", "testdrive#subid")
+
+	var notified []string
+	_, err := f.changeNotifyRunner(context.Background(), func(path string, entryType fs.EntryType) {
+		notified = append(notified, path)
+	}, "latest")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"file1.txt", "sub/file2.txt"}, notified)
+}
+
+// TestAppFolderChangeNotifyNewRoot checks that changes are notified when the
+// root of the remote is created after polling has started.
+func TestAppFolderChangeNotifyNewRoot(t *testing.T) {
+	created := false
+	f, _ := newChangeNotifyTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v2.0/drives/testdrive/special/approot/delta":
+			_, _ = w.Write([]byte(`{"value":[
+				{"id":"dirid","name":"dir","folder":{},"parentReference":{"driveId":"testdrive","id":"approotid"}},
+				{"id":"fileid","name":"file.txt","file":{},"parentReference":{"driveId":"testdrive","id":"dirid"}}
+			],"@odata.deltaLink":"https://example.com/delta?token=newtoken"}`))
+		case "/v2.0/drives/testdrive/items/approotid:/dir:":
+			if !created {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"dirid","name":"dir","folder":{},"parentReference":{"driveId":"testdrive","id":"approotid"}}`))
+		default:
+			t.Errorf("unexpected request to %s", r.URL)
+		}
+	}))
+	f.root = "dir"
+	f.opt.AppFolder = true
+	f.dirCache = dircache.New("dir", "testdrive#approotid", f)
+
+	var notified []string
+	poll := func() {
+		_, err := f.changeNotifyRunner(context.Background(), func(path string, entryType fs.EntryType) {
+			notified = append(notified, path)
+		}, "latest")
+		require.NoError(t, err)
+	}
+	poll()
+	assert.Empty(t, notified)
+	created = true
+	poll()
+	assert.Equal(t, []string{"file.txt"}, notified)
+}
+
+// TestAppFolderConflicts checks that app_folder is refused with options which
+// would stop it restricting rclone to the app folder.
+func TestAppFolderConflicts(t *testing.T) {
+	_, err := makeOauthConfig(context.Background(), &Options{AppFolder: true, ClientCredentials: true, Tenant: "tenant"})
+	assert.ErrorContains(t, err, "client_credentials")
+
+	_, err = NewFs(context.Background(), "TestAppFolderConflicts", "", configmap.Simple{
+		"app_folder":     "true",
+		"root_folder_id": "someid",
+		"chunk_size":     defaultChunkSize.String(),
+	})
+	assert.ErrorContains(t, err, "root_folder_id")
+}
+
+// TestAppFolderListRFallback checks that a recursive listing of the app folder
+// works on drives which only support delta listings at the root of the drive.
+func TestAppFolderListRFallback(t *testing.T) {
+	ctx := context.Background()
+	f, _ := newChangeNotifyTestFs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/items/rootid/delta":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"invalidRequest","message":"delta is only supported at the root"}}`))
+		case "/items/rootid/children":
+			_, _ = w.Write([]byte(`{"value":[{"id":"dirid","name":"dir","folder":{"childCount":1}}]}`))
+		case "/items/dirid/children":
+			_, _ = w.Write([]byte(`{"value":[{"id":"fileid","name":"file.txt","file":{}}]}`))
+		default:
+			t.Errorf("unexpected request to %s", r.URL)
+		}
+	}))
+	f.srv.SetErrorHandler(errorHandler)
+	f.opt.AppFolder = true
+	f.dirCache = dircache.New("", "rootid", f)
+
+	var remotes []string
+	err := f.ListR(ctx, "", func(entries fs.DirEntries) error {
+		for _, entry := range entries {
+			remotes = append(remotes, entry.Remote())
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"dir", "dir/file.txt"}, remotes)
 }
