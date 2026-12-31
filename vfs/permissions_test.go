@@ -3,6 +3,7 @@ package vfs
 import (
 	"context"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -388,8 +389,12 @@ func TestVFSPermissionsInMetadataIntegration(t *testing.T) {
 	opt := vfscommon.Opt
 	opt.Permissions = true
 	r, vfs := newTestVFSOpt(t, &opt)
-	if !r.Fremote.Features().ReadMetadata || !r.Fremote.Features().WriteMetadata {
+	features := r.Fremote.Features()
+	if !features.ReadMetadata || !features.WriteMetadata {
 		t.Skip("backend doesn't support metadata")
+	}
+	if features.IsLocal && runtime.GOOS == "windows" {
+		t.Skip("local backend on Windows does not honour POSIX chmod, so the mode round-trip can't be verified")
 	}
 
 	// Write a file and read back the permission metadata it has (an
