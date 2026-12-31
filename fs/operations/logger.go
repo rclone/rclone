@@ -69,6 +69,10 @@ const (
 // For LoggerFn example, see bisync.WriteResults() or sync.SyncLoggerFn()
 // Usage example: s.logger(ctx, operations.Differ, src, dst, nil)
 type LoggerFn func(ctx context.Context, sigil Sigil, src, dst fs.DirEntry, err error)
+
+// CopyCompleteFn is called after a copy succeeds.
+type CopyCompleteFn func(ctx context.Context, src, dst fs.Object)
+
 type loggerContextKey struct{}
 type loggerOptContextKey struct{}
 
@@ -81,16 +85,17 @@ type LoggerOpt struct {
 	// Fdst, Fsrc   fs.Fs         // fses to check
 	// Check        checkFn       // function to use for checking
 	// OneWay       bool          // one way only?
-	LoggerFn      LoggerFn      // function to use for logging
-	Combined      io.Writer     // a file with file names with leading sigils
-	MissingOnSrc  io.Writer     // files only in the destination
-	MissingOnDst  io.Writer     // files only in the source
-	Match         io.Writer     // matching files
-	Differ        io.Writer     // differing files
-	Error         io.Writer     // files with errors of some kind
-	DestAfter     io.Writer     // files that exist on the destination post-sync
-	JSON          *bytes.Buffer // used by bisync to read/write struct as JSON
-	DeleteModeOff bool          //affects whether Logger expects MissingOnSrc to be deleted
+	LoggerFn      LoggerFn       // function to use for logging
+	CopyComplete  CopyCompleteFn // optional callback after a copy succeeds
+	Combined      io.Writer      // a file with file names with leading sigils
+	MissingOnSrc  io.Writer      // files only in the destination
+	MissingOnDst  io.Writer      // files only in the source
+	Match         io.Writer      // matching files
+	Differ        io.Writer      // differing files
+	Error         io.Writer      // files with errors of some kind
+	DestAfter     io.Writer      // files that exist on the destination post-sync
+	JSON          *bytes.Buffer  // used by bisync to read/write struct as JSON
+	DeleteModeOff bool           //affects whether Logger expects MissingOnSrc to be deleted
 
 	// lsf options for destAfter
 	ListFormat ListFormat

@@ -172,6 +172,24 @@ func (b *bisyncRun) WriteResults(ctx context.Context, sigil operations.Sigil, sr
 	}
 }
 
+// copyComplete records the copied object's metadata for both bisync listings.
+func (b *bisyncRun) copyComplete(ctx context.Context, src, dst fs.Object) {
+	// Use the destination snapshot for copied metadata, but retain the source
+	// identity because it is the winner for both listings after a copy.
+	srcCopy := &copyResultObject{Object: dst, source: src}
+	b.WriteResults(ctx, operations.Differ, srcCopy, dst, nil)
+}
+
+// copyResultObject reports transferred metadata with the source object's identity.
+type copyResultObject struct {
+	fs.Object
+	source fs.Object
+}
+
+func (o *copyResultObject) Fs() fs.Info    { return o.source.Fs() }
+func (o *copyResultObject) Remote() string { return o.source.Remote() }
+func (o *copyResultObject) String() string { return o.source.String() }
+
 // ReadResults decodes the JSON data from WriteResults
 func ReadResults(results io.Reader) []Results {
 	dec := json.NewDecoder(results)
@@ -197,6 +215,7 @@ func (b *bisyncRun) preCopy(ctx context.Context) context.Context {
 		b.fs2.Name(): b.opt.Compare.HashType2,
 	}
 	b.queueOpt.logger.LoggerFn = b.WriteResults
+	b.queueOpt.logger.CopyComplete = b.copyComplete
 	overridingEqual := false
 	if (b.opt.Compare.Modtime && b.opt.Compare.Checksum) || b.opt.Compare.DownloadHash {
 		overridingEqual = true

@@ -489,7 +489,13 @@ func (s *syncCopyMove) pairCopyOrMove(ctx context.Context, in *pipe, fdst fs.Fs,
 				err = operations.DeleteFile(ctx, src)
 			}
 		} else {
-			_, err = operations.Copy(ctx, fdst, dst, src.Remote(), src)
+			var newDst fs.Object
+			newDst, err = operations.Copy(ctx, fdst, dst, src.Remote(), src)
+			if err == nil && newDst != nil {
+				if copyComplete := operations.GetLoggerOpt(ctx).CopyComplete; copyComplete != nil {
+					copyComplete(ctx, src, newDst)
+				}
+			}
 		}
 		s.processError(err)
 		if err != nil {
