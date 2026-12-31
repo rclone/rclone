@@ -153,9 +153,10 @@ func (e *e2eTestingContext) installRcloneConfig(t *testing.T) {
 
 // runInRepo runs the given command from within the ephemeral repo directory. To
 // prevent accidental changes in the real home directory, it sets the HOME
-// variable to a subdirectory of the temp directory. It also ensures that the
-// git-annex-remote-rclone-builtin symlink will be found by extending the PATH.
-func (e *e2eTestingContext) runInRepo(t *testing.T, command string, args ...string) {
+// variable to a subdirectory of the temp directory. It puts the
+// git-annex-remote-rclone-builtin symlink first in the PATH so that it is used
+// in preference to any that is installed. It returns the command's output.
+func (e *e2eTestingContext) runInRepo(t *testing.T, command string, args ...string) string {
 	if testing.Verbose() {
 		t.Logf("Running %s %v\n", command, args)
 	}
@@ -163,10 +164,11 @@ func (e *e2eTestingContext) runInRepo(t *testing.T, command string, args ...stri
 	cmd.Dir = e.ephemeralRepoDir
 	cmd.Env = []string{
 		"HOME=" + e.homeDir,
-		"PATH=" + os.Getenv("PATH") + ":" + e.binDir,
+		"PATH=" + e.binDir + ":" + os.Getenv("PATH"),
 	}
 	buf, err := cmd.CombinedOutput()
 	require.NoError(t, err, fmt.Sprintf("+ %s %v failed:\n%s\n", command, args, buf))
+	return strings.TrimSpace(string(buf))
 }
 
 // createGitRepo creates an empty git-annex repository in the ephemeral repo
@@ -423,4 +425,61 @@ func TestEndToEndRepoLayoutCompat(t *testing.T) {
 			require.False(t, findFileWithContents(t, remoteStorage, fooFileContents))
 		})
 	}
+}
+
+// Import a tree without downloading it, then check that git-annex agrees with
+// the keys, can get and check the files, and follows changes to the tree.
+func TestEndToEndImport(t *testing.T) {
+	t.Parallel()
+	skipE2eTestIfNecessary(t)
+
+	tc := makeE2eTestingContext(t)
+	tc.installRcloneGitannexSymlink(t)
+	tc.installRcloneConfig(t)
+	git := func(args ...string) string { return tc.runInRepo(t, "git", args...) }
+	if version := git("annex", "version", "--raw"); version < "10.20260717" {
+		t.Skipf("Skipping because git-annex %s can't import from external remotes", version)
+	}
+	tc.createGitRepo(t)
+
+	tree := filepath.Join(tc.tempDir, "tree")
+	write := func(name string) {
+		p := filepath.Join(tree, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0777))
+		require.NoError(t, os.WriteFile(p, []byte("content of "+name), 0666))
+	}
+	for _, test := range extensionTests {
+		write(test.name)
+	}
+
+	git("config", "annex.largefiles", "anything")
+	git("annex", "initremote", "tree", "type=external", "externaltype=rclone-builtin",
+		"encryption=none", "importtree=yes", "rcloneremotename=MyRcloneRemote", "rcloneprefix="+tree)
+	importTree := func() string {
+		git("annex", "import", "--no-content", "main", "--from=tree")
+		git("merge", "--allow-unrelated-histories", "tree/main")
+		return git("rev-parse", "tree/main")
+	}
+	commit := importTree()
+	for _, test := range extensionTests {
+		require.Empty(t, git("annex", "find", "--in=here", test.name))
+	}
+
+	git("annex", "get", ".")
+	// Let testing clean up the temp directory.
+	t.Cleanup(func() { git("annex", "drop", "--force", "--all") })
+	for _, test := range extensionTests {
+		require.Equal(t, git("annex", "calckey", "--backend=MD5E", test.name),
+			git("annex", "lookupkey", test.name))
+	}
+	git("annex", "fsck", "--from=tree")
+	require.Equal(t, commit, importTree(), "nothing changed")
+
+	write("new.txt")
+	require.NoError(t, os.Remove(filepath.Join(tree, "noext")))
+	require.NoError(t, os.Rename(filepath.Join(tree, "a.txt"), filepath.Join(tree, "b.txt")))
+	require.NoError(t, os.WriteFile(filepath.Join(tree, ".hidden"), []byte("changed"), 0666))
+	require.Equal(t, "M\t.hidden\nR100\ta.txt\tb.txt\nA\tnew.txt\nD\tnoext",
+		git("diff", "--name-status", "-M100%", commit, importTree()))
+	git("annex", "get", ".")
 }

@@ -77,4 +77,66 @@ users.
    git annex testremote MyRemote
    ```
 
+### Importing a tree of files
+
+With git-annex 10.20260717 or newer, the files which are already on an rclone
+remote can be [imported][git-annex-import] into a git-annex repo, along with
+later changes to them. Rclone never changes the files on the remote.
+
+Set up a git-annex remote with `importtree=yes`. Here `rcloneprefix` is the
+directory to import, which defaults to everything on the rclone remote, and
+`rclonelayout` isn't used.
+
+```console
+git annex initremote MyTree           \
+    type=rclone                       \
+    importtree=yes                    \
+    encryption=none                   \
+    rcloneremotename=SomeRcloneRemote \
+    rcloneprefix=path/to/directory
+git annex import --no-content main --from MyTree
+git merge --allow-unrelated-histories MyTree/main
+```
+
+With `--no-content` the files aren't downloaded until you `git annex get` them.
+This doesn't work if `annex.largefiles` depends on the content of files. Avoid
+basing it on their size if that isn't known for some, such as Google documents.
+
+Git-annex doesn't count the remote as a safe copy, since anything can change the
+files there. Once a file has been changed or deleted, its old content can't be
+fetched, so `git annex get` files soon after importing if you want to keep every
+version.
+
+Keys are made from the MD5, SHA-256 or SHA-1 hash which the backend has for each
+file. Some backends, such as local and sftp, must read all the files to find
+these each time you import.
+
+The import fails if any file or directory can't be read, including a broken
+symlink when using `--copy-links`, as otherwise it would be imported as deleted.
+
+Files without a hash, or whose size isn't known, get WORM keys made from their
+ID (or name) and modification time. These include Google documents, which are
+exported in a different form each time they are read. Git-annex can't verify
+these, so `git annex get` [refuses to download them][unverified] unless you
+allow it for the remote in each repo that needs to. If one of these files has
+changed since it was imported, you will get its new content. Importing without
+`--no-content` downloads them straight away, and doesn't need this.
+
+```console
+git config remote.MyTree.annex-security-allow-unverified-downloads ACKTHPPT
+```
+
+Some backends, such as Google Drive, can have several files with the same name
+in a directory. Identical ones are imported once. Otherwise the oldest keeps the
+name, and the others have part of their ID added before the extension, for
+example `paper_rclone+1A2b3C4d.pdf`.
+
+On Google Drive, a shortcut whose target has been deleted, or can no longer be
+accessed, is listed as a file which can't be read, so importing its content or
+getting it fails every time. Leave these out by setting
+`skip_dangling_shortcuts = true` in the config of the rclone remote.
+
+[git-annex-import]: https://git-annex.branchable.com/git-annex-import/
+[unverified]: https://git-annex.branchable.com/git-annex/#index-annex-security-allow-unverified-downloads
+
 Happy annexing!
