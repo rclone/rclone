@@ -211,6 +211,9 @@ to the maximum precision supported by the remote.
 // Lsf lists all the objects in the path with modification time, size
 // and path in specific format.
 func Lsf(ctx context.Context, fsrc fs.Fs, out io.Writer) error {
+	if fs.GetConfig(ctx).MaxDepth == 0 {
+		return nil
+	}
 	var list operations.ListFormat
 	list.SetSeparator(separator)
 	list.SetCSV(csv)

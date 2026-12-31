@@ -271,8 +271,27 @@ func testWalkLevels(t *testing.T, maxLevel int) *listDirs {
 		nil,
 	).SetLevel(maxLevel)
 }
-func TestWalkLevels(t *testing.T)               { testWalkLevels(t, -1).Walk() }
-func TestWalkRLevels(t *testing.T)              { testWalkLevels(t, -1).WalkR() }
+func TestWalkLevels(t *testing.T)  { testWalkLevels(t, -1).Walk() }
+func TestWalkRLevels(t *testing.T) { testWalkLevels(t, -1).WalkR() }
+func TestWalkZeroLevels(t *testing.T) {
+	called := false
+	err := Walk(context.Background(), nil, "", false, 0, func(string, fs.DirEntries, error) error {
+		called = true
+		return nil
+	})
+	require.NoError(t, err)
+	assert.False(t, called)
+}
+
+func TestWalkRZeroLevels(t *testing.T) {
+	called := false
+	err := walkR(context.Background(), nil, "", false, 0, func(string, fs.DirEntries, error) error {
+		called = true
+		return nil
+	}, nil)
+	require.NoError(t, err)
+	assert.False(t, called)
+}
 func TestWalkLevelsNoRecursive10(t *testing.T)  { testWalkLevels(t, 10).Walk() }
 func TestWalkRLevelsNoRecursive10(t *testing.T) { testWalkLevels(t, 10).WalkR() }
 
