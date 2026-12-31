@@ -4,6 +4,21 @@ users.
 
 [git-annex]: https://git-annex.branchable.com/
 
+### Concurrent transfers
+
+When git-annex supports the ASYNC protocol extension, it is negotiated
+automatically so that one rclone process can handle multiple jobs. Use
+git-annex's `-J` option to control parallelism, for example
+`git annex copy -J2 --to MyRemote`. No additional rclone configuration is
+needed. Without ASYNC negotiation, rclone continues to use the original
+protocol.
+
+Once the protocol session starts shutting down, rclone allows a total of
+five seconds for cleanup. This is not a time limit on normal transfers.
+If cleanup fails or exceeds that budget, rclone exits with a failure status.
+Remote operations that have already taken effect are not guaranteed to be
+rolled back.
+
 ### Installation on Linux
 
 1. Skip this step if your version of git-annex is [10.20240430] or newer.
@@ -15,6 +30,7 @@ users.
 
    ```console
    ln -s "$(realpath rclone)" "$HOME/bin/git-annex-remote-rclone-builtin"
+   ```
 
    Verify the new symlink is on your PATH:
 
@@ -40,7 +56,7 @@ users.
 
    ```console
    git annex initremote MyRemote type=external externaltype=rclone-builtin --whatelse
-    ```
+   ```
 
    > **NOTE**: If you're porting an existing [git-annex-remote-rclone] remote to
    > use `rclone gitannex`, you can probably reuse the configuration parameters
