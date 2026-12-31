@@ -199,6 +199,10 @@ jobs:
     runs-on: ubuntu-24.04
     needs:
       - build-image
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
 
     steps:
       - name: Download Image Digests
@@ -246,9 +250,14 @@ jobs:
 
           tags = [f"--tag '{tag}'" for tag in metadata["tags"]]
           tags_string = " ".join(tags)
+          repo_name = os.environ["REPO_NAME"]
+          dockerhub_ref = next(tag for tag in metadata["tags"] if tag.startswith(repo_name + ":"))
+          ghcr_ref = next(tag for tag in metadata["tags"] if tag.startswith("ghcr.io/" + repo_name + ":"))
 
           with open(os.environ['GITHUB_ENV'], 'a') as env:
               env.write(f"TAGS={tags_string}\n")
+              env.write(f"DOCKERHUB_REF={dockerhub_ref}\n")
+              env.write(f"GHCR_REF={ghcr_ref}\n")
 
       - name: Extract Annotations
         shell: python
@@ -290,6 +299,23 @@ jobs:
           ${{ env.TAGS }} \
           ${{ env.ANNOTATIONS }} \
           $(printf 'ghcr.io/${{ env.REPO_NAME }}@sha256:%s ' *)
+
+      - name: Install Cosign
+        if: github.repository == 'rclone/rclone' && startsWith(github.ref, 'refs/tags/')
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Sign Docker images with Cosign
+        if: github.repository == 'rclone/rclone' && startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          DOCKERHUB_REF: ${{ env.DOCKERHUB_REF }}
+          GHCR_REF: ${{ env.GHCR_REF }}
+        run: |
+          for image_ref in "$DOCKERHUB_REF" "$GHCR_REF"; do
+            digest="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$image_ref" | python -c 'import json, sys; print(json.load(sys.stdin)["digest"])')"
+            image="${image_ref%:*}"
+            cosign sign --yes "${image}@${digest}"
+          done
 
       - name: Inspect and Run Multi-Platform Image
         run: |
