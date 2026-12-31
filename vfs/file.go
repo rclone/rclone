@@ -250,9 +250,27 @@ func (f *File) rename(ctx context.Context, destDir *Dir, newName string) error {
 		o := f.o
 		d := f.d
 		f.mu.RUnlock()
+		if o == nil && d.vfs.cache != nil && newPath != oldPath {
+			// Wait for an upload of the file being replaced, and drop one
+			// still queued, so the object it creates is known below and no
+			// upload of it starts only to be cancelled by the cache rename.
+			// This file's own upload may have started meanwhile: wait for
+			// it and look again, as it may now have an object to move.
+			d.vfs.cache.DropUpload(newPath)
+			d.vfs.cache.WaitUpload(oldPath)
+			f.mu.RLock()
+			o = f.o
+			f.mu.RUnlock()
+		}
 		var newObject fs.Object
-		// if o is nil then are writing the file so no need to rename the object
-		if o != nil {
+		if o == nil {
+			// The file is being written or waits for its upload, so it has
+			// no remote object to move. It still replaces the file at the
+			// new name: take over that file's remote object, so the upload
+			// updates it and removing this file removes it, rather than
+			// leaving it on the remote with no file pointing at it.
+			newObject = destDir.replacedObject(newName, f)
+		} else {
 			if o.Remote() == newPath {
 				return nil // no need to rename
 			}

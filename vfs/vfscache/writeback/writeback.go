@@ -68,6 +68,7 @@ type writeBackItem struct {
 	index     int                // index into the priority queue for update
 	expiry    time.Time          // When this expires we will write it back
 	uploading bool               // True if item is being processed by upload() method
+	removed   bool               // True if the item was removed while uploading
 	onHeap    bool               // true if this item is on the items heap
 	cancel    context.CancelFunc // To cancel the upload with
 	done      chan struct{}      // closed when the cancellation completes
@@ -281,12 +282,21 @@ func (wb *WriteBack) Add(id Handle, name string, size int64, modified bool, putF
 // writeback queue. This cancels a writeback if there is one and
 // doesn't return the item to the queue.
 //
+// With wait, an upload in progress is waited for rather than
+// cancelled, for a file that is being deleted: the remote may complete
+// a request the client has given up on, and the object it creates
+// would then be known to nobody and never removed. Once the upload has
+// finished, the caller sees the object it created and can remove it.
+//
 // This should be called with the lock held
-func (wb *WriteBack) _remove(id Handle) (found bool) {
+func (wb *WriteBack) _remove(id Handle, wait bool) (found bool) {
 	wbItem, found := wb.lookup[id]
 	if found {
-		fs.Debugf(wbItem.name, "vfs cache: cancelling writeback (uploading %v) %p item %d", wbItem.uploading, wbItem, wbItem.id)
-		if wbItem.uploading {
+		fs.Debugf(wbItem.name, "vfs cache: removing writeback (uploading %v, wait %v) %p item %d", wbItem.uploading, wait, wbItem, wbItem.id)
+		if wbItem.uploading && wait {
+			wbItem.removed = true
+			wb._waitUpload(wbItem)
+		} else if wbItem.uploading {
 			// We are uploading already so cancel the upload
 			wb._cancelUpload(wbItem)
 		}
@@ -306,7 +316,18 @@ func (wb *WriteBack) Remove(id Handle) (found bool) {
 	wb.mu.Lock()
 	defer wb.mu.Unlock()
 
-	return wb._remove(id)
+	return wb._remove(id, false)
+}
+
+// RemoveDeleted should be called when the file of an item is deleted.
+// It drops a writeback waiting in the queue like Remove, but waits for
+// an upload in progress to finish rather than cancelling it, so the
+// object the upload creates is known and can be removed with the file.
+func (wb *WriteBack) RemoveDeleted(id Handle) (found bool) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+
+	return wb._remove(id, true)
 }
 
 // Rename should be called when a file might be uploading and it gains
@@ -329,7 +350,7 @@ func (wb *WriteBack) Rename(id Handle, name string) {
 	// name and remove them
 	for existingID, existingItem := range wb.lookup {
 		if existingID != id && existingItem.name == name {
-			wb._remove(existingID)
+			wb._remove(existingID, false)
 		}
 	}
 
@@ -362,7 +383,9 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	wbItem.uploading = false
 	wb.uploads--
 
-	if err != nil {
+	if err != nil && wbItem.removed {
+		fs.Debugf(wbItem.name, "vfs cache: upload of removed file failed: %v", err)
+	} else if err != nil {
 		// FIXME should this have a max number of transfer attempts?
 		wbItem.delay *= 2
 		if wbItem.delay > maxUploadDelay {
@@ -385,6 +408,28 @@ func (wb *WriteBack) upload(ctx context.Context, wbItem *writeBackItem) {
 	}
 	wb._resetTimer()
 	close(wbItem.done)
+}
+
+// _waitUpload waits for the upload of wbItem in progress to finish.
+//
+// call with lock held
+func (wb *WriteBack) _waitUpload(wbItem *writeBackItem) {
+	fs.Debugf(wbItem.name, "vfs cache: waiting for upload")
+	// wait without the lock otherwise the background part will
+	// never run.
+	done := wbItem.done
+	wb.mu.Unlock()
+	<-done
+	wb.mu.Lock()
+}
+
+// WaitUpload waits for an upload of the item in progress to finish.
+func (wb *WriteBack) WaitUpload(id Handle) {
+	wb.mu.Lock()
+	defer wb.mu.Unlock()
+	if wbItem, ok := wb.lookup[id]; ok && wbItem.uploading {
+		wb._waitUpload(wbItem)
+	}
 }
 
 // cancel the upload - the item should be on the heap after this returns
