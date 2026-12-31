@@ -11,9 +11,11 @@ import (
 	"strings"
 	"testing"
 
+	_ "github.com/rclone/rclone/backend/crypt"
 	_ "github.com/rclone/rclone/backend/memory"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/config/obscure"
 	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
@@ -878,6 +880,116 @@ func testChunkerServerSideMove(t *testing.T, f *Fs) {
 	_ = operations.Purge(ctx, f.base, dir)
 }
 
+func testChunkerServerSideHashes(t *testing.T) {
+	ctx := context.Background()
+	const contents = "abcdefghi"
+	testCases := []struct {
+		name, srcHash, dstHash, transactions string
+		crypt, wantError                     bool
+	}{
+		{name: "NoneRename", srcHash: "none", dstHash: "none", transactions: "rename"},
+		{name: "NoneNoRename", srcHash: "none", dstHash: "none", transactions: "norename"},
+		{name: "NoneCrypt", srcHash: "none", dstHash: "none", transactions: "rename", crypt: true},
+		{name: "MD5ToNone", srcHash: "md5", dstHash: "none", transactions: "rename"},
+		{name: "NoneToMD5", srcHash: "none", dstHash: "md5", transactions: "rename", wantError: true},
+		{name: "SHA1ToMD5", srcHash: "sha1", dstHash: "md5", transactions: "rename", wantError: true},
+		{name: "SHA1ToMD5Quick", srcHash: "sha1", dstHash: "md5quick", transactions: "rename"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := ":memory:chunker-hashes-" + random.String(8)
+			mem, err := fs.NewFs(ctx, remote)
+			require.NoError(t, err)
+			require.NoError(t, mem.Mkdir(ctx, ""))
+			t.Cleanup(func() { require.NoError(t, operations.Purge(ctx, mem, "")) })
+			if tc.crypt {
+				config := configmap.Simple{"remote": remote, "password": obscure.MustObscure("chunker-test")}
+				remote = ":crypt," + config.String() + ":"
+			}
+			newFs := func(hashType, dir string) *Fs {
+				config := configmap.Simple{
+					"remote":       remote,
+					"chunk_size":   "3B",
+					"hash_type":    hashType,
+					"transactions": tc.transactions,
+				}
+				if !tc.crypt {
+					config["meta_format"] = "simplejson"
+				}
+				f, err := fs.NewFs(ctx, ":chunker,"+config.String()+":"+dir)
+				require.NoError(t, err)
+				return f.(*Fs)
+			}
+			srcFs := newFs(tc.srcHash, "source")
+			dstFs := newFs(tc.dstHash, "backup")
+			if tc.crypt {
+				require.Equal(t, hash.Set(hash.None), srcFs.base.Hashes())
+			}
+			// Memory supports server-side copy, which chunker also uses to implement Move.
+			for _, op := range []struct {
+				name string
+				do   copyMoveFn
+				cant error
+			}{
+				{name: "Copy", do: dstFs.Copy, cant: fs.ErrorCantCopy},
+				{name: "Move", do: dstFs.Move, cant: fs.ErrorCantMove},
+			} {
+				t.Run(op.name, func(t *testing.T) {
+					name := strings.ToLower(op.name)
+					src := testPutFile(ctx, t, srcFs, name, contents, "source", true).(*Object)
+					require.Len(t, src.chunks, 3)
+					require.NoError(t, src.readMetadata(ctx))
+					if tc.srcHash == "md5" {
+						require.NotEmpty(t, src.md5)
+					}
+					result, err := op.do(ctx, src, name)
+					if tc.wantError {
+						require.ErrorIs(t, err, op.cant)
+						assert.Nil(t, result)
+						_, err = dstFs.NewObject(ctx, name)
+						assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+					} else {
+						require.NoError(t, err)
+						require.NotNil(t, result)
+						dst, err := dstFs.NewObject(ctx, name)
+						require.NoError(t, err)
+						dstObj := dst.(*Object)
+						require.Len(t, dstObj.chunks, 3)
+						r, err := dst.Open(ctx)
+						require.NoError(t, err)
+						data, err := io.ReadAll(r)
+						require.NoError(t, r.Close())
+						require.NoError(t, err)
+						assert.Equal(t, contents, string(data))
+						assert.Empty(t, dstObj.md5)
+						if tc.dstHash == "none" {
+							assert.Empty(t, dstObj.sha1)
+							r, err = dstObj.main.Open(ctx)
+							require.NoError(t, err)
+							data, err = io.ReadAll(r)
+							require.NoError(t, r.Close())
+							require.NoError(t, err)
+							assert.NotContains(t, string(data), `"md5"`)
+							assert.NotContains(t, string(data), `"sha1"`)
+						} else {
+							require.NotEmpty(t, src.sha1)
+							assert.Equal(t, src.sha1, dstObj.sha1)
+						}
+					}
+					for _, obj := range append([]fs.Object{src.main}, src.chunks...) {
+						_, err := srcFs.base.NewObject(ctx, obj.Remote())
+						if op.name == "Move" && !tc.wantError {
+							assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+						} else {
+							assert.NoError(t, err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func testChunkerServerSideOverwrite(t *testing.T, moveFs *Fs) {
 	ctx := context.Background()
 	const dir = "serveroverwrite"
@@ -1087,6 +1199,7 @@ func (f *Fs) InternalTest(t *testing.T) {
 	t.Run("ChunkerServerSideMove", func(t *testing.T) {
 		testChunkerServerSideMove(t, f)
 	})
+	t.Run("ChunkerServerSideHashes", testChunkerServerSideHashes)
 	t.Run("ChunkerServerSideOverwrite", func(t *testing.T) {
 		testChunkerServerSideOverwrite(t, f)
 	})
