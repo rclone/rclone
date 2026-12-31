@@ -139,3 +139,77 @@ func (f *Fs) InternalTest(t *testing.T) {
 	t.Run("ObjectInfoWrap", func(t *testing.T) { testObjectInfo(t, f, true) })
 	t.Run("ComputeHash", func(t *testing.T) { testComputeHash(t, f) })
 }
+
+// recordingFs wraps an fs.Fs and records the options passed to Put
+type recordingFs struct {
+	fs.Fs
+	putOptions [][]fs.OpenOption
+}
+
+func (r *recordingFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	r.putOptions = append(r.putOptions, append([]fs.OpenOption(nil), options...))
+	return r.Fs.Put(ctx, in, src, options...)
+}
+
+func hashesOptions(options []fs.OpenOption) (out []*fs.HashesOption) {
+	for _, option := range options {
+		if ho, ok := option.(*fs.HashesOption); ok {
+			out = append(out, ho)
+		}
+	}
+	return out
+}
+
+// Test the HashesOption crypt passes to the underlying Put
+func TestPutPassesHashesOption(t *testing.T) {
+	ctx := context.Background()
+	enc, err := NewNameEncoding("base32")
+	require.NoError(t, err)
+	cipher, err := newCipher(NameEncryptionOff, "potato", "", true, enc)
+	require.NoError(t, err)
+
+	newCrypt := func() (*Fs, *recordingFs) {
+		rec := &recordingFs{Fs: makeTempLocalFs(t)}
+		return &Fs{Fs: rec, cipher: cipher}, rec
+	}
+	put := func(t *testing.T, f *Fs, ctx context.Context, remote string, options ...fs.OpenOption) {
+		src := object.NewStaticObjectInfo(remote, time.Now(), 5, true, nil, nil)
+		o, err := f.Put(ctx, bytes.NewBufferString("hello"), src, options...)
+		require.NoError(t, err)
+		require.NoError(t, o.Remove(ctx))
+	}
+
+	t.Run("AddsVerificationHash", func(t *testing.T) {
+		f, rec := newCrypt()
+		put(t, f, ctx, "a")
+		require.Len(t, rec.putOptions, 1)
+		hos := hashesOptions(rec.putOptions[0])
+		require.Len(t, hos, 1)
+		assert.Equal(t, hash.NewHashSet(rec.Fs.Hashes().GetOne()), hos[0].Hashes)
+	})
+
+	t.Run("MergesCallerHashesOption", func(t *testing.T) {
+		f, rec := newCrypt()
+		caller := &fs.HashesOption{Hashes: hash.NewHashSet(hash.SHA1)}
+		callerSlice := []fs.OpenOption{caller}
+		put(t, f, ctx, "b", callerSlice...)
+		require.Len(t, rec.putOptions, 1)
+		hos := hashesOptions(rec.putOptions[0])
+		require.Len(t, hos, 1)
+		want := hash.NewHashSet(rec.Fs.Hashes().GetOne())
+		want.Add(hash.SHA1)
+		assert.Equal(t, want, hos[0].Hashes)
+		// the caller's option and slice are left as they were
+		assert.Equal(t, hash.NewHashSet(hash.SHA1), caller.Hashes)
+		assert.Len(t, callerSlice, 1)
+	})
+
+	t.Run("IgnoreChecksum", func(t *testing.T) {
+		f, rec := newCrypt()
+		ictx, ci := fs.AddConfig(ctx)
+		ci.IgnoreChecksum = true
+		put(t, f, ictx, "c")
+		require.Len(t, rec.putOptions, 1)
+		assert.Empty(t, hashesOptions(rec.putOptions[0]))
+	})
+}
