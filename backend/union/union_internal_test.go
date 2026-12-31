@@ -3,7 +3,10 @@ package union
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -11,6 +14,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
+	rclonesync "github.com/rclone/rclone/fs/sync"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
 	"github.com/rclone/rclone/lib/random"
@@ -162,4 +166,155 @@ func TestMoveCopy(t *testing.T) {
 			assert.Equal(t, fileMemory.Size, obj.Size())
 		})
 	})
+}
+
+func TestDirMoveExistingDestination(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping as -remote set")
+	}
+	const oldContents = "old contents"
+	const newContents = "new source contents"
+
+	for _, test := range []struct {
+		name        string
+		dstUpstream int
+		srcUpstream int
+		dstFile     bool
+		checkStale  bool
+	}{
+		{name: "DestinationOnFirstUpstream", dstUpstream: 0, srcUpstream: 1, dstFile: true, checkStale: true},
+		{name: "DestinationOnSecondUpstream", dstUpstream: 1, srcUpstream: 0, dstFile: true},
+		{name: "EmptyDestinationOnFirstUpstream", dstUpstream: 0, srcUpstream: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			dirs := MakeTestDirs(t, 2)
+			upstreams := fmt.Sprintf("%s %s", dirs[0], dirs[1])
+
+			fRoot, err := fs.NewFs(ctx, fmt.Sprintf(":union,upstreams='%s':", upstreams))
+			require.NoError(t, err)
+			rootFs := fRoot.(*Fs)
+			upstreamRoots := []string{
+				rootFs.upstreams[0].RootFs.Root(),
+				rootFs.upstreams[1].RootFs.Root(),
+			}
+
+			writeFile := func(upstream int, remote, contents string) {
+				path := filepath.Join(upstreamRoots[upstream], remote)
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				require.NoError(t, os.WriteFile(path, []byte(contents), 0o644))
+			}
+			if test.dstFile {
+				writeFile(test.dstUpstream, "dst/f", oldContents)
+			} else {
+				require.NoError(t, os.MkdirAll(filepath.Join(upstreamRoots[test.dstUpstream], "dst"), 0o755))
+			}
+			writeFile(test.srcUpstream, "src/f", newContents)
+
+			fsrc, err := fs.NewFs(ctx, fmt.Sprintf(":union,upstreams='%s':src", upstreams))
+			require.NoError(t, err)
+			fdst, err := fs.NewFs(ctx, fmt.Sprintf(":union,upstreams='%s':dst", upstreams))
+			require.NoError(t, err)
+			if test.dstFile {
+				err = fdst.Features().DirMove(ctx, fsrc, "", "f")
+				require.ErrorIs(t, err, fs.ErrorDirExists)
+			}
+			err = fdst.Features().DirMove(ctx, fsrc, "", "")
+			require.ErrorIs(t, err, fs.ErrorDirExists)
+
+			err = rclonesync.MoveDir(ctx, fdst, fsrc, false, false)
+			require.NoError(t, err)
+
+			obj, err := fdst.NewObject(ctx, "f")
+			require.NoError(t, err)
+			contents, err := operations.ReadFile(ctx, obj)
+			require.NoError(t, err)
+			assert.Equal(t, newContents, string(contents))
+
+			if test.checkStale {
+				for _, upstreamRoot := range upstreamRoots {
+					contents, err := os.ReadFile(filepath.Join(upstreamRoot, "dst", "f"))
+					if err == nil {
+						assert.NotEqual(t, oldContents, string(contents))
+					} else {
+						require.ErrorIs(t, err, os.ErrNotExist)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("NoDestination", func(t *testing.T) {
+		ctx := context.Background()
+		dirs := MakeTestDirs(t, 2)
+		upstreams := fmt.Sprintf("%s %s", dirs[0], dirs[1])
+		require.NoError(t, os.MkdirAll(filepath.Join(dirs[0], "src"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dirs[0], "src", "f"), []byte(newContents), 0o644))
+
+		fsrc, err := fs.NewFs(ctx, fmt.Sprintf(":union,upstreams='%s':src", upstreams))
+		require.NoError(t, err)
+		fdst, err := fs.NewFs(ctx, fmt.Sprintf(":union,upstreams='%s':dst", upstreams))
+		require.NoError(t, err)
+
+		err = fdst.Features().DirMove(ctx, fsrc, "", "")
+		require.NoError(t, err)
+		obj, err := fdst.NewObject(ctx, "f")
+		require.NoError(t, err)
+		contents, err := operations.ReadFile(ctx, obj)
+		require.NoError(t, err)
+		assert.Equal(t, newContents, string(contents))
+	})
+}
+
+type dirMoveErrorFs struct {
+	fs.Fs
+	listErr        error
+	objectErr      error
+	newObjectCalls int
+}
+
+func (f *dirMoveErrorFs) List(context.Context, string) (fs.DirEntries, error) {
+	return nil, f.listErr
+}
+
+func (f *dirMoveErrorFs) NewObject(context.Context, string) (fs.Object, error) {
+	f.newObjectCalls++
+	return nil, f.objectErr
+}
+
+func TestDirMoveListError(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping as -remote set")
+	}
+	ctx := context.Background()
+	dirs := MakeTestDirs(t, 2)
+	require.NoError(t, os.MkdirAll(filepath.Join(dirs[0], "src"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs[0], "src", "f"), []byte("source"), 0o644))
+	upstreams := fmt.Sprintf("%s %s", dirs[0], dirs[1])
+
+	fsrc, err := fs.NewFs(ctx, fmt.Sprintf(":union,upstreams='%s':src", upstreams))
+	require.NoError(t, err)
+	fdst, err := fs.NewFs(ctx, fmt.Sprintf(":union,upstreams='%s':dst", upstreams))
+	require.NoError(t, err)
+
+	listErr := errors.New("destination list failed")
+	objectErr := errors.New("destination object lookup failed")
+	injected := &dirMoveErrorFs{
+		Fs:        fdst.(*Fs).upstreams[0].Fs,
+		listErr:   listErr,
+		objectErr: objectErr,
+	}
+	fdst.(*Fs).upstreams[0].Fs = injected
+
+	err = fdst.Features().DirMove(ctx, fsrc, "", "target")
+	require.ErrorIs(t, err, listErr)
+	assert.NotErrorIs(t, err, objectErr)
+	assert.Equal(t, 1, injected.newObjectCalls)
+
+	// With the root destination there is no file probe that could affect the result.
+	err = fdst.Features().DirMove(ctx, fsrc, "", "")
+	require.ErrorIs(t, err, listErr)
+	assert.Equal(t, 1, injected.newObjectCalls)
+	_, err = os.Stat(filepath.Join(dirs[0], "src", "f"))
+	assert.NoError(t, err)
 }
