@@ -10,6 +10,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config"
+	"github.com/rclone/rclone/fs/config/configfile"
 	"github.com/rclone/rclone/fs/fspath"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -114,6 +115,14 @@ const useColonWorkaround = false
 // This is called by the command completion scripts using a hidden __complete or __completeNoDesc commands.
 func validArgs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 	compLogf("ValidArgsFunction called with args=%q toComplete=%q", args, toComplete)
+
+	// Cobra parses completion arguments after initConfig has run.
+	if flag := cmd.Flags().Lookup("config"); flag != nil && flag.Changed {
+		if err := config.SetConfigPath(flag.Value.String()); err != nil {
+			return nil, cobra.ShellCompDirectiveError
+		}
+		configfile.Install()
+	}
 
 	fixBug := -1
 	if useColonWorkaround {
