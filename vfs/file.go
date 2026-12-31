@@ -352,34 +352,33 @@ func (f *File) activeWriters() int {
 	return int(f.nwriters.Load())
 }
 
-// _roundModTime rounds the time passed in to the Precision of the
-// underlying Fs
-//
-// It should be called with the lock held
-func (f *File) _roundModTime(modTime time.Time) time.Time {
-	precision := f.d.f.Precision()
-	if precision == fs.ModTimeNotSupported {
-		return modTime
-	}
-	return modTime.Truncate(precision)
-}
-
 // ModTime returns the modified time of the file
 //
 // if NoModTime is set then it returns the mod time of the directory
 func (f *File) ModTime() (modTime time.Time) {
 	f.mu.RLock()
 	d, o, pendingModTime, virtualModTime := f.d, f.o, f.pendingModTime, f.virtualModTime
+	cachePath := f._cachePath()
 	f.mu.RUnlock()
+
+	precision := d.Fs().Precision()
+	roundModTime := func(modTime time.Time) time.Time {
+		if precision == fs.ModTimeNotSupported {
+			return modTime
+		}
+		return modTime.Truncate(precision)
+	}
 
 	// Set the virtual modtime up for backends which don't support setting modtime
 	//
 	// Note that we only cache modtime values that we have returned to the OS
 	// if we haven't returned a value to the OS then we can change it
 	defer func() {
-		if f.d.f.Precision() == fs.ModTimeNotSupported && (virtualModTime == nil || !virtualModTime.Equal(modTime)) {
+		if precision == fs.ModTimeNotSupported && (virtualModTime == nil || !virtualModTime.Equal(modTime)) {
+			f.mu.Lock()
 			f.virtualModTime = &modTime
-			fs.Debugf(f._path(), "Set virtual modtime to %v", f.virtualModTime)
+			f.mu.Unlock()
+			fs.Debugf(cachePath, "Set virtual modtime to %v", modTime)
 		}
 	}()
 
@@ -387,22 +386,22 @@ func (f *File) ModTime() (modTime time.Time) {
 		return d.ModTime()
 	}
 	// Read the modtime from a dirty item if it exists
-	if f.d.vfs.Opt.CacheMode >= vfscommon.CacheModeMinimal {
-		if item := f.d.vfs.cache.DirtyItem(f._cachePath()); item != nil {
+	if d.vfs.Opt.CacheMode >= vfscommon.CacheModeMinimal {
+		if item := d.vfs.cache.DirtyItem(cachePath); item != nil {
 			modTime, err := item.GetModTime()
 			if err != nil {
-				fs.Errorf(f._path(), "ModTime: Item GetModTime failed: %v", err)
+				fs.Errorf(cachePath, "ModTime: Item GetModTime failed: %v", err)
 			} else {
-				return f._roundModTime(modTime)
+				return roundModTime(modTime)
 			}
 		}
 	}
 	if !pendingModTime.IsZero() {
-		return f._roundModTime(pendingModTime)
+		return roundModTime(pendingModTime)
 	}
 	if virtualModTime != nil && !virtualModTime.IsZero() {
-		fs.Debugf(f._path(), "Returning virtual modtime %v", f.virtualModTime)
-		return f._roundModTime(*virtualModTime)
+		fs.Debugf(cachePath, "Returning virtual modtime %v", virtualModTime)
+		return roundModTime(*virtualModTime)
 	}
 	if o == nil {
 		return time.Now()
