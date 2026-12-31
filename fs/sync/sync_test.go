@@ -88,6 +88,82 @@ func TestCopy(t *testing.T) {
 	r.CheckDirectoryModTimes(t, "sub dir")
 }
 
+func TestCopyCompleteLogger(t *testing.T) {
+	type copyInfo struct {
+		srcSize int64
+		srcTime time.Time
+		dstSize int64
+		dstTime time.Time
+	}
+	for _, test := range []struct {
+		name       string
+		destExists bool
+		sigil      operations.Sigil
+	}{
+		{name: "differ", destExists: true, sigil: operations.Differ},
+		{name: "missing destination", sigil: operations.MissingOnDst},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.CheckFirst = true
+			ci.Checkers = 1
+			ci.Transfers = 1
+
+			root := t.TempDir()
+			srcDir := filepath.Join(root, "src")
+			dstDir := filepath.Join(root, "dst")
+			require.NoError(t, os.Mkdir(srcDir, 0o755))
+			require.NoError(t, os.Mkdir(dstDir, 0o755))
+			srcFile := filepath.Join(srcDir, "file")
+			dstFile := filepath.Join(dstDir, "file")
+			t1 := time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC)
+			t2 := t1.Add(time.Hour)
+			require.NoError(t, os.WriteFile(srcFile, []byte("N1 v"), 0o644))
+			require.NoError(t, os.Chtimes(srcFile, t1, t1))
+			if test.destExists {
+				require.NoError(t, os.WriteFile(dstFile, []byte("old"), 0o644))
+			}
+
+			fsrc, err := fs.NewFs(ctx, srcDir)
+			require.NoError(t, err)
+			fdst, err := fs.NewFs(ctx, dstDir)
+			require.NoError(t, err)
+
+			mutated := false
+			var mutationErr error
+			copied := make(chan copyInfo, 1)
+			loggerOpt := operations.NewLoggerOpt()
+			loggerOpt.LoggerFn = func(ctx context.Context, sigil operations.Sigil, src, dst fs.DirEntry, err error) {
+				if !mutated && sigil == test.sigil && src != nil && src.Remote() == "file" {
+					mutated = true
+					mutationErr = os.WriteFile(srcFile, []byte("N2 version"), 0o644)
+					if mutationErr == nil {
+						mutationErr = os.Chtimes(srcFile, t2, t2)
+					}
+				}
+			}
+			loggerOpt.CopyComplete = func(ctx context.Context, src, dst fs.Object) {
+				copied <- copyInfo{src.Size(), src.ModTime(ctx), dst.Size(), dst.ModTime(ctx)}
+			}
+			ctx = operations.WithSyncLogger(ctx, loggerOpt)
+
+			require.NoError(t, Sync(ctx, fdst, fsrc, false))
+			require.NoError(t, mutationErr)
+			require.True(t, mutated, "comparison should rewrite the source before transfer")
+			require.Len(t, copied, 1, "successful copy should report completion once")
+			got := <-copied
+			assert.EqualValues(t, len("N2 version"), got.srcSize)
+			assert.True(t, t2.Equal(got.srcTime), "source modtime: got %v, want %v", got.srcTime, t2)
+			assert.EqualValues(t, len("N2 version"), got.dstSize)
+			assert.True(t, t2.Equal(got.dstTime), "destination modtime: got %v, want %v", got.dstTime, t2)
+
+			content, err := os.ReadFile(dstFile)
+			require.NoError(t, err)
+			assert.Equal(t, "N2 version", string(content))
+		})
+	}
+}
+
 func testCopyMetadata(t *testing.T, createEmptySrcDirs bool) {
 	ctx := context.Background()
 	ctx, ci := fs.AddConfig(ctx)
