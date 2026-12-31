@@ -97,6 +97,24 @@ func TestConfigInfoCheck(t *testing.T) {
 	assert.True(t, reloaded)
 }
 
+func TestConfigInfoCheckDumpLogLevel(t *testing.T) {
+	for _, test := range []struct {
+		dump DumpFlags
+		want LogLevel
+	}{
+		{0, LogLevelInfo},
+		{DumpFilters, LogLevelInfo},
+		{DumpHeaders, LogLevelDebug},
+		{DumpFilters | DumpHeaders, LogLevelDebug},
+	} {
+		_, ci := AddConfig(context.Background())
+		ci.LogLevel = LogLevelInfo
+		ci.Dump = test.dump
+		require.NoError(t, ci.Check())
+		assert.Equal(t, test.want, ci.LogLevel, "dump=%s", test.dump)
+	}
+}
+
 // Reload must run the hooks in order with the config, stopping at the
 // first error.
 func TestConfigInfoReloadHooks(t *testing.T) {

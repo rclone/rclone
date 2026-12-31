@@ -825,8 +825,8 @@ func NameTransformRunsProgram(entry string) bool {
 // Unlike Reload it has no process-wide effects, so it can be used on
 // a config made for a single call.
 func (ci *ConfigInfo) Check() error {
-	// Set -vv if --dump is in use
-	if ci.Dump != 0 && ci.LogLevel != LogLevelDebug {
+	// Filters are printed to stdout, not the debug log.
+	if ci.Dump&^DumpFilters != 0 && ci.LogLevel != LogLevelDebug {
 		Logf(nil, "Automatically setting -vv as --dump is enabled")
 		ci.LogLevel = LogLevelDebug
 	}
