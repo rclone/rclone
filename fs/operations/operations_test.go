@@ -1074,6 +1074,44 @@ func TestMoveFile(t *testing.T) {
 	r.CheckRemoteItems(t, file2)
 }
 
+func TestMoveFileLoggerName(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+
+	var names []string
+	ctx = operations.WithLogger(ctx, func(ctx context.Context, sigil operations.Sigil, src, dst fs.DirEntry, err error) {
+		winner := operations.WinningSide(ctx, sigil, src, dst, err)
+		if winner.Obj != nil {
+			names = append(names, winner.Obj.Remote())
+		}
+	})
+
+	file1 := r.WriteFile("file1", "file1 contents", t1)
+	file2 := file1
+	file2.Path = "sub/file2"
+
+	// copy to a new name
+	err := operations.CopyFile(ctx, r.Fremote, r.Flocal, file2.Path, file1.Path)
+	require.NoError(t, err)
+	assert.Equal(t, []string{file2.Path}, names)
+
+	// copy again when the destination matches
+	names = nil
+	err = operations.CopyFile(ctx, r.Fremote, r.Flocal, file2.Path, file1.Path)
+	require.NoError(t, err)
+	assert.Equal(t, []string{file2.Path}, names)
+
+	// move to a new name
+	names = nil
+	file3 := file1
+	file3.Path = "sub/file3"
+	err = operations.MoveFile(ctx, r.Fremote, r.Flocal, file3.Path, file1.Path)
+	require.NoError(t, err)
+	assert.Equal(t, []string{file3.Path}, names)
+	r.CheckLocalItems(t)
+	r.CheckRemoteItems(t, file2, file3)
+}
+
 func TestMoveFileWithIgnoreExisting(t *testing.T) {
 	ctx := context.Background()
 	ctx, ci := fs.AddConfig(ctx)
