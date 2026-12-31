@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"unicode/utf8"
 
 	"github.com/rclone/rclone/cmd"
 	"github.com/rclone/rclone/cmd/ls/lshelp"
@@ -141,8 +142,9 @@ $ rclone lsf  --separator "," --format "tshp" swift:bucket
 2016-06-25 18:55:40,37600,8fd37c3810dd660778137ac3a66cc06d,fubuwic
 ` + "```" + `
 
-You can output in CSV standard format.  This will escape things in "
-if they contain,
+You can output in CSV standard format. Fields containing commas are quoted
+by default. With CSV output, a custom separator must be a single valid
+CSV delimiter character.
 
 E.g.
 
@@ -211,6 +213,14 @@ to the maximum precision supported by the remote.
 // Lsf lists all the objects in the path with modification time, size
 // and path in specific format.
 func Lsf(ctx context.Context, fsrc fs.Fs, out io.Writer) error {
+	if csv && separator != "" {
+		delim, size := utf8.DecodeRuneInString(separator)
+		if size != len(separator) || delim == utf8.RuneError || delim == 0 ||
+			delim == '"' || delim == '\r' || delim == '\n' {
+			return fmt.Errorf("CSV separator %q must be a single valid delimiter character", separator)
+		}
+	}
+
 	var list operations.ListFormat
 	list.SetSeparator(separator)
 	list.SetCSV(csv)
