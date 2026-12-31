@@ -4,7 +4,9 @@ package webdav
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	chi "github.com/go-chi/chi/v5"
@@ -393,12 +396,35 @@ func (w *WebDAV) auth(r *http.Request, user, pass string) (value any, err error)
 
 type webdavRW struct {
 	http.ResponseWriter
-	status int
+	status  int
+	method  string
+	pending bool
 }
 
-func (rw *webdavRW) WriteHeader(statusCode int) {
-	rw.status = statusCode
-	rw.ResponseWriter.WriteHeader(statusCode)
+// x/net/webdav reports the underlying error to Logger after writing its
+// generic error response. Delay only those errors and the first GET byte.
+func (rw *webdavRW) WriteHeader(status int) {
+	rw.status = status
+	switch rw.method {
+	case "PUT":
+		rw.pending = status == http.StatusMethodNotAllowed
+	case "GET", "HEAD":
+		rw.pending = status == http.StatusNotFound || (rw.method == "GET" && status >= 200 && status < 300)
+	}
+	if !rw.pending {
+		rw.ResponseWriter.WriteHeader(status)
+	}
+}
+
+func (rw *webdavRW) Write(p []byte) (int, error) {
+	if rw.pending {
+		if rw.status >= 400 {
+			return len(p), nil
+		}
+		rw.pending = false
+		rw.ResponseWriter.WriteHeader(rw.status)
+	}
+	return rw.ResponseWriter.Write(p)
 }
 
 func (rw *webdavRW) isSuccessfull() bool {
@@ -437,7 +463,19 @@ func (w *WebDAV) postprocess(r *http.Request, remote string) {
 	}
 }
 
+type webdavRequestResultKey struct{}
+
+type webdavRequestResult struct {
+	err        error
+	readFailed atomic.Bool
+}
+
 func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	var requestResult webdavRequestResult
+	switch r.Method {
+	case "PUT", "GET", "HEAD":
+		r = r.WithContext(context.WithValue(r.Context(), webdavRequestResultKey{}, &requestResult))
+	}
 	urlPath := r.URL.Path
 	err := checkPath(urlPath)
 	// COPY and MOVE also take a path from the Destination header.
@@ -472,12 +510,66 @@ func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	// Add URL Prefix back to path since webdavhandler needs to
 	// return absolute references.
 	r.URL.Path = w.opt.HTTP.BaseURL + r.URL.Path
-	wrw := &webdavRW{ResponseWriter: rw}
+	wrw := &webdavRW{ResponseWriter: rw, method: r.Method}
 	w.handler(r).ServeHTTP(wrw, r)
+	if wrw.pending {
+		switch wrw.status {
+		case http.StatusMethodNotAllowed:
+			wrw.status = putCloseErrorStatus(requestResult.err)
+		case http.StatusNotFound:
+			wrw.status = readMetadataStatus(requestResult.err)
+		default:
+			if requestResult.readFailed.Load() {
+				wrw.status = http.StatusBadGateway
+				for _, key := range []string{"Content-Range", "ETag", "Last-Modified", "Accept-Ranges", "Content-Type"} {
+					rw.Header().Del(key)
+				}
+			}
+		}
+		if wrw.status >= 400 {
+			rw.Header().Del("Content-Length")
+		}
+		rw.WriteHeader(wrw.status)
+		if wrw.status >= 400 && r.Method != "HEAD" {
+			_, _ = io.WriteString(rw, http.StatusText(wrw.status))
+		}
+	}
 
 	if wrw.isSuccessfull() {
 		w.postprocess(r, remote)
 	}
+}
+
+// x/net/webdav maps every PUT destination Close error to 405. Preserve a
+// backend's sanitized HTTP status when it provides one, while keeping 405 for
+// opaque errors.
+func putCloseErrorStatus(err error) int {
+	if errors.Is(err, os.ErrExist) {
+		return http.StatusConflict
+	}
+	return backendHTTPStatus(err, http.StatusMethodNotAllowed)
+}
+
+// x/net/webdav reports every failed GET/HEAD OpenFile as 404. Preserve actual
+// absence, but distinguish access failures and unavailable metadata.
+func readMetadataStatus(err error) int {
+	if err == nil || os.IsNotExist(err) || errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirNotFound) {
+		return http.StatusNotFound
+	}
+	if errors.Is(err, fs.ErrorPermissionDenied) || os.IsPermission(err) {
+		return http.StatusForbidden
+	}
+	return backendHTTPStatus(err, http.StatusInternalServerError)
+}
+
+func backendHTTPStatus(err error, fallback int) int {
+	var statusError interface{ HTTPStatus() int }
+	if errors.As(err, &statusError) {
+		if status := statusError.HTTPStatus(); status >= 400 && status <= 599 {
+			return status
+		}
+	}
+	return fallback
 }
 
 // serveDir serves a directory index at dirRemote
@@ -571,6 +663,9 @@ func (w *WebDAV) Shutdown() error {
 
 // logRequest is called by the webdav module on every request
 func (w *WebDAV) logRequest(r *http.Request, err error) {
+	if result, ok := r.Context().Value(webdavRequestResultKey{}).(*webdavRequestResult); ok {
+		result.err = err
+	}
 	fs.Infof(r.URL.Path, "%s from %s", r.Method, r.RemoteAddr)
 }
 
@@ -662,6 +757,17 @@ type Handle struct {
 	vfs.Handle
 	w   *WebDAV
 	ctx context.Context
+}
+
+// Read records a failed GET before the first response byte is sent.
+func (h Handle) Read(p []byte) (int, error) {
+	n, err := h.Handle.Read(p)
+	if err != nil && err != io.EOF {
+		if result, ok := h.ctx.Value(webdavRequestResultKey{}).(*webdavRequestResult); ok {
+			result.readFailed.Store(true)
+		}
+	}
+	return n, err
 }
 
 // Readdir reads directory entries from the handle
