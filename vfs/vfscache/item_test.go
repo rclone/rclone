@@ -869,3 +869,47 @@ func TestItemHandleCachingStaleReopenReadsRemote(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, contents, string(buf[:n]))
 }
+
+type countingNewObjectFs struct {
+	fs.Fs
+	calls int
+}
+
+func (f *countingNewObjectFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	f.calls++
+	return f.Fs.NewObject(ctx, remote)
+}
+
+func TestItemReloadCompleteNoLookup(t *testing.T) {
+	r, c := newItemTestCache(t)
+
+	_, obj, item := newFile(t, r, c, "complete")
+	require.NoError(t, item.Open(obj))
+
+	newContents := random.String(100)
+	n, err := item.WriteAt([]byte(newContents), 0)
+	require.NoError(t, err)
+	assert.Equal(t, 100, n)
+	assert.True(t, item.IsDirty())
+
+	item.mu.Lock()
+	require.NoError(t, item.fd.Close())
+	item.fd = nil
+	item.mu.Unlock()
+
+	c.mu.Lock()
+	delete(c.item, item.name)
+	c.mu.Unlock()
+
+	origRemote := c.fremote
+	counting := &countingNewObjectFs{Fs: origRemote}
+	c.fremote = counting
+	defer func() { c.fremote = origRemote }()
+
+	item2, _ := c._get("complete")
+	require.NoError(t, item2.reload(context.Background()))
+	assert.Equal(t, 0, counting.calls)
+	assert.False(t, item2.IsDirty())
+
+	checkObject(t, r, "complete", newContents)
+}

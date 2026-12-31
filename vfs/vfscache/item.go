@@ -860,12 +860,16 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 func (item *Item) reload(ctx context.Context) error {
 	item.mu.Lock()
 	dirty := item.info.Dirty
+	present := item._present()
 	item.mu.Unlock()
 	if !dirty {
 		return nil
 	}
-	// see if the object still exists
-	obj, _ := item.c.fremote.NewObject(ctx, item.name)
+	// see if the object still exists when cached data is incomplete
+	var obj fs.Object
+	if !present {
+		obj, _ = item.c.fremote.NewObject(ctx, item.name)
+	}
 	// open the file with the object (or nil)
 	err := item.Open(obj)
 	if err != nil {
