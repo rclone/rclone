@@ -689,6 +689,31 @@ func TestMoveOverSelf(t *testing.T) {
 	r.CheckRemoteItems(t, file2)
 }
 
+// Test that moving a file which is already at the destination isn't
+// logged as an error
+func TestMoveExistingNotLoggedAsError(t *testing.T) {
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+	file1 := r.WriteBoth(ctx, "existing", "in both", t1)
+	file2 := r.WriteFile("new", "source only", t2)
+	r.CheckLocalItems(t, file1, file2)
+	r.CheckRemoteItems(t, file1)
+
+	var combined, errored bytes.Buffer
+	opt := operations.LoggerOpt{Combined: &combined, Error: &errored}
+	opt.LoggerFn = operations.NewDefaultLoggerFn(&opt)
+	ctx = operations.WithSyncLogger(ctx, opt)
+	err := MoveDir(ctx, r.Fremote, r.Flocal, false, false)
+	require.NoError(t, err)
+	r.CheckLocalItems(t)
+	r.CheckRemoteItems(t, file1, file2)
+
+	lines := strings.Split(strings.TrimSpace(combined.String()), "\n")
+	sort.Strings(lines)
+	assert.Equal(t, []string{"+ new", "= existing"}, lines)
+	assert.Equal(t, "", errored.String())
+}
+
 // Test server-side moving a file over itself
 func TestServerSideMoveOverSelf(t *testing.T) {
 	ctx := context.Background()
