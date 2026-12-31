@@ -907,6 +907,8 @@ func (s *Session) GetHeaders(overwrite map[string]string) map[string]string {
 
 // GetCookieString returns the cookie header string for the session
 func (s *Session) GetCookieString() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var b strings.Builder
 	first := true
 	for _, cookie := range s.Cookies {
