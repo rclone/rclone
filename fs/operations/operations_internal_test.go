@@ -79,6 +79,93 @@ func TestDedupeDeleteIdenticalKeepsObjectsWithoutID(t *testing.T) {
 	assert.Len(t, dedupeDeleteIdentical(ctx, hash.None, "one", sameID), 0)
 }
 
+func TestDedupeDirsMapIncrement(t *testing.T) {
+	t.Run("empty", func(t *testing.T) {
+		dm := dedupeDirsMap{}
+		dm.increment("")
+		assert.Empty(t, dm)
+	})
+
+	t.Run("hierarchy", func(t *testing.T) {
+		dm := dedupeDirsMap{
+			"A": {parent: ""},
+			"B": {parent: "A"},
+			"C": {parent: "B"},
+		}
+		dm.increment("C")
+		assert.Equal(t, 1, dm["A"].count)
+		assert.Equal(t, 1, dm["B"].count)
+		assert.Equal(t, 1, dm["C"].count)
+	})
+
+	t.Run("shared ancestor", func(t *testing.T) {
+		dm := dedupeDirsMap{
+			"A": {parent: ""},
+			"B": {parent: "A"},
+			"C": {parent: "A"},
+		}
+		dm.increment("B")
+		dm.increment("C")
+		assert.Equal(t, 2, dm["A"].count)
+		assert.Equal(t, 1, dm["B"].count)
+		assert.Equal(t, 1, dm["C"].count)
+	})
+
+	t.Run("self cycle", func(t *testing.T) {
+		dm := dedupeDirsMap{
+			"A": {parent: "A"},
+		}
+		dm.increment("A")
+		assert.Equal(t, 1, dm["A"].count)
+	})
+
+	t.Run("mutual cycle", func(t *testing.T) {
+		dm := dedupeDirsMap{
+			"A": {parent: "B"},
+			"B": {parent: "A"},
+		}
+		dm.increment("A")
+		assert.Equal(t, 1, dm["A"].count)
+		assert.Equal(t, 1, dm["B"].count)
+
+		dm.increment("A")
+		assert.Equal(t, 2, dm["A"].count)
+		assert.Equal(t, 2, dm["B"].count)
+	})
+
+	t.Run("cycle with prefix", func(t *testing.T) {
+		dm := dedupeDirsMap{
+			"D": {parent: "C"},
+			"C": {parent: "A"},
+			"A": {parent: "B"},
+			"B": {parent: "A"},
+		}
+		dm.increment("D")
+		assert.Equal(t, 1, dm["D"].count)
+		assert.Equal(t, 1, dm["C"].count)
+		assert.Equal(t, 1, dm["A"].count)
+		assert.Equal(t, 1, dm["B"].count)
+	})
+}
+
+func TestDedupeFindDuplicateDirsParentCycle(t *testing.T) {
+	ctx := context.Background()
+	f, err := mockfs.NewFs(ctx, "mock", "", nil)
+	require.NoError(t, err)
+	f.Features().ListR = func(ctx context.Context, dir string, callback fs.ListRCallback) error {
+		return callback(fs.DirEntries{
+			fs.NewDir("dup", time.Time{}).SetID("idA").SetParentID("idB"),
+			fs.NewDir("dup", time.Time{}).SetID("idB").SetParentID("idA"),
+			fs.NewDir("self", time.Time{}).SetID("idSelf").SetParentID("idSelf"),
+		})
+	}
+
+	dupes, err := dedupeFindDuplicateDirs(ctx, f)
+	require.NoError(t, err)
+	require.Len(t, dupes, 1)
+	require.Len(t, dupes[0], 2)
+}
+
 func TestDirTransferEntry(t *testing.T) {
 	ctx := context.Background()
 	f, err := mockfs.NewFs(ctx, "mock", "", nil)

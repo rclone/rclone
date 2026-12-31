@@ -293,10 +293,21 @@ func (dm dedupeDirsMap) get(id string) *dedupeDir {
 }
 
 func (dm dedupeDirsMap) increment(parent string) {
-	if parent != "" {
+	var visited map[string]struct{}
+	for parent != "" {
+		if _, seen := visited[parent]; seen {
+			return
+		}
 		d := dm.get(parent)
 		d.count++
-		dm.increment(d.parent)
+		if d.parent == "" {
+			return
+		}
+		if visited == nil {
+			visited = make(map[string]struct{})
+		}
+		visited[parent] = struct{}{}
+		parent = d.parent
 	}
 }
 
