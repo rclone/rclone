@@ -252,11 +252,13 @@ func TestInternalFindExportFormat(t *testing.T) {
 
 func TestShortcutLoop(t *testing.T) {
 	f := &Fs{}
-	f.dirCache = dircache.New("", "root", f)
+	f.dirCache = dircache.NewWithAliases("", "root", f)
 	// root is FolderX with ID "X"
 	f.dirCache.Put("", "X")
 	// a real subfolder
 	f.dirCache.Put("sub", "sub-id")
+	// Listing the same child through a shortcut must keep the original ancestor.
+	f.dirCache.Put("shortcut/sub", "sub-id")
 	// a nested subfolder reached via a shortcut, composite ID
 	f.dirCache.Put("sub/nested", joinID("nested-id", "shortcut-id"))
 
