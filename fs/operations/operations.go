@@ -261,6 +261,7 @@ func equal(ctx context.Context, src fs.ObjectInfo, dst fs.Object, opt equalOpt) 
 
 	// Assert: Size is equal or being ignored
 
+	noHash := false
 	// If checking checksum and not modtime
 	if opt.checkSum {
 		// Check the hash
@@ -276,13 +277,20 @@ func equal(ctx context.Context, src fs.ObjectInfo, dst fs.Object, opt equalOpt) 
 				checksumWarning.Do(func() {
 					fs.LogfCtx(ctx, dst.Fs(), "--checksum is in use but the source and destination have no hashes in common; falling back to --size-only")
 				})
+			} else if ci.CheckSumFallbackModTime {
+				fs.DebugfCtx(ctx, src, "Checksum unavailable, falling back to modification time")
+				noHash = true
 			}
-			fs.DebugfCtx(ctx, src, "Size of src and dst objects identical")
+			if !noHash {
+				fs.DebugfCtx(ctx, src, "Size of src and dst objects identical")
+			}
 		} else {
 			fs.DebugfCtx(ctx, src, "Size and %v of src and dst objects identical", ht)
 		}
-		logger(ctx, Match, src, dst, nil)
-		return true
+		if !noHash {
+			logger(ctx, Match, src, dst, nil)
+			return true
+		}
 	}
 
 	srcModTime := src.ModTime(ctx)
@@ -306,6 +314,10 @@ func equal(ctx context.Context, src fs.ObjectInfo, dst fs.Object, opt equalOpt) 
 	}
 
 	// Check if the hashes are the same
+	if noHash && !ci.RefreshTimes {
+		logger(ctx, Differ, src, dst, nil)
+		return false
+	}
 	same, ht, _ := CheckHashes(ctx, src, dst)
 	if !same {
 		fs.DebugfCtx(ctx, src, "%v differ", ht)

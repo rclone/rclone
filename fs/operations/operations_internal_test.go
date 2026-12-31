@@ -45,6 +45,46 @@ func TestSizeDiffers(t *testing.T) {
 	}
 }
 
+func TestEqualCheckSumFallbackModTime(t *testing.T) {
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.CheckSum = true
+	when := time.Now()
+	content := []byte("potato")
+	md5sum, err := object.NewMemoryObject("a", when, content).Hash(ctx, hash.MD5)
+	require.NoError(t, err)
+	noHashFs, err := mockfs.NewFs(ctx, "nohash", "", nil)
+	require.NoError(t, err)
+	noHashFs.(*mockfs.Fs).SetHashes(hash.Set(hash.None))
+	for _, test := range []struct {
+		fallback     bool
+		refreshTimes bool
+		srcMD5       string
+		srcTime      time.Time
+		srcFs        fs.Info
+		want         bool
+	}{
+		{false, false, "", when, object.MemoryFs, true},
+		{false, false, "", when.Add(time.Hour), object.MemoryFs, true},
+		{true, false, "", when, object.MemoryFs, true},
+		{true, false, "", when.Add(time.Hour), object.MemoryFs, false},
+		{true, true, "", when.Add(time.Hour), object.MemoryFs, true},
+		{true, false, md5sum, when.Add(time.Hour), object.MemoryFs, true},
+		{true, false, "0123456789abcdef0123456789abcdef", when, object.MemoryFs, false},
+		{true, false, "", when.Add(time.Hour), noHashFs, true},
+	} {
+		ci.CheckSumFallbackModTime = test.fallback
+		ci.RefreshTimes = test.refreshTimes
+		dst := object.NewMemoryObject("a", when, content)
+		src := object.NewStaticObjectInfo("a", test.srcTime, int64(len(content)), true, map[hash.Type]string{hash.MD5: test.srcMD5}, test.srcFs)
+		what := fmt.Sprintf("fallback=%v, refreshTimes=%v, srcMD5=%q, srcTime=%v, srcFs=%v", test.fallback, test.refreshTimes, test.srcMD5, test.srcTime, test.srcFs)
+		got := equal(ctx, src, dst, defaultEqualOpt(ctx))
+		assert.Equal(t, test.want, got, what)
+		if test.refreshTimes {
+			assert.True(t, dst.ModTime(ctx).Equal(test.srcTime), what)
+		}
+	}
+}
+
 // objectWithID is a test object with an ID
 type objectWithID struct {
 	fs.Object
