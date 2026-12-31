@@ -34,6 +34,10 @@ different from its source - for example, uploading and renaming in one
 step. If the source is a directory then it acts exactly like the
 [copy](/commands/rclone_copy/) command.
 
+For a single file, path filters match the source file name. If the
+file is excluded, the destination is left untouched.
+` + "`--exclude-if-present`" + ` requires a directory source.
+
 So
 
 ` + "```console" + `
@@ -86,7 +90,7 @@ real-time transfer statistics.
 			if srcFileName == "" {
 				return sync.CopyDir(ctx, fdst, fsrc, false)
 			}
-			return operations.CopyFile(ctx, fdst, fsrc, dstFileName, srcFileName)
+			return operations.MoveOrCopyFile(ctx, fdst, fsrc, dstFileName, srcFileName, operations.MoveOrCopyFileOpt{Filter: true})
 		})
 	},
 }
