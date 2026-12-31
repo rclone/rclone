@@ -509,7 +509,7 @@ If the initial deletion count exceeds `--max-delete`, bisync performs a rename
 matching preflight before starting either sync direction. The run still aborts
 if the remaining unmatched deletions exceed the limit.
 
-The preflight uses the selected [`--track-renames-strategy`](/docs/#track-renames-strategy)
+The preflight uses the selected [`--track-renames-strategy`](/docs/#track-renames-strategy-string)
 and the attributes stored in the normal bisync listings. A hash strategy forces
 both listings to use a common hash and is incompatible with
 `--ignore-listing-checksum`. The option only exempts matches when the destination

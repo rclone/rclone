@@ -106,7 +106,6 @@ Internet Archive auto-created files.
 ## Configuration
 
 Here is an example of making an internetarchive configuration.
-Most applies to the other providers as well, any differences are described [below](#providers).
 
 First run
 
