@@ -337,6 +337,7 @@ type Fs struct {
 	pacer        *fs.Pacer          // pacer for API calls
 	rootFolderID string             // the id of the root folder
 	client       *http.Client       // authorized client
+	ts           *tokenSource       // oauth token and refresh state
 	m            configmap.Mapper
 	tokenMu      *sync.Mutex // when renewing tokens
 }
@@ -429,7 +430,10 @@ func (f *Fs) reAuthorize(ctx context.Context) (err error) {
 	if err := pikpakAuthorize(ctx, &f.opt, f.name, f.m); err != nil {
 		return err
 	}
-	return f.newClientWithPacer(ctx)
+	if f.ts != nil {
+		f.ts.drop()
+	}
+	return nil
 }
 
 // shouldRetry returns a boolean as to whether this resp and err
@@ -532,12 +536,17 @@ func getClient(ctx context.Context, opt *Options) *http.Client {
 
 // newClientWithPacer sets a new http/rest client with a pacer to Fs
 func (f *Fs) newClientWithPacer(ctx context.Context) (err error) {
-	var ts *oauthutil.TokenSource
-	f.client, ts, err = oauthutil.NewClientWithBaseClient(ctx, f.name, f.m, oauthConfig, getClient(ctx, &f.opt))
-	if err != nil {
-		return fmt.Errorf("failed to create oauth client: %w", err)
+	if f.ts == nil {
+		baseClient := getClient(ctx, &f.opt)
+		f.ts, err = newTokenSource(ctx, f.name, f.m, oauthConfig, baseClient)
+		if err != nil {
+			return fmt.Errorf("failed to create oauth client: %w", err)
+		}
+		client := *baseClient
+		client.Transport = &tokenTransport{base: baseClient.Transport, ts: f.ts}
+		f.client = &client
 	}
-	token, err := ts.Token()
+	token, err := f.ts.Token(ctx)
 	if err != nil {
 		return err
 	}

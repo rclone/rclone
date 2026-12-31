@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/lib/oauthutil"
 	"github.com/stretchr/testify/assert"
@@ -172,6 +173,51 @@ func TestTokenTransportHeaders(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Bearer A", gotAuth)
 	assert.Empty(t, req.Header.Get("Authorization"))
+}
+
+// TestFsUsesTokenTransport checks the Fs client sends the token written by a
+// re-login, then refreshes it through the mount context after drop.
+func TestFsUsesTokenTransport(t *testing.T) {
+	var refreshes atomic.Int32
+	var lastAuth atomic.Value
+	lastAuth.Store("")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			refreshes.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"refreshed","token_type":"Bearer","refresh_token":"refresh-refreshed","expires_in":3600}`)
+			return
+		}
+		lastAuth.Store(r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	m := configmap.Simple{"token_url": srv.URL + "/token"}
+	require.NoError(t, oauthutil.PutToken("pikpak", m, testToken("A", "refresh-A", time.Hour), false))
+	ctx, _ := fs.AddConfig(context.Background())
+	f := &Fs{name: "pikpak", m: m, tokenMu: new(sync.Mutex)}
+	require.NoError(t, f.newClientWithPacer(ctx))
+	get := func() {
+		resp, err := f.client.Get(srv.URL)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+	}
+
+	get()
+	assert.Equal(t, "Bearer A", lastAuth.Load())
+
+	require.NoError(t, oauthutil.PutToken("pikpak", m, testToken("B", "refresh-B", time.Hour), false))
+	f.ts.drop()
+	get()
+	assert.Equal(t, "Bearer B", lastAuth.Load())
+	assert.Equal(t, int32(0), refreshes.Load(), "re-login must not refresh the old token")
+
+	require.NoError(t, oauthutil.PutToken("pikpak", m, testToken("B", "refresh-B", -time.Hour), false))
+	f.ts.drop()
+	get()
+	assert.Equal(t, "Bearer refreshed", lastAuth.Load())
+	assert.Equal(t, int32(1), refreshes.Load())
 }
 
 // TestTokenTransportConcurrentDrop runs header reads alongside drop to keep
