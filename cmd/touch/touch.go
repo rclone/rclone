@@ -11,6 +11,7 @@ import (
 	"github.com/rclone/rclone/cmd"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/flags"
+	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
@@ -85,7 +86,7 @@ For example:
 		cmd.CheckArgs(1, 1, command, args)
 		f, remote := newFsDst(args)
 		cmd.Run(true, false, command, func() error {
-			return Touch(context.Background(), f, remote)
+			return touch(context.Background(), f, remote, args[0])
 		})
 	},
 }
@@ -150,6 +151,10 @@ func createEmptyObject(ctx context.Context, remote string, modTime time.Time, f 
 
 // Touch create new file or change file modification time.
 func Touch(ctx context.Context, f fs.Fs, remote string) error {
+	return touch(ctx, f, remote, "")
+}
+
+func touch(ctx context.Context, f fs.Fs, remote, target string) error {
 	t, err := timeOfTouch()
 	if err != nil {
 		return err
@@ -187,7 +192,12 @@ func Touch(ctx context.Context, f fs.Fs, remote string) error {
 			}
 		}
 		if errors.Is(err, fs.ErrorIsDir) {
-			// Touching existing directory
+			// newFsDst split off the basename. Anchor filters at the requested
+			// directory, just as if the user had supplied a trailing slash.
+			if target != "" && remote != "" && !filter.GetConfig(ctx).InActive() {
+				f = cmd.NewFsDir([]string{target})
+				remote = ""
+			}
 			if recursive {
 				fs.Debugf(f, "Touching recursively files in directory %q", remote)
 				return operations.TouchDir(ctx, f, remote, t, true)
