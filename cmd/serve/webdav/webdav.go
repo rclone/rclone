@@ -472,6 +472,9 @@ func (w *WebDAV) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	// Add URL Prefix back to path since webdavhandler needs to
 	// return absolute references.
 	r.URL.Path = w.opt.HTTP.BaseURL + r.URL.Path
+	if r.Method == "PROPFIND" {
+		r = r.WithContext(withListedNodes(r.Context()))
+	}
 	wrw := &webdavRW{ResponseWriter: rw}
 	w.handler(r).ServeHTTP(wrw, r)
 
@@ -604,6 +607,15 @@ func (w *WebDAV) Mkdir(ctx context.Context, name string, perm os.FileMode) (err 
 // OpenFile opens a file or a directory
 func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.FileMode) (file webdav.File, err error) {
 	// defer log.Trace(name, "flags=%v, perm=%v", flags, perm)("err = %v", &err)
+	if flags == os.O_RDONLY {
+		if node := listedNodesFrom(ctx).get(name); node != nil {
+			f, err := node.Open(flags)
+			if err != nil {
+				return nil, err
+			}
+			return Handle{Handle: f, w: w, ctx: ctx, name: name}, nil
+		}
+	}
 	VFS, err := w.getVFS(ctx)
 	if err != nil {
 		return nil, err
@@ -612,7 +624,7 @@ func (w *WebDAV) OpenFile(ctx context.Context, name string, flags int, perm os.F
 	if err != nil {
 		return nil, err
 	}
-	return Handle{Handle: f, w: w, ctx: ctx}, nil
+	return Handle{Handle: f, w: w, ctx: ctx, name: name}, nil
 }
 
 // RemoveAll removes a file or a directory and its contents
@@ -646,6 +658,9 @@ func (w *WebDAV) Rename(ctx context.Context, oldName, newName string) (err error
 // Stat returns info about the file or directory
 func (w *WebDAV) Stat(ctx context.Context, name string) (fi os.FileInfo, err error) {
 	// defer log.Trace(name, "")("fi=%+v, err = %v", &fi, &err)
+	if node := listedNodesFrom(ctx).get(name); node != nil {
+		return FileInfo{FileInfo: node, w: w}, nil
+	}
 	VFS, err := w.getVFS(ctx)
 	if err != nil {
 		return nil, err
@@ -660,8 +675,61 @@ func (w *WebDAV) Stat(ctx context.Context, name string) (fi os.FileInfo, err err
 // Handle represents an open file
 type Handle struct {
 	vfs.Handle
-	w   *WebDAV
-	ctx context.Context
+	w    *WebDAV
+	ctx  context.Context
+	name string // path the handle was opened with
+}
+
+// listedNodes holds the directory entries read so far by one PROPFIND.
+//
+// x/net/webdav lists a directory and then looks up each child again, and
+// with --dir-cache-time 0 every lookup lists the backend again. The entries
+// are kept for the one request only, so a later request still lists the
+// backend.
+type listedNodes struct {
+	mu    sync.Mutex
+	nodes map[string]vfs.Node
+}
+
+// maxListedNodes limits how many entries one request keeps. Beyond it
+// children are looked up as usual.
+const maxListedNodes = 100000
+
+type listedNodesKey struct{}
+
+func withListedNodes(ctx context.Context) context.Context {
+	return context.WithValue(ctx, listedNodesKey{}, &listedNodes{nodes: make(map[string]vfs.Node)})
+}
+
+// listedNodesFrom returns the entries kept for the request, or nil
+func listedNodesFrom(ctx context.Context) *listedNodes {
+	l, _ := ctx.Value(listedNodesKey{}).(*listedNodes)
+	return l
+}
+
+// listedNodeKey makes paths with and without a trailing slash equal
+func listedNodeKey(name string) string {
+	return strings.Trim(path.Clean("/"+name), "/")
+}
+
+func (l *listedNodes) put(name string, node vfs.Node) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.nodes) < maxListedNodes {
+		l.nodes[listedNodeKey(name)] = node
+	}
+}
+
+func (l *listedNodes) get(name string) vfs.Node {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.nodes[listedNodeKey(name)]
 }
 
 // Readdir reads directory entries from the handle
@@ -671,7 +739,11 @@ func (h Handle) Readdir(count int) (fis []os.FileInfo, err error) {
 		return nil, err
 	}
 	// Wrap each FileInfo
+	listed := listedNodesFrom(h.ctx)
 	for i := range fis {
+		if node, ok := fis[i].(vfs.Node); ok {
+			listed.put(path.Join(h.name, node.Name()), node)
+		}
 		fis[i] = FileInfo{FileInfo: fis[i], w: h.w}
 	}
 	return fis, nil
