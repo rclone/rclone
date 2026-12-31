@@ -616,3 +616,94 @@ func TestNextcloudPublicShareHeader(t *testing.T) {
 		})
 	}
 }
+
+// TestFailedUpdateKeepsUnchangedFile checks that a failed upload over
+// an existing file only removes it if the server changed it.
+func TestFailedUpdateKeepsUnchangedFile(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		newFile     bool
+		partial     bool
+		wantRemoved bool
+	}{
+		{name: "upload refused", wantRemoved: false},
+		{name: "upload partly written", partial: true, wantRemoved: true},
+		{name: "new file upload refused", newFile: true, wantRemoved: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var (
+				mu       sync.Mutex
+				content  = []byte("old version")
+				modified = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+				exists   = !test.newFile
+				deletes  int
+			)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == "PROPFIND" && r.URL.Path == "/":
+					w.WriteHeader(http.StatusMultiStatus)
+					_, _ = io.WriteString(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`)
+				case r.Method == "PROPFIND" && r.URL.Path == "/file.txt":
+					if !exists {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					w.WriteHeader(http.StatusMultiStatus)
+					_, _ = fmt.Fprintf(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/file.txt</d:href><d:propstat><d:prop><d:getcontentlength>%d</d:getcontentlength><d:getlastmodified>%s</d:getlastmodified><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`, len(content), modified.Format(http.TimeFormat))
+				case r.Method == http.MethodPut && r.URL.Path == "/file.txt":
+					if test.partial {
+						buf := make([]byte, 3)
+						_, _ = io.ReadFull(r.Body, buf)
+						content = buf
+						modified = modified.Add(time.Hour)
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+				case r.Method == "DELETE" && r.URL.Path == "/file.txt":
+					deletes++
+					exists = false
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == "MKCOL":
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer ts.Close()
+
+			configfile.Install()
+			ctx := context.Background()
+			f, err := webdav.NewFs(ctx, remoteName, "", configmap.Simple{
+				"type": "webdav",
+				"url":  ts.URL,
+			})
+			require.NoError(t, err)
+
+			body := []byte("new version of the file")
+			src := object.NewStaticObjectInfo("file.txt", time.Now(), int64(len(body)), true, nil, f)
+			if test.newFile {
+				_, err = f.Put(ctx, bytes.NewReader(body), src)
+			} else {
+				var o fs.Object
+				o, err = f.NewObject(ctx, "file.txt")
+				require.NoError(t, err)
+				err = o.Update(ctx, bytes.NewReader(body), src)
+			}
+			require.Error(t, err)
+
+			mu.Lock()
+			defer mu.Unlock()
+			if test.wantRemoved {
+				assert.Equal(t, 1, deletes, "failed upload should be removed")
+			} else {
+				assert.Equal(t, 0, deletes, "unchanged file should not be removed")
+				assert.True(t, exists)
+				assert.Equal(t, "old version", string(content))
+			}
+		})
+	}
+}
