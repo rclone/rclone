@@ -59,3 +59,14 @@ func TestStartWrappedLoop(t *testing.T) {
 	finish()
 	assert.NoFileExists(t, stopped)
 }
+
+func TestStartDoesNotInvokePOSIXFixtureOnWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("native Windows does not run POSIX test helpers")
+	}
+
+	finish, err := Start("TestFTPRclone:")
+	require.NoError(t, err)
+	require.NotNil(t, finish)
+	finish()
+}

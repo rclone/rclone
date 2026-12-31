@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -170,6 +171,9 @@ const maxWrapDepth = 10
 // its "remote" config value), such as chunker or crypt, the server
 // for the wrapped remote is started instead.
 //
+// Bundled fixture startup requires POSIX. Tests on Windows can use
+// preconfigured remotes.
+//
 // This must be stopped by calling the function returned when finished.
 func Start(remote string) (fn func(), err error) {
 	return startRemote(remote, 0)
@@ -185,8 +189,8 @@ func startRemote(remote string, depth int) (fn func(), err error) {
 		return nil, err
 	}
 	name := parsed.ConfigString
-	// don't start the local backend
-	if name == "" {
+	// Bundled test servers use POSIX shell scripts.
+	if name == "" || runtime.GOOS == "windows" {
 		return stopNothing, nil
 	}
 
