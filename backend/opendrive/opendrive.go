@@ -29,11 +29,13 @@ import (
 )
 
 const (
-	defaultEndpoint = "https://dev.opendrive.com/api/v1"
-	minSleep        = 10 * time.Millisecond
-	maxSleep        = 5 * time.Minute
-	decayConstant   = 1 // bigger for slower decay, exponential
+	minSleep      = 10 * time.Millisecond
+	maxSleep      = 5 * time.Minute
+	decayConstant = 1 // bigger for slower decay, exponential
 )
+
+// endpoint is a variable so the unit tests can replace it
+var endpoint = "https://dev.opendrive.com/api/v1"
 
 // Register with Fs
 func init() {
@@ -213,7 +215,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	f.dirCache = dircache.New(root, "0", f)
 
 	// set the rootURL for the REST client
-	f.srv.SetRoot(defaultEndpoint)
+	f.srv.SetRoot(endpoint)
 
 	// get sessionID
 	var resp *http.Response
@@ -332,8 +334,8 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 	if err != nil {
 		return err
 	}
-	if check && len(item.Files) != 0 {
-		return errors.New("folder not empty")
+	if check && len(item.Files)+len(item.Folders) != 0 {
+		return fs.ErrorDirectoryNotEmpty
 	}
 	err = f.deleteObject(ctx, rootID)
 	if err != nil {
