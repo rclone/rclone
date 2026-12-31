@@ -3,6 +3,7 @@ package vfscache
 // FIXME need to test async writeback here
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -419,6 +420,14 @@ func TestItemReloadCacheStale(t *testing.T) {
 	// Test cache file present
 	_, err = os.Stat(item.c.toOSPath(item.name))
 	require.NoError(t, err)
+
+	// Opening while already open with a newer remote must keep the active cache file
+	_, objStale, _ := newFileLength(t, r, c, "existing", 120)
+	fp := item.info.Fingerprint
+	require.NoError(t, item.Open(objStale))
+	require.NoError(t, item.Close(nil))
+	assert.Equal(t, fp, item.info.Fingerprint)
+	require.FileExists(t, item.c.toOSPath(item.name))
 
 	require.NoError(t, item.Close(nil))
 
@@ -868,4 +877,50 @@ func TestItemHandleCachingStaleReopenReadsRemote(t *testing.T) {
 	n, err = item.ReadAt(buf, 0)
 	require.NoError(t, err)
 	assert.Equal(t, contents, string(buf[:n]))
+}
+
+// TestItemWriteAtConcurrent verifies WriteAt against concurrent Open/Close, ReadAt, and GetSize.
+func TestItemWriteAtConcurrent(t *testing.T) {
+	const blockSize = 1024 * 1024
+	r, c := newItemTestCache(t)
+	_, obj, item := newFileLength(t, r, c, "concurrent", 2*blockSize)
+	require.NoError(t, item.Open(obj))
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan struct{}, 2)
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	wg.Go(func() {
+		ready <- struct{}{}
+		for ctx.Err() == nil {
+			_, err := item.GetSize()
+			if !assert.NoError(t, err) || !assert.NoError(t, item.Open(obj)) || !assert.NoError(t, item.Close(nil)) {
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		ready <- struct{}{}
+		buf := make([]byte, 64*1024)
+		for i := 0; ctx.Err() == nil; i++ {
+			if _, err := item.ReadAt(buf, int64(i%4)*blockSize); err != io.EOF && !assert.NoError(t, err) {
+				return
+			}
+		}
+	})
+	<-ready
+	<-ready
+
+	chunk := bytes.Repeat([]byte{0xa5}, blockSize)
+	want := make([]byte, 14*blockSize)
+	for _, blk := range []int64{0, 1, 3, 5, 7, 9, 11, 13} {
+		n, err := item.WriteAt(chunk, blk*blockSize)
+		require.NoError(t, err)
+		require.Equal(t, blockSize, n)
+		copy(want[blk*blockSize:], chunk)
+	}
+	cancel()
+	wg.Wait()
+	assert.True(t, item.HasRange(ranges.Range{Pos: 0, Size: int64(len(want))}))
+	require.NoError(t, item.Close(nil))
+	checkObject(t, r, "concurrent", string(want))
 }

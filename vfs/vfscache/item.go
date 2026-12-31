@@ -48,8 +48,8 @@ import (
 // from ENOSPC errors. The reset operation removes the cache file and
 // closes/reopens the downloaders.  Although most parts of reset and
 // other item operations are done with the item mutex held, the mutex
-// is released during fd.WriteAt and downloaders calls. We use preAccess
-// and postAccess calls to serialize reset and other item operations.
+// is released during downloaders calls. We use preAccess and
+// postAccess calls to serialize reset and other item operations.
 
 // Item is stored in the item map
 //
@@ -433,13 +433,20 @@ func (item *Item) Exists() bool {
 func (item *Item) _dirty() {
 	item.info.ModTime = time.Now()
 	item.info.ATime = item.info.ModTime
+	wasDirty := item.info.Dirty
+	// Mark dirty before unlocking for writeback cancellation so concurrent
+	// readers or opens don't treat the modified item as clean, and restore
+	// Dirty if an in-flight upload cleared it while item.mu was unlocked.
+	item.info.Dirty = true
 	if !item.modified {
 		item.modified = true
-		item.mu.Unlock()
-		item.c.writeback.Remove(item.writeBackID)
-		item.mu.Lock()
+		if id := item.writeBackID; id != 0 {
+			item.mu.Unlock()
+			item.c.writeback.Remove(id)
+			item.mu.Lock()
+		}
 	}
-	if !item.info.Dirty {
+	if !wasDirty || !item.info.Dirty {
 		item.info.Dirty = true
 		err := item._save()
 		if err != nil {
@@ -535,6 +542,11 @@ func (item *Item) open(o fs.Object) (err error) {
 	}
 
 	item.info.ATime = time.Now()
+
+	if item.opens > 0 {
+		item.opens++
+		return nil
+	}
 
 	osPath, err := item.c.createItemDir(item.name) // No locking in Cache
 	if err != nil {
@@ -1432,34 +1444,33 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 	item.preAccess()
 	defer item.postAccess()
 	item.mu.Lock()
+	defer item.mu.Unlock()
 	if item.fd == nil {
-		item.mu.Unlock()
 		return 0, errors.New("vfs cache item WriteAt: internal error: didn't Open file")
 	}
-	item.mu.Unlock()
-	// Do the writing with Item.mu unlocked
+	// Hold item.mu across the write and metadata updates so concurrent
+	// operations see a consistent file size and range map.
 	n, err = item.fd.WriteAt(b, off)
 	if err == nil && n != len(b) {
 		err = fmt.Errorf("short write: tried to write %d but only %d written", len(b), n)
 	}
-	item.mu.Lock()
+	dirty := n > 0
 	item._written(off, int64(n))
-	if n > 0 {
-		item._dirty()
-	}
 	end := off + int64(n)
 	// Writing off the end of the file so need to make some
 	// zeroes.  we do this by showing that we have written to the
 	// new parts of the file.
 	if off > item.info.Size {
 		item._written(item.info.Size, off-item.info.Size)
-		item._dirty()
+		dirty = true
 	}
 	// Update size
 	if end > item.info.Size {
 		item.info.Size = end
 	}
-	item.mu.Unlock()
+	if dirty {
+		item._dirty()
+	}
 	return n, err
 }
 
