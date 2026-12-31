@@ -349,6 +349,28 @@ func TestCacheRename(t *testing.T) {
 	assert.Nil(t, value)
 
 	assert.Equal(t, 1, c.Entries())
+
+	// Rename to the same key leaves the entry in the cache
+	sameKeyCache := New()
+	finalized := 0
+	sameKeyCache.SetFinalizer(func(any) {
+		finalized++
+	})
+	sameKeyCache.Put("k", "value")
+
+	value, found = sameKeyCache.Rename("k", "k")
+	assert.Equal(t, true, found)
+	assert.Equal(t, "value", value)
+	assert.Equal(t, 1, sameKeyCache.Entries())
+	value, found = sameKeyCache.GetMaybe("k")
+	assert.Equal(t, true, found)
+	assert.Equal(t, "value", value)
+	assert.Equal(t, 0, finalized)
+
+	// Renaming a missing key to itself keeps the missing-key semantics
+	value, found = sameKeyCache.Rename("missing", "missing")
+	assert.Equal(t, false, found)
+	assert.Nil(t, value)
 }
 
 func TestCacheFinalize(t *testing.T) {
