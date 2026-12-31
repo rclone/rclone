@@ -943,6 +943,22 @@ func (s *syncCopyMove) DstOnly(dst fs.DirEntry) (recurse bool) {
 			panic(fmt.Sprintf("unexpected delete mode %d", s.deleteMode))
 		}
 	case fs.Directory:
+		// A directory holding an exclude file is removed from the source
+		// listing by --exclude-if-present, so it looks like it only exists
+		// in the destination. Leave it alone rather than deleting it.
+		// See https://github.com/rclone/rclone/issues/4523
+		if !s.fi.Opt.DeleteExcluded {
+			excluded, err := s.fi.DirContainsExcludeFile(s.ctx, s.fsrc, x.Remote())
+			if err != nil {
+				// Don't delete if we can't tell whether the directory was excluded
+				s.processError(err)
+				return false
+			}
+			if excluded {
+				fs.DebugfCtx(s.ctx, x, "Excluded by --exclude-if-present - not deleting")
+				return false
+			}
+		}
 		// Do the same thing to the entire contents of the directory
 		// Record directory as it is potentially empty and needs deleting
 		if s.fdst.Features().CanHaveEmptyDirectories {
