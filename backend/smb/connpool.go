@@ -210,19 +210,20 @@ func (f *Fs) getConnection(ctx context.Context, share string) (c *conn, err erro
 	return c, err
 }
 
-// Return a SMB connection to the pool
+// Return a SMB connection to the pool. It returns true if the connection was
+// discarded.
 //
 // It nils the pointed to connection out so it can't be reused
 //
 // if err is not nil then it checks the connection is alive using an
 // ECHO request
-func (f *Fs) putConnection(pc **conn, err error) {
+func (f *Fs) putConnection(pc **conn, err error) (discarded bool) {
 	if pc == nil {
-		return
+		return false
 	}
 	c := *pc
 	if c == nil {
-		return
+		return false
 	}
 	*pc = nil
 	if err != nil {
@@ -233,7 +234,7 @@ func (f *Fs) putConnection(pc **conn, err error) {
 			if echoErr != nil {
 				fs.Debugf(f, "Connection failed, closing: %v", echoErr)
 				_ = c.close()
-				return
+				return true
 			}
 			fs.Debugf(f, "Connection OK after error: %v", err)
 		}
@@ -245,6 +246,7 @@ func (f *Fs) putConnection(pc **conn, err error) {
 		f.drain.Reset(time.Duration(f.opt.IdleTimeout)) // nudge on the pool emptying timer
 	}
 	f.pool.mu.Unlock()
+	return false
 }
 
 // Drain the pool of any connections
