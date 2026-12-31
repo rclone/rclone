@@ -211,6 +211,28 @@ func TestCheckDownload(t *testing.T) {
 	testCheck(t, operations.CheckDownload)
 }
 
+func TestCheckDownloadErrorCount(t *testing.T) {
+	ctx := accounting.WithStatsGroup(t.Context(), t.Name())
+	stats := accounting.Stats(ctx)
+	defer stats.ResetCounters()
+
+	src, err := mockfs.NewFs(ctx, "src", "", nil)
+	require.NoError(t, err)
+	dst, err := mockfs.NewFs(ctx, "dst", "", nil)
+	require.NoError(t, err)
+	src.(*mockfs.Fs).AddObject(mockobject.New("file").WithContent(nil, mockobject.SeekModeNone))
+	// A mock object without content fails on Open.
+	dst.(*mockfs.Fs).AddObject(mockobject.New("file"))
+
+	var combined bytes.Buffer
+	err = operations.CheckDownload(ctx, &operations.CheckOpt{
+		Fsrc: src, Fdst: dst, Combined: &combined,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "! file\n", combined.String())
+	assert.Equal(t, int64(1), stats.GetErrors())
+}
+
 func TestCheckSizeOnly(t *testing.T) {
 	ctx := context.Background()
 	ci := fs.GetConfig(ctx)
