@@ -135,6 +135,11 @@ var ConfigOptionsInfo = Options{{
 	Help:    "Connect timeout",
 	Groups:  "Networking",
 }, {
+	Name:    "mptcp",
+	Default: false,
+	Help:    "Use Multipath TCP on Linux with fallback to TCP",
+	Groups:  "Networking",
+}, {
 	Name:    "timeout",
 	Default: 5 * 60 * time.Second,
 	Help:    "IO idle timeout",
@@ -640,6 +645,7 @@ type ConfigInfo struct {
 	Transfers                  int               `config:"transfers"`
 	ConnectTimeout             Duration          `config:"contimeout"` // Connect timeout
 	Timeout                    Duration          `config:"timeout"`    // Data channel timeout
+	MPTCP                      bool              `config:"mptcp"`
 	ExpectContinueTimeout      Duration          `config:"expect_continue_timeout"`
 	Dump                       DumpFlags         `config:"dump"`
 	InsecureSkipVerify         bool              `config:"no_check_certificate"` // Skip server certificate verification

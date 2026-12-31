@@ -22,7 +22,7 @@ type Dialer struct {
 }
 
 // NewDialer creates a Dialer structure with Timeout, Keepalive,
-// LocalAddr and DSCP set from rclone flags.
+// LocalAddr, DSCP and Multipath TCP set from rclone flags.
 func NewDialer(ctx context.Context) *Dialer {
 	ci := fs.GetConfig(ctx)
 	dialer := &Dialer{
@@ -33,6 +33,7 @@ func NewDialer(ctx context.Context) *Dialer {
 		timeout: time.Duration(ci.Timeout),
 		tclass:  int(ci.TrafficClass),
 	}
+	dialer.SetMultipathTCP(ci.MPTCP)
 	if ci.BindAddr != nil {
 		dialer.Dialer.LocalAddr = &net.TCPAddr{IP: ci.BindAddr}
 	}
