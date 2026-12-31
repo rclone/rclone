@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -752,6 +753,42 @@ func TestDirFileOpen(t *testing.T) {
 	fi, err = vfs.Stat("dir/sub/file2")
 	require.NoError(t, err)
 	assert.Equal(t, int64(12), fi.Size())
+}
+
+// Check cacheCleanup doesn't run in a loop with --dir-cache-time 0 while
+// the directory has virtual entries
+func TestDirCacheCleanupZeroDirCacheTime(t *testing.T) {
+	opt := vfscommon.Opt
+	opt.DirCacheTime = 0
+	_, vfs := newTestVFSOpt(t, &opt)
+
+	root, err := vfs.Root()
+	require.NoError(t, err)
+	dir, err := root.Mkdir("dir")
+	require.NoError(t, err)
+
+	// A file being written stays virtual
+	fd, err := vfs.Create("dir/file")
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, fd.Close())
+	}()
+	_, err = fd.Write([]byte("hello"))
+	require.NoError(t, err)
+	require.True(t, dir.hasVirtual())
+
+	var runs atomic.Int32
+	dir.mu.Lock()
+	dir.cleanupTimer.Stop()
+	dir.cleanupTimer = time.AfterFunc(0, func() {
+		runs.Add(1)
+		dir.cacheCleanup()
+	})
+	dir.mu.Unlock()
+
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, int32(1), runs.Load())
+	assert.True(t, dir.hasVirtual())
 }
 
 func TestDirEntryModTimeInvalidation(t *testing.T) {

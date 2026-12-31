@@ -241,7 +241,9 @@ func (d *Dir) ForgetAll() (hasVirtual bool) {
 		d.read = time.Time{}
 		d.items = make(map[string]Node)
 		d.cleanupTimer.Stop()
-	} else {
+	} else if d.vfs.Opt.DirCacheTime > 0 {
+		// Try again later. With --dir-cache-time 0 the timer would
+		// fire straight away and cacheCleanup would run in a loop.
 		d.cleanupTimer.Reset(time.Duration(d.vfs.Opt.DirCacheTime * 2))
 	}
 
