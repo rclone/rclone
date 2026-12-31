@@ -37,8 +37,8 @@ type Driver struct {
 	vfsOpt    vfscommon.Options
 	mu        sync.Mutex
 	exitOnce  sync.Once
-	hupChan   chan os.Signal
-	monChan   chan bool // exit if true for exit, refresh if false
+	monChan   chan struct{} // tells the monitor to refresh its channels
+	doneChan  chan struct{} // closed to stop the monitor
 }
 
 // NewDriver makes a new docker driver
@@ -69,8 +69,8 @@ func NewDriver(ctx context.Context, root string, mntOpt *mountlib.Options, vfsOp
 
 	// start mount monitoring - must be before restoreState since
 	// restoring mounts sends on monChan
-	drv.hupChan = make(chan os.Signal, 1)
-	drv.monChan = make(chan bool, 1)
+	drv.monChan = make(chan struct{}, 1)
+	drv.doneChan = make(chan struct{})
 	go drv.monitor()
 
 	// restore from saved state
@@ -103,7 +103,11 @@ func (drv *Driver) Exit() {
 		_, err := daemon.SdNotify(false, daemon.SdNotifyStopping)
 		return err
 	}())
-	drv.monChan <- true // ask monitor to exit
+	select {
+	case <-drv.doneChan:
+	default:
+		close(drv.doneChan) // ask monitor to exit
+	}
 	for _, vol := range drv.volumes {
 		reportErr(vol.unmountAll())
 		vol.Mounts = []string{} // never persist mounts at exit
@@ -120,11 +124,11 @@ func (drv *Driver) monitor() {
 			Dir:  reflect.SelectRecv,
 			Chan: reflect.ValueOf(drv.monChan),
 		}
-		hupChan := reflect.SelectCase{
+		doneChan := reflect.SelectCase{
 			Dir:  reflect.SelectRecv,
-			Chan: reflect.ValueOf(drv.monChan),
+			Chan: reflect.ValueOf(drv.doneChan),
 		}
-		sources := []reflect.SelectCase{monChan, hupChan}
+		sources := []reflect.SelectCase{monChan, doneChan}
 		volumes := []*Volume{nil, nil}
 
 		drv.mu.Lock()
@@ -144,13 +148,10 @@ func (drv *Driver) monitor() {
 		idx, val, _ := reflect.Select(sources)
 		switch idx {
 		case 0:
-			if val.Bool() {
-				fs.Debugf(nil, "Monitoring stopped")
-				return
-			}
+			// a volume was mounted or unmounted
 		case 1:
-			// user sent SIGHUP to clear the cache
-			drv.clearCache()
+			fs.Debugf(nil, "Monitoring stopped")
+			return
 		default:
 			vol := volumes[idx]
 			if err := val.Interface(); err != nil {
@@ -165,14 +166,14 @@ func (drv *Driver) monitor() {
 	}
 }
 
-// clearCache will clear cache of all volumes
-func (drv *Driver) clearCache() {
-	fs.Debugf(nil, "Clear all caches")
-	drv.mu.Lock()
-	defer drv.mu.Unlock()
-
-	for _, vol := range drv.volumes {
-		reportErr(vol.clearCache())
+// notifyMonitor asks the mount monitor to refresh the channels it watches.
+//
+// It never blocks: callers hold drv.mu, which the monitor needs before it
+// can receive, and a notification which is already pending does the job.
+func (drv *Driver) notifyMonitor() {
+	select {
+	case drv.monChan <- struct{}{}:
+	default:
 	}
 }
 
