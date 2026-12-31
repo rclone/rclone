@@ -4,6 +4,7 @@ package compress
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
@@ -300,4 +302,189 @@ func TestNewFsRCRefusesWrappedExec(t *testing.T) {
 	_, err := fs.NewFs(ctx, `:compress,remote=":sftp,host=127.0.0.1,ssh=false:":`)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "runs a program")
+}
+
+type errorAfterReader struct {
+	data []byte
+	err  error
+}
+
+func (r *errorAfterReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func readRemoteObject(ctx context.Context, t *testing.T, f fs.Fs, remote string) []byte {
+	t.Helper()
+	o, err := f.NewObject(ctx, remote)
+	require.NoError(t, err)
+	rc, err := o.Open(ctx)
+	require.NoError(t, err)
+	data, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	return data
+}
+
+func TestFailedDataOverwritePreservesObject(t *testing.T) {
+	ctx := context.Background()
+	f, err := newTestCompressFs(t, "failed-uncompressed-overwrite", "gzip", "")
+	require.NoError(t, err)
+	original := []byte("pre-existing uncompressed data")
+	src := object.NewStaticObjectInfo("file.txt", time.Now(), int64(len(original)), true, nil, f.Fs)
+	dataName := makeDataName(src.Remote(), src.Size(), Uncompressed)
+	old, err := f.Fs.Put(ctx, bytes.NewReader(original), object.NewStaticObjectInfo(dataName, src.ModTime(ctx), int64(len(original)), true, nil, f.Fs))
+	require.NoError(t, err)
+	putErr := errors.New("simulated upload failure")
+	putData := func(context.Context, io.Reader, fs.ObjectInfo, ...fs.OpenOption) (fs.Object, error) {
+		return old, putErr
+	}
+
+	_, err = f.putWithCustomFunctions(ctx, bytes.NewReader([]byte("replacement")), src, nil, putData, f.Fs.Put, false, "text/plain")
+	require.ErrorIs(t, err, putErr)
+	assert.Equal(t, original, readRemoteObject(ctx, t, f.Fs, dataName))
+}
+
+func TestFailedCompressedReadPreservesObject(t *testing.T) {
+	ctx := context.Background()
+	content := bytes.Repeat([]byte("compressible existing content "), 100)
+	readErr := errors.New("simulated source read failure")
+	for _, mode := range []string{"gzip", "zstd"} {
+		t.Run(mode, func(t *testing.T) {
+			f, err := newTestCompressFs(t, "failed-compressed-overwrite-"+mode, mode, "")
+			require.NoError(t, err)
+			saved := putAndRead(t, f, content)
+			dataName := saved.Object.Remote()
+			original := readRemoteObject(ctx, t, f.Fs, dataName)
+			src := object.NewStaticObjectInfo("file.txt", time.Now(), int64(len(content)), true, nil, f.Fs)
+
+			_, err = f.putWithCustomFunctions(ctx, &errorAfterReader{data: append([]byte(nil), content...), err: readErr}, src, nil, f.Fs.Put, f.Fs.Put, true, "text/plain")
+			require.ErrorIs(t, err, readErr)
+			assert.Equal(t, original, readRemoteObject(ctx, t, f.Fs, dataName))
+		})
+	}
+}
+
+func TestFailedMetadataOverwritePreservesObject(t *testing.T) {
+	ctx := context.Background()
+	f, err := newTestCompressFs(t, "failed-metadata-overwrite", "gzip", "")
+	require.NoError(t, err)
+	metadataName := makeMetadataName("file.txt")
+	original := []byte(`{"existing":true}`)
+	old, err := f.Fs.Put(ctx, bytes.NewReader(original), object.NewStaticObjectInfo(metadataName, time.Now(), int64(len(original)), true, nil, f.Fs))
+	require.NoError(t, err)
+	putErr := errors.New("simulated metadata upload failure")
+	putMeta := func(context.Context, io.Reader, fs.ObjectInfo, ...fs.OpenOption) (fs.Object, error) {
+		return old, putErr
+	}
+
+	_, err = f.putMetadata(ctx, &ObjectMetadata{Mode: Uncompressed, Size: 1}, object.NewStaticObjectInfo("file.txt", time.Now(), 1, true, nil, f.Fs), nil, putMeta)
+	require.ErrorIs(t, err, putErr)
+	assert.Equal(t, original, readRemoteObject(ctx, t, f.Fs, metadataName))
+}
+
+func TestFailedMetadataUploadRemovesReplacedData(t *testing.T) {
+	ctx := context.Background()
+	f, err := newTestCompressFs(t, "failed-metadata-removes-data", "gzip", "")
+	require.NoError(t, err)
+	original := []byte("old uncompressed data")
+	replacement := []byte("new uncompressed data")
+	src := object.NewStaticObjectInfo("file.txt", time.Now(), int64(len(original)), true, nil, f.Fs)
+	dataName := makeDataName(src.Remote(), src.Size(), Uncompressed)
+	_, err = f.Fs.Put(ctx, bytes.NewReader(original), object.NewStaticObjectInfo(dataName, src.ModTime(ctx), int64(len(original)), true, nil, f.Fs))
+	require.NoError(t, err)
+	metadataName := makeMetadataName(src.Remote())
+	oldMetadata := []byte(`{"old":true}`)
+	oldMetaObject, err := f.Fs.Put(ctx, bytes.NewReader(oldMetadata), object.NewStaticObjectInfo(metadataName, src.ModTime(ctx), int64(len(oldMetadata)), true, nil, f.Fs))
+	require.NoError(t, err)
+	putErr := errors.New("simulated metadata upload failure")
+	putMeta := func(context.Context, io.Reader, fs.ObjectInfo, ...fs.OpenOption) (fs.Object, error) {
+		return oldMetaObject, putErr
+	}
+
+	_, err = f.putWithCustomFunctions(ctx, bytes.NewReader(replacement), src, nil, f.Fs.Put, putMeta, false, "text/plain")
+	require.ErrorIs(t, err, putErr)
+	_, err = f.Fs.NewObject(ctx, dataName)
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	assert.Equal(t, oldMetadata, readRemoteObject(ctx, t, f.Fs, metadataName))
+}
+
+type hashMismatchObject struct {
+	fs.Object
+	removeCount *int
+}
+
+func (o *hashMismatchObject) Hash(context.Context, hash.Type) (string, error) {
+	return "00000000000000000000000000000000", nil
+}
+
+func (o *hashMismatchObject) Remove(ctx context.Context) error {
+	(*o.removeCount)++
+	return o.Object.Remove(ctx)
+}
+
+func TestHashMismatchRemovesReplacedObject(t *testing.T) {
+	ctx := context.Background()
+	f, err := newTestCompressFs(t, "hash-mismatch-removes-replaced", "gzip", "")
+	require.NoError(t, err)
+	content := []byte("replacement data with matching size")
+	src := object.NewStaticObjectInfo("file.txt", time.Now(), int64(len(content)), true, nil, f.Fs)
+	dataName := makeDataName(src.Remote(), src.Size(), Uncompressed)
+	_, err = f.Fs.Put(ctx, bytes.NewReader([]byte("old content with matching size")), object.NewStaticObjectInfo(dataName, src.ModTime(ctx), int64(len(content)), true, nil, f.Fs))
+	require.NoError(t, err)
+	removeCount := 0
+	putData := func(ctx context.Context, in io.Reader, info fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+		o, err := f.Fs.Put(ctx, in, info, options...)
+		if err != nil {
+			return o, err
+		}
+		return &hashMismatchObject{Object: o, removeCount: &removeCount}, nil
+	}
+
+	_, err = f.putWithCustomFunctions(ctx, bytes.NewReader(content), src, nil, putData, f.Fs.Put, false, "text/plain")
+	require.ErrorContains(t, err, "compressed hashes differ")
+	assert.Equal(t, 1, removeCount)
+	_, err = f.Fs.NewObject(ctx, dataName)
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+}
+
+func TestSizeMismatchRemovesReplacedObject(t *testing.T) {
+	ctx := context.Background()
+	f, err := newTestCompressFs(t, "size-mismatch-removes-replaced", "gzip", "")
+	require.NoError(t, err)
+	original := []byte("original content with declared size")
+	src := object.NewStaticObjectInfo("file.txt", time.Now(), int64(len(original)), true, nil, f.Fs)
+	dataName := makeDataName(src.Remote(), src.Size(), Uncompressed)
+	_, err = f.Fs.Put(ctx, bytes.NewReader(original), object.NewStaticObjectInfo(dataName, src.ModTime(ctx), int64(len(original)), true, nil, f.Fs))
+	require.NoError(t, err)
+
+	_, err = f.putWithCustomFunctions(ctx, bytes.NewReader([]byte("short")), src, nil, f.Fs.Put, f.Fs.Put, false, "text/plain")
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	_, err = f.Fs.NewObject(ctx, dataName)
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+}
+
+func TestFreshFailedDataUploadCleanup(t *testing.T) {
+	ctx := context.Background()
+	f, err := newTestCompressFs(t, "fresh-failed-data-cleanup", "gzip", "")
+	require.NoError(t, err)
+	content := []byte("fresh uncompressed data")
+	src := object.NewStaticObjectInfo("file.txt", time.Now(), int64(len(content)), true, nil, f.Fs)
+	putErr := errors.New("simulated upload failure")
+	putData := func(ctx context.Context, in io.Reader, info fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+		o, err := f.Fs.Put(ctx, in, info, options...)
+		if err != nil {
+			return o, err
+		}
+		return o, putErr
+	}
+
+	_, err = f.putWithCustomFunctions(ctx, bytes.NewReader(content), src, nil, putData, f.Fs.Put, false, "text/plain")
+	require.ErrorIs(t, err, putErr)
+	_, err = f.Fs.NewObject(ctx, makeDataName(src.Remote(), src.Size(), Uncompressed))
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 }

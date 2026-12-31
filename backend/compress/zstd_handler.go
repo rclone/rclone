@@ -148,8 +148,14 @@ func (z *zstdModeHandler) putCompress(
 		if wErr := writer.Close(); wErr != nil && err == nil {
 			err = wErr
 		}
-		if cErr := pipeWriter.Close(); cErr != nil && err == nil {
-			err = cErr
+		var closeErr error
+		if err != nil {
+			closeErr = pipeWriter.CloseWithError(err)
+		} else {
+			closeErr = pipeWriter.Close()
+		}
+		if closeErr != nil && err == nil {
+			err = closeErr
 		}
 
 		resultsZstd <- compressionResult[SzstdMetadata]{err: err, meta: writer.GetMetadata()}
@@ -176,18 +182,12 @@ func (z *zstdModeHandler) putCompress(
 		// Close the pipe reader so the compression goroutine doesn't
 		// block writing to it.
 		_ = pipeReader.CloseWithError(err)
-		if o != nil {
-			_ = o.Remove(ctx)
-		}
-		return nil, nil, err
+		return o, nil, err
 	}
 
 	result := <-resultsZstd
 	if result.err != nil {
-		if o != nil {
-			_ = o.Remove(ctx)
-		}
-		return nil, nil, result.err
+		return o, nil, result.err
 	}
 
 	// Build metadata using uncompressed size for filename

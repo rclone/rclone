@@ -552,7 +552,7 @@ func (f *Fs) verifyObjectHash(ctx context.Context, o fs.Object, hasher *hash.Mul
 		return fmt.Errorf("failed to read destination hash: %w", err)
 	}
 	if srcHash != "" && dstHash != "" && srcHash != dstHash {
-		// remove object
+		// The upload succeeded, so any previous object at this name has already been replaced.
 		err = o.Remove(ctx)
 		if err != nil {
 			fs.Errorf(o, "Failed to remove corrupted object: %v", err)
@@ -560,6 +560,12 @@ func (f *Fs) verifyObjectHash(ctx context.Context, o fs.Object, hasher *hash.Mul
 		return fmt.Errorf("corrupted on transfer: %v compressed hashes differ src(%s) %q vs dst(%s) %q", ht, f.Fs, srcHash, o.Fs(), dstHash)
 	}
 	return nil
+}
+
+// objectMayExist reports whether an object exists or its absence is unknown.
+func (f *Fs) objectMayExist(ctx context.Context, remote string) bool {
+	_, err := f.Fs.NewObject(ctx, remote)
+	return !errors.Is(err, fs.ErrorObjectNotFound)
 }
 
 type putFn func(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error)
@@ -645,13 +651,7 @@ func (f *Fs) putUncompress(ctx context.Context, in io.Reader, src fs.ObjectInfo,
 	// Put the object
 	o, err := put(ctx, wrappedIn, f.wrapInfo(src, makeDataName(src.Remote(), src.Size(), Uncompressed), src.Size()), options...)
 	if err != nil {
-		if o != nil {
-			removeErr := o.Remove(ctx)
-			if removeErr != nil {
-				fs.Errorf(o, "Failed to remove partially transferred object: %v", err)
-			}
-		}
-		return nil, nil, err
+		return o, nil, err
 	}
 	// Check the hashes of the compressed data if we were comparing them
 	if ht != hash.None {
@@ -678,11 +678,12 @@ func (f *Fs) putMetadata(ctx context.Context, meta *ObjectMetadata, src fs.Objec
 		return nil, err
 	}
 	metaReader := bytes.NewReader(data)
+	metadataExisted := f.objectMayExist(ctx, makeMetadataName(src.Remote()))
 
 	// Put the data
 	mo, err = put(ctx, metaReader, f.wrapInfo(src, makeMetadataName(src.Remote()), int64(len(data))), options...)
 	if err != nil {
-		if mo != nil {
+		if mo != nil && !metadataExisted {
 			removeErr := mo.Remove(ctx)
 			if removeErr != nil {
 				fs.Errorf(mo, "Failed to remove partially transferred object: %v", err)
@@ -700,6 +701,12 @@ func (f *Fs) putMetadata(ctx context.Context, meta *ObjectMetadata, src fs.Objec
 // data is compressible this parameter will be ignored.
 func (f *Fs) putWithCustomFunctions(ctx context.Context, in io.Reader, src fs.ObjectInfo, options []fs.OpenOption,
 	putData putFn, putMeta putFn, compressible bool, mimeType string) (*Object, error) {
+	dataMode := Uncompressed
+	if compressible {
+		dataMode = f.mode
+	}
+	dataExisted := f.objectMayExist(ctx, makeDataName(src.Remote(), src.Size(), dataMode))
+
 	// Put file then metadata
 	var dataObject fs.Object
 	var meta *ObjectMetadata
@@ -710,6 +717,11 @@ func (f *Fs) putWithCustomFunctions(ctx context.Context, in io.Reader, src fs.Ob
 		dataObject, meta, err = f.putUncompress(ctx, in, src, putData, options, mimeType)
 	}
 	if err != nil {
+		if dataObject != nil && !dataExisted {
+			if removeErr := dataObject.Remove(ctx); removeErr != nil {
+				fs.Errorf(dataObject, "Failed to remove partially transferred object: %v", removeErr)
+			}
+		}
 		return nil, err
 	}
 
@@ -718,14 +730,14 @@ func (f *Fs) putWithCustomFunctions(ctx context.Context, in io.Reader, src fs.Ob
 	// original size so a mismatch makes the object unreadable.
 	if size := src.Size(); size >= 0 && meta.Size != size {
 		if removeErr := dataObject.Remove(ctx); removeErr != nil {
-			fs.Errorf(dataObject, "Failed to remove partially transferred object: %v", removeErr)
+			fs.Errorf(dataObject, "Failed to remove object after size mismatch: %v", removeErr)
 		}
 		return nil, fmt.Errorf("expected %d bytes in input, but got %d: %w", size, meta.Size, io.ErrUnexpectedEOF)
 	}
 
 	mo, err := f.putMetadata(ctx, meta, src, options, putMeta)
 
-	// meta data upload may fail. in this case we try to remove the original object
+	// The data upload replaced any previous object, so remove it if the metadata upload fails.
 	if err != nil {
 		removeError := dataObject.Remove(ctx)
 		if removeError != nil {
