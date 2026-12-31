@@ -6,10 +6,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -54,4 +56,64 @@ func TestResumableUploadRetry(t *testing.T) {
 	require.NotNil(t, info)
 	assert.Equal(t, "fake-id", info.Id)
 	assert.Equal(t, int32(2), attempts.Load(), "expected exactly one failed attempt and one retry")
+}
+
+// TestResumableUploadAccountsWhenSent checks that buffering does not account a chunk before it is sent.
+func TestResumableUploadAccountsWhenSent(t *testing.T) {
+	content := bytes.Repeat([]byte("resumable"), 512)
+	ctx := context.Background()
+	stats := accounting.NewStats(ctx)
+	tr := stats.NewTransferRemoteSize("remote", int64(len(content)), nil, nil)
+	in := tr.Account(ctx, io.NopCloser(bytes.NewReader(content)))
+	t.Cleanup(func() { tr.Done(ctx, nil) })
+
+	request := make(chan *http.Request, 1)
+	proceed := make(chan struct{})
+	client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		request <- req
+		<-proceed
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		assert.Equal(t, content, body)
+		return &http.Response{
+			StatusCode: http.StatusCreated,
+			Body:       io.NopCloser(strings.NewReader(`{"id":"fake-id"}`)),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	})}
+
+	f := &Fs{
+		pacer:  fs.NewPacer(ctx, pacer.NewGoogleDrive()),
+		client: client,
+	}
+	f.opt.ChunkSize = fs.SizeSuffix(len(content))
+	rx := &resumableUpload{
+		f:             f,
+		remote:        "remote",
+		URI:           "https://example.com/upload",
+		Media:         in,
+		MediaType:     "application/octet-stream",
+		ContentLength: int64(len(content)),
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := rx.Upload(ctx)
+		done <- err
+	}()
+
+	<-request
+	assert.Zero(t, tr.Snapshot().Bytes, "buffering a chunk must not account it before sending")
+	close(proceed)
+	require.NoError(t, <-done)
+	assert.Equal(t, int64(len(content)), tr.Snapshot().Bytes)
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
