@@ -24,6 +24,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/hash"
+	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
 	"github.com/rclone/rclone/lib/bucket"
@@ -988,4 +989,53 @@ func TestLoadProviderByListedName(t *testing.T) {
 	for name := range loadProviders() {
 		assert.NotNil(t, loadProvider(name), name)
 	}
+}
+
+func TestScalewaySSEKMSBucketKeyEnabled(t *testing.T) {
+	opt := &Options{}
+	setQuirks(opt, loadProvider("Scaleway"))
+	require.True(t, opt.BucketKeyEnabled.Valid)
+	assert.True(t, opt.BucketKeyEnabled.Value)
+
+	opt = &Options{}
+	setQuirks(opt, loadProvider("AWS"))
+	require.True(t, opt.BucketKeyEnabled.Valid)
+	assert.False(t, opt.BucketKeyEnabled.Value)
+
+	headers := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><ETag>"etag"</ETag><LastModified>2026-01-01T00:00:00.000Z</LastModified></CopyObjectResult>`)
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	remote := fmt.Sprintf(":s3,provider=Scaleway,endpoint='%s',region=us-east-1,access_key_id=key,secret_access_key=secret,force_path_style,no_check_bucket,server_side_encryption='aws:kms':bucket", server.URL)
+	s3fs, err := fs.NewFs(ctx, remote)
+	require.NoError(t, err)
+	f := s3fs.(*Fs)
+
+	src := object.NewStaticObjectInfo("src.txt", fstest.Time("2001-05-06T04:05:06Z"), 5, true, nil, nil)
+	o := &Object{fs: f, remote: "dst.txt"}
+	ui, err := o.prepareUpload(ctx, src, nil, false)
+	require.NoError(t, err)
+	require.NotNil(t, ui.req.BucketKeyEnabled)
+	assert.True(t, *ui.req.BucketKeyEnabled)
+
+	err = f.copy(ctx, &s3.CopyObjectInput{}, "bucket", "dst.txt", "bucket", "src.txt", &Object{fs: f, remote: "src.txt", bytes: 5})
+	require.NoError(t, err)
+	got := <-headers
+	assert.Equal(t, "true", got.Get("X-Amz-Server-Side-Encryption-Bucket-Key-Enabled"))
+
+	f.opt.BucketKeyEnabled = fs.Tristate{Valid: true, Value: false}
+	ui, err = o.prepareUpload(ctx, src, nil, false)
+	require.NoError(t, err)
+	assert.Nil(t, ui.req.BucketKeyEnabled)
+
+	f.opt.BucketKeyEnabled = fs.Tristate{Valid: true, Value: true}
+	f.opt.ServerSideEncryption = "AES256"
+	ui, err = o.prepareUpload(ctx, src, nil, false)
+	require.NoError(t, err)
+	assert.Nil(t, ui.req.BucketKeyEnabled)
 }

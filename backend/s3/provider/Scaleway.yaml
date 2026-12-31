@@ -27,4 +27,5 @@ storage_class:
     Available in all regions.
 bucket_acl: true
 quirks:
+  bucket_key_enabled: true
   max_upload_parts: 1000
