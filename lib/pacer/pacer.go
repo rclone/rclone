@@ -218,6 +218,9 @@ func (p *Pacer) endCall(retry bool, err error, limitConnections bool) {
 // configuration so adding a bit of extra slowdown here is not a
 // problem.
 func (p *Pacer) call(fn Paced, retries int) (err error) {
+	if retries < 1 {
+		retries = 1
+	}
 	var retry bool
 	limitConnections := false
 	if p.maxConnections > 0 && !caller.Present("(*Pacer).call") {
