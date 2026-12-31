@@ -2,6 +2,7 @@ package putio
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -245,15 +246,21 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		// fs.Debugf(o, "opening file: id=%d", o.file.ID)
 		resp, err = o.fs.httpClient.Do(req)
 		if err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			return shouldRetry(ctx, err)
 		}
 		if err := checkStatusCode(resp, 200, 206); err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			return shouldRetry(ctx, err)
 		}
 		return false, nil
 	})
-	if perr, ok := err.(*putio.ErrorResponse); ok && perr.Response.StatusCode >= 400 && perr.Response.StatusCode <= 499 {
-		_ = resp.Body.Close()
+	var scerr *statusCodeError
+	if errors.As(err, &scerr) && scerr.response.StatusCode >= 400 && scerr.response.StatusCode <= 499 && scerr.response.StatusCode != http.StatusTooManyRequests {
 		return nil, fserrors.NoRetryError(err)
 	}
 	if err != nil {
