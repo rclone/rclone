@@ -39,6 +39,7 @@ type Quirks struct {
 	CopyCutoff                  *int64 `yaml:"copy_cutoff,omitempty"`
 	MaxUploadParts              *int   `yaml:"max_upload_parts,omitempty"`
 	MinChunkSize                *int64 `yaml:"min_chunk_size,omitempty"`
+	RegionLocationConstraint    *bool  `yaml:"region_location_constraint,omitempty"` // true = use the region if location_constraint is blank
 }
 
 // Provider defines the configurable data in each provider.yaml
