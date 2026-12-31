@@ -433,6 +433,15 @@ func MoveTransfer(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string,
 	return move(ctx, fdst, dst, remote, src, true)
 }
 
+// canMoveOverwrite returns whether Move can replace dst with src without dst
+// being deleted first.
+//
+// If the size and modification time match then src and dst could be hardlinks to
+// the same file. Renaming one over the other does nothing and leaves src behind.
+func canMoveOverwrite(ctx context.Context, fdst fs.Fs, dst, src fs.Object) bool {
+	return fdst.Features().MoveOverwrites && (src.Size() != dst.Size() || !src.ModTime(ctx).Equal(dst.ModTime(ctx)))
+}
+
 // move - see Move for help
 func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.Object, isTransfer bool) (newDst fs.Object, err error) {
 	origRemote := remote // avoid double-transform on fallback to copy
@@ -475,7 +484,7 @@ func move(ctx context.Context, fdst fs.Fs, dst fs.Object, remote string, src fs.
 				remote = dst.Remote()
 			}
 			if !SameObject(src, dst) {
-				if !fdst.Features().MoveOverwrites {
+				if remote != dst.Remote() || !canMoveOverwrite(ctx, fdst, dst, src) {
 					err = DeleteFile(ctx, dst)
 					if err != nil {
 						return newDst, err

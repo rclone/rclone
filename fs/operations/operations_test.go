@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -47,6 +48,7 @@ import (
 	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/readers"
+	"github.com/rclone/rclone/lib/transform"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/text/cases"
@@ -1351,6 +1353,52 @@ func TestMoveOverwrites(t *testing.T) {
 		replaced := srcItem
 		replaced.Path = "current.bin"
 		r.CheckRemoteItems(t, replaced)
+	})
+
+	t.Run("HardlinkedDestinationRemovesSource", func(t *testing.T) {
+		ctx := context.Background()
+		r := fstest.NewRun(t)
+		srcItem := r.WriteObject(ctx, "new.bin", "same contents", t2)
+		root := r.Fremote.Root()
+		if err := os.Link(filepath.Join(root, "new.bin"), filepath.Join(root, "current.bin")); err != nil {
+			t.Skipf("hardlinks not supported: %v", err)
+		}
+		f := newMoveOverwritesFs(t, r.Fremote, true, nil)
+
+		err := operations.MoveFile(ctx, f, f, "current.bin", "new.bin")
+		require.NoError(t, err)
+		srcItem.Path = "current.bin"
+		r.CheckRemoteItems(t, srcItem)
+
+		// Move is called directly by the VFS
+		require.NoError(t, os.Link(filepath.Join(root, "current.bin"), filepath.Join(root, "new.bin")))
+		src, err := f.NewObject(ctx, "new.bin")
+		require.NoError(t, err)
+		dst, err := f.NewObject(ctx, "current.bin")
+		require.NoError(t, err)
+		_, err = operations.Move(ctx, f, dst, "current.bin", src)
+		require.NoError(t, err)
+		r.CheckRemoteItems(t, srcItem)
+	})
+
+	t.Run("TransformedNamePreDeletesDestination", func(t *testing.T) {
+		ctx := context.Background()
+		r := fstest.NewRun(t)
+		srcItem := r.WriteObject(ctx, "new.bin", "new payload contents", t2)
+		r.WriteObject(ctx, "current.bin", "old", t1)
+		f := newMoveOverwritesFs(t, r.Fremote, true, nil)
+		require.NoError(t, transform.SetOptions(ctx, "all,suffix=.x"))
+		defer func() { require.NoError(t, transform.SetOptions(ctx)) }()
+
+		src, err := f.NewObject(ctx, "new.bin")
+		require.NoError(t, err)
+		dst, err := f.NewObject(ctx, "current.bin")
+		require.NoError(t, err)
+		_, err = operations.Move(ctx, f, dst, "current.bin", src)
+		require.NoError(t, err)
+		assert.Equal(t, 1, f.removeCalls, "dst has another name than the moved file so Move will not replace it")
+		srcItem.Path = "current.bin.x"
+		r.CheckRemoteItems(t, srcItem)
 	})
 
 	t.Run("DefaultPreDeletesDestination", func(t *testing.T) {
