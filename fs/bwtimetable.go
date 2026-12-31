@@ -216,6 +216,9 @@ func (x *BwTimetable) Set(s string) error {
 			newTimetable = append(newTimetable, ts)
 		}
 	}
+	if len(newTimetable) == 0 {
+		return fmt.Errorf("invalid time/bandwidth specification: %q", s)
+	}
 	*x = newTimetable
 	return nil
 }
