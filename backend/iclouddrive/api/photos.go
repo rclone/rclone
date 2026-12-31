@@ -447,7 +447,7 @@ func buildSmartAlbums() map[string]*Album {
 			Name:       "Recently Deleted",
 			ObjectType: "CPLAssetDeletedByExpungedDate",
 			ListType:   "CPLAssetAndMasterDeletedByExpungedDate",
-			Direction:  "DESCENDING",
+			Direction:  "ASCENDING",
 		},
 	}
 	for name, f := range smartAlbumFilters {
