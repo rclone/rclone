@@ -2,6 +2,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 )
 
@@ -162,9 +163,9 @@ type FolderInfoResponse struct {
 
 // CleanupResponse ...
 type CleanupResponse struct {
-	Email     string `json:"email"`
-	Time      int64  `json:"time"`
-	StatusStr string `json:"status"`
+	Email     string      `json:"email"`
+	Time      int64       `json:"time"`
+	StatusStr json.Number `json:"status"` // May be quoted.
 }
 
 // GenericResponse ...
