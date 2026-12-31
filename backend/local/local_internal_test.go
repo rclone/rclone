@@ -25,6 +25,7 @@ import (
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
+	fssync "github.com/rclone/rclone/fs/sync"
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/lib/encoder"
@@ -840,6 +841,96 @@ func TestMoveFromPlantedSymlinkBlocked(t *testing.T) {
 	require.Error(t, f.DirMove(ctx, f, "dir/sub", "stolendir"))
 	require.DirExists(t, evilDir)
 	require.NoDirExists(t, filepath.Join(f.root, "stolendir"))
+}
+
+func TestRemoveAfterTypeChange(t *testing.T) {
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+	f := r.Flocal.(*Fs)
+	linksMode(f)
+
+	require.NoError(t, putFile(ctx, f, "wasfile", "data"))
+	fileObj, err := f.NewObject(ctx, "wasfile")
+	require.NoError(t, err)
+	require.NoError(t, putLink(ctx, f, "wasfile", "target"))
+	require.NoError(t, fileObj.Remove(ctx))
+	target, err := os.Readlink(filepath.Join(f.root, "wasfile"))
+	require.NoError(t, err)
+	assert.Equal(t, "target", target)
+
+	require.NoError(t, putLink(ctx, f, "waslink", "target"))
+	linkObj, err := f.NewObject(ctx, "waslink"+fs.LinkSuffix)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(f.root, "waslink")))
+	require.NoError(t, putFile(ctx, f, "waslink", "data"))
+	require.NoError(t, linkObj.Remove(ctx))
+	data, err := os.ReadFile(filepath.Join(f.root, "waslink"))
+	require.NoError(t, err)
+	assert.Equal(t, "data", string(data))
+
+	linkObj, err = f.NewObject(ctx, "wasfile"+fs.LinkSuffix)
+	require.NoError(t, err)
+	require.NoError(t, linkObj.Remove(ctx))
+	fileObj, err = f.NewObject(ctx, "waslink")
+	require.NoError(t, err)
+	require.NoError(t, fileObj.Remove(ctx))
+	require.NoFileExists(t, filepath.Join(f.root, "wasfile"))
+	require.NoFileExists(t, filepath.Join(f.root, "waslink"))
+}
+
+func TestMoveAfterTypeChange(t *testing.T) {
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+	f := r.Flocal.(*Fs)
+	linksMode(f)
+
+	require.NoError(t, putFile(ctx, f, "wasfile", "data"))
+	fileObj, err := f.NewObject(ctx, "wasfile")
+	require.NoError(t, err)
+	require.NoError(t, putLink(ctx, f, "wasfile", "target"))
+	_, err = f.Move(ctx, fileObj, "moved")
+	require.Error(t, err)
+	target, err := os.Readlink(filepath.Join(f.root, "wasfile"))
+	require.NoError(t, err)
+	assert.Equal(t, "target", target)
+	_, err = os.Lstat(filepath.Join(f.root, "moved"))
+	require.True(t, os.IsNotExist(err))
+
+	linkObj, err := f.NewObject(ctx, "wasfile"+fs.LinkSuffix)
+	require.NoError(t, err)
+	_, err = f.Move(ctx, linkObj, "moved"+fs.LinkSuffix)
+	require.NoError(t, err)
+	target, err = os.Readlink(filepath.Join(f.root, "moved"))
+	require.NoError(t, err)
+	assert.Equal(t, "target", target)
+}
+
+func TestSyncLinksTypeChange(t *testing.T) {
+	skipIfNoSymlinks(t)
+	ctx := context.Background()
+	r := fstest.NewRun(t)
+	fsrc, fdst := r.Flocal.(*Fs), r.Fremote.(*Fs)
+	linksMode(fsrc)
+	linksMode(fdst)
+	accounting.Stats(ctx).ResetErrors()
+
+	require.NoError(t, putFile(ctx, fsrc, "tolink", "data"))
+	require.NoError(t, putLink(ctx, fsrc, "tofile", "target"))
+	require.NoError(t, fssync.Sync(ctx, fdst, fsrc, false))
+
+	require.NoError(t, putLink(ctx, fsrc, "tolink", "target"))
+	require.NoError(t, os.Remove(filepath.Join(fsrc.root, "tofile")))
+	require.NoError(t, putFile(ctx, fsrc, "tofile", "data"))
+	require.NoError(t, fssync.Sync(ctx, fdst, fsrc, false))
+
+	target, err := os.Readlink(filepath.Join(fdst.root, "tolink"))
+	require.NoError(t, err)
+	assert.Equal(t, "target", target)
+	fi, err := os.Lstat(filepath.Join(fdst.root, "tofile"))
+	require.NoError(t, err)
+	assert.True(t, fi.Mode().IsRegular())
 }
 
 // TestDirMoveThroughPlantedSymlinkBlocked checks DirMove can't move a
