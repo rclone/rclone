@@ -188,6 +188,16 @@ header is added and the default (private) will be used.
 			}},
 			Sensitive: true,
 		}, {
+			Name: "bucket_key_enabled",
+			Help: `Enable S3 Bucket Keys for SSE-KMS requests.
+
+When set, rclone sends the bucket key header on uploads and copies that use
+aws:kms server-side encryption.
+
+This should be true, false or left unset to use the default for the provider.`,
+			Default:  fs.Tristate{},
+			Advanced: true,
+		}, {
 			Name: "sse_customer_key",
 			Help: `To use SSE-C you may provide the secret encryption key used to encrypt/decrypt your data.
 
@@ -1119,6 +1129,7 @@ type Options struct {
 	RequesterPays               bool                 `config:"requester_pays"`
 	ServerSideEncryption        string               `config:"server_side_encryption"`
 	SSEKMSKeyID                 string               `config:"sse_kms_key_id"`
+	BucketKeyEnabled            fs.Tristate          `config:"bucket_key_enabled"`
 	SSECustomerAlgorithm        string               `config:"sse_customer_algorithm"`
 	SSECustomerKey              string               `config:"sse_customer_key"`
 	SSECustomerKeyBase64        string               `config:"sse_customer_key_base64"`
@@ -1829,6 +1840,7 @@ func setQuirks(opt *Options, provider *Provider) {
 	set(&opt.UseXID, true, provider.Quirks.UseXID)
 	set(&opt.SignAcceptEncoding, true, provider.Quirks.SignAcceptEncoding)
 	set(&opt.ObjectLockSupported, true, provider.Quirks.ObjectLockSupported)
+	set(&opt.BucketKeyEnabled, false, provider.Quirks.BucketKeyEnabled)
 	set(&opt.ListVersionsOldestFirst, false, provider.Quirks.ListVersionsOldestFirst)
 }
 
@@ -3078,6 +3090,15 @@ func pathEscape(s string) string {
 	return strings.ReplaceAll(rest.URLPathEscape(s), "+", "%2B")
 }
 
+// bucketKeyEnabled returns the S3 Bucket Key header value for requests using
+// SSE-KMS, or nil when bucket keys are disabled.
+func bucketKeyEnabled(opt *Options) *bool {
+	if opt.BucketKeyEnabled.Value && strings.HasPrefix(opt.ServerSideEncryption, "aws:kms") {
+		return aws.Bool(true)
+	}
+	return nil
+}
+
 // copy does a server-side copy
 //
 // It adds the boiler plate to the req passed in and calls the s3
@@ -3097,6 +3118,7 @@ func (f *Fs) copy(ctx context.Context, req *s3.CopyObjectInput, dstBucket, dstPa
 	if f.opt.ServerSideEncryption != "" {
 		req.ServerSideEncryption = types.ServerSideEncryption(f.opt.ServerSideEncryption)
 	}
+	req.BucketKeyEnabled = bucketKeyEnabled(&f.opt)
 	if f.opt.SSECustomerAlgorithm != "" {
 		req.SSECustomerAlgorithm = &f.opt.SSECustomerAlgorithm
 		req.CopySourceSSECustomerAlgorithm = &f.opt.SSECustomerAlgorithm
@@ -5253,6 +5275,7 @@ func (o *Object) prepareUpload(ctx context.Context, src fs.ObjectInfo, options [
 	if o.fs.opt.ServerSideEncryption != "" {
 		ui.req.ServerSideEncryption = types.ServerSideEncryption(o.fs.opt.ServerSideEncryption)
 	}
+	ui.req.BucketKeyEnabled = bucketKeyEnabled(&o.fs.opt)
 	if o.fs.opt.SSECustomerAlgorithm != "" {
 		ui.req.SSECustomerAlgorithm = &o.fs.opt.SSECustomerAlgorithm
 	}
