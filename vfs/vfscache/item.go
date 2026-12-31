@@ -48,7 +48,7 @@ import (
 // from ENOSPC errors. The reset operation removes the cache file and
 // closes/reopens the downloaders.  Although most parts of reset and
 // other item operations are done with the item mutex held, the mutex
-// is released during fd.WriteAt and downloaders calls. We use preAccess
+// is released during fd.ReadAt and downloaders calls. We use preAccess
 // and postAccess calls to serialize reset and other item operations.
 
 // Item is stored in the item map
@@ -1436,13 +1436,12 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 		item.mu.Unlock()
 		return 0, errors.New("vfs cache item WriteAt: internal error: didn't Open file")
 	}
-	item.mu.Unlock()
-	// Do the writing with Item.mu unlocked
+	// Hold Item.mu until the range is marked as written, otherwise
+	// WriteAtNoOverwrite can overwrite the new data with old data.
 	n, err = item.fd.WriteAt(b, off)
 	if err == nil && n != len(b) {
 		err = fmt.Errorf("short write: tried to write %d but only %d written", len(b), n)
 	}
-	item.mu.Lock()
 	item._written(off, int64(n))
 	if n > 0 {
 		item._dirty()
