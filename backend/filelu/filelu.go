@@ -145,26 +145,37 @@ func NewFs(ctx context.Context, name string, root string, m configmap.Mapper) (f
 		SlowHash:                true,
 	}).Fill(ctx, f)
 
-	rootContainer, rootDirectory := rootSplit(f.root)
-	if rootContainer != "" && rootDirectory != "" {
-		// Check to see if the (container,directory) is actually an existing file
-		oldRoot := f.root
-		newRoot, leaf := path.Split(oldRoot)
-		f.root = strings.Trim(newRoot, "/")
-		_, err := f.NewObject(ctx, leaf)
-		if err != nil {
-			if err == fs.ErrorObjectNotFound || err == fs.ErrorNotAFile {
-				// File doesn't exist or is a directory so return old f
-				f.root = strings.Trim(oldRoot, "/")
-				return f, nil
+	rootContainer, _ := rootSplit(f.root)
+	if rootContainer != "" {
+		// Check to see if the root path is actually an existing file
+		if err := f.checkRootFile(ctx); err != nil {
+			if err == fs.ErrorIsFile {
+				return f, err
 			}
 			return nil, err
 		}
-		// return an error with an fs which points to the parent
-		return f, fs.ErrorIsFile
 	}
 
 	return f, nil
+}
+
+// checkRootFile checks whether f.root points to an existing file. If it does,
+// f.root is adjusted to the parent directory and fs.ErrorIsFile is returned.
+func (f *Fs) checkRootFile(ctx context.Context) error {
+	oldRoot := f.root
+	newRoot, leaf := path.Split(oldRoot)
+	f.root = strings.Trim(newRoot, "/")
+	_, err := f.NewObject(ctx, leaf)
+	if err != nil {
+		if err == fs.ErrorObjectNotFound || err == fs.ErrorNotAFile {
+			// File doesn't exist or is a directory so return old f
+			f.root = strings.Trim(oldRoot, "/")
+			return nil
+		}
+		return err
+	}
+	// return an error with an fs which points to the parent
+	return fs.ErrorIsFile
 }
 
 // Mkdir to create directory on remote server.
