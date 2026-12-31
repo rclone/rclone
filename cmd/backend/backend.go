@@ -4,6 +4,7 @@ package backend
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -86,7 +87,7 @@ Note to run these commands on a running backend then see
 			}
 			f, err := fsInfo.NewFs(context.Background(), configName, fsPath, config)
 			if err != nil {
-				return err
+				return backendInitError(fsInfo.Name, name, err)
 			}
 			// Run the command
 			var out any
@@ -144,6 +145,13 @@ Note to run these commands on a running backend then see
 		})
 		return nil
 	},
+}
+
+func backendInitError(backend, command string, err error) error {
+	if backend == "s3" && command == "restore" && errors.Is(err, fs.ErrorIsFile) {
+		return fmt.Errorf("%w: use the parent directory with --include to select only the file to restore", err)
+	}
+	return err
 }
 
 // show help for a backend
