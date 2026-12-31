@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/rclone/rclone/lib/rest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/html"
 )
 
 var (
@@ -525,6 +527,31 @@ func TestParseCaddy(t *testing.T) {
 		"v1.36-156-ge1f0e0f5-team-driveβ/",
 		"v1.36-22-g06ea13a-ssh-agentβ/",
 	})
+}
+
+func TestParseLargeDocumentAllocation(t *testing.T) {
+	u, err := url.Parse("http://example.com/")
+	require.NoError(t, err)
+	in := strings.NewReader(`<html><body><a href="file">file</a>` + strings.Repeat("<div>0</div>", (16*1024*1024)/11) + `</body></html>`)
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	names, err := parse(u, in)
+	runtime.ReadMemStats(&after)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"file"}, names)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(32*1024*1024))
+}
+
+func TestParseOversizedToken(t *testing.T) {
+	u, err := url.Parse("http://example.com/")
+	require.NoError(t, err)
+	in := strings.NewReader(`<a href="` + strings.Repeat("a", maxHTMLTokenSize+1) + `">file</a>`)
+
+	_, err = parse(u, in)
+	require.ErrorIs(t, err, html.ErrBufferExceeded)
 }
 
 func TestFsNoSlashRoots(t *testing.T) {
