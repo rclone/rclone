@@ -39,7 +39,8 @@ that don't support hashes or if you really want to check all the data.
 
 The SUM file can be in the format of the standard md5sum/sha1sum tools.
 Lines starting with |#| or |;| are ignored. The file may be UTF-8, or
-UTF-16 with a byte order mark.
+UTF-16 with a byte order mark. It is an error if the file has checksum
+lines but none of them can be used.
 
 Note that hash values in the SUM file are treated as case insensitive.
 `, "|", "`") + check.FlagsHelp,

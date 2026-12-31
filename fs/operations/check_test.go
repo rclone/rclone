@@ -16,6 +16,7 @@ import (
 	"github.com/rclone/rclone/cmd/bisync/bilib"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
@@ -388,6 +389,43 @@ func TestParseSumFile(t *testing.T) {
 		want["dir/file4"] = "4"
 	}
 	assert.Equal(t, want, sums)
+
+	// It is an error if there are checksum lines but none are usable
+	for _, test := range []struct {
+		content string
+		wantErr bool
+	}{
+		{"", false},
+		{"\n# comment\n; comment\n", false},
+		{"not a sum file\n", true},
+		{"SHA1 (file1) = 1\n", true},
+		{"1 ?MD5*file1\n", true},
+		{"not a sum file\n1  file1\n", false},
+	} {
+		_ = r.WriteObject(ctx, sumFile, test.content, t1)
+		file = fstest.NewObject(ctx, t, r.Fremote, sumFile)
+		_, err = operations.ParseSumFile(ctx, file, hash.SHA1)
+		if test.wantErr {
+			assert.ErrorContains(t, err, "no usable sha1 checksum lines", "%q", test.content)
+		} else {
+			assert.NoError(t, err, "%q", test.content)
+		}
+	}
+}
+
+// With OneWay, files without a sum are not reported, so an unusable SUM file
+// has to be an error for the check to fail.
+func TestCheckSumOneWayUnusableSumFile(t *testing.T) {
+	r := fstest.NewRun(t)
+	ctx := context.Background()
+	r.WriteObject(ctx, "data/file1", "contents", t1)
+	r.WriteFile("test.sum", "MD5 (file1) = 98bf7d8c15784f0a3d63204441e1e2aa\n", t1)
+	dataFs, err := fs.NewFs(ctx, fspath.JoinRootPath(r.FremoteName, "data"))
+	require.NoError(t, err)
+
+	opt := operations.CheckOpt{OneWay: true}
+	err = operations.CheckSum(ctx, dataFs, r.Flocal, "test.sum", hash.MD5, &opt, true)
+	assert.ErrorContains(t, err, "no usable md5 checksum lines")
 }
 
 func testCheckSum(t *testing.T, download bool) {

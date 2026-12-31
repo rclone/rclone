@@ -570,6 +570,9 @@ func (c *checkMarch) matchSum(ctx context.Context, sumHash, objHash string, obj 
 type HashSums map[string]string
 
 // ParseSumFile parses a hash SUM file and returns hashes as a map
+//
+// It returns an error if the file has checksum lines but none of them can be
+// used for hashType. A file with no checksum lines gives an empty map.
 func ParseSumFile(ctx context.Context, sumFile fs.Object, hashType hash.Type) (HashSums, error) {
 	rd, err := Open(ctx, sumFile)
 	if err != nil {
@@ -583,6 +586,7 @@ func ParseSumFile(ctx context.Context, sumFile fs.Object, hashType hash.Type) (H
 	re := regexp.MustCompile(`^([^ ]+) (?:\?([^ *]+))?[ *](.+)$`)
 	hashes := HashSums{}
 	marked := map[string]bool{} // files with a hash from a line marked with hashType
+	hasLines := false           // whether there are lines other than blanks and comments
 	for lineNo := 0; true; lineNo++ {
 		line, err := parser.ReadString('\n')
 		if err == io.EOF && line == "" {
@@ -595,6 +599,7 @@ func ParseSumFile(ctx context.Context, sumFile fs.Object, hashType hash.Type) (H
 		if line == "" || line[0] == '#' || line[0] == ';' {
 			continue
 		}
+		hasLines = true
 		escaped := line[0] == '\\'
 		if escaped {
 			line = line[1:]
@@ -646,6 +651,9 @@ func ParseSumFile(ctx context.Context, sumFile fs.Object, hashType hash.Type) (H
 	}
 	if err = rd.Close(); err != nil {
 		return nil, err
+	}
+	if hasLines && len(hashes) == 0 {
+		return nil, fmt.Errorf("no usable %v checksum lines found", hashType)
 	}
 	return hashes, nil
 }
