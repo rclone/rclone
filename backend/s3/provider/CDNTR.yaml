@@ -1,0 +1,9 @@
+name: CDNTR
+description: CDNTR Object Storage
+endpoint:
+  s3.cdn.com.tr: Türkiye
+quirks:
+  force_path_style: true
+  # The CDN in front of the storage gateway can normalise Accept-Encoding, which
+  # breaks SigV4 when that header is signed.
+  sign_accept_encoding: false
