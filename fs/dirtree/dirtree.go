@@ -169,26 +169,32 @@ func (dt DirTree) Prune(dirNames map[string]bool) error {
 		// It may happen that dt does not have a dName key,
 		// since directory was excluded based on a filter. In
 		// such case the loop will be skipped.
-		for i, entry := range dt[parent] {
-			switch x := entry.(type) {
+		//
+		// There may be more than one entry for dName as some
+		// backends can list duplicate directories.
+		entries := dt[parent]
+		for i := 0; i < len(entries); i++ {
+			switch x := entries[i].(type) {
 			case fs.Directory:
 				if x.Remote() == dName {
 					// the slice is not sorted yet
 					// to delete item
 					// a) replace it with the last one
-					dt[parent][i] = dt[parent][len(dt[parent])-1]
+					entries[i] = entries[len(entries)-1]
 					// b) remove last
-					dt[parent] = dt[parent][:len(dt[parent])-1]
-					// we modify a slice within a loop, but we stop
-					// iterating immediately
-					break
+					entries = entries[:len(entries)-1]
+					// c) check the replacement
+					i--
 				}
 			case fs.Object:
 				// do nothing
 			default:
-				return fmt.Errorf("unknown object type %T", entry)
+				return fmt.Errorf("unknown object type %T", entries[i])
 
 			}
+		}
+		if len(entries) != len(dt[parent]) {
+			dt[parent] = entries
 		}
 	}
 

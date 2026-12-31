@@ -202,6 +202,25 @@ dir2/
 
 }
 
+func TestDirTreePruneDuplicateDirs(t *testing.T) {
+	dt := New()
+
+	// Some backends (e.g. drive) can list two directories with the same name
+	dt.Add(mockobject.New("file"))
+	dt.AddDir(mockdir.New("dir"))
+	dt.AddDir(mockdir.New("dir"))
+	dt.Add(mockobject.New("dir/file"))
+
+	err := dt.Prune(map[string]bool{
+		"dir": true,
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, `/
+  file
+`, dt.String())
+}
+
 func BenchmarkCheckParents(b *testing.B) {
 	for _, N := range []int{1e2, 1e3, 1e4, 1e5, 1e6} {
 		b.Run(fmt.Sprintf("%d", N), func(b *testing.B) {
