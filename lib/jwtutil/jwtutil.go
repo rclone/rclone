@@ -63,6 +63,11 @@ func Config(id, name, url string, claims jwt.Claims, headerParams map[string]any
 	if err != nil {
 		return fmt.Errorf("jwtutil: failed making auth request: %w", err)
 	}
+	defer func() {
+		if deferredErr := resp.Body.Close(); deferredErr != nil && err == nil {
+			err = fmt.Errorf("jwtutil: failed to close resp.Body: %w", deferredErr)
+		}
+	}()
 
 	s, err := bodyToString(resp.Body)
 	if err != nil {
@@ -72,12 +77,6 @@ func Config(id, name, url string, claims jwt.Claims, headerParams map[string]any
 		err = errors.New(resp.Status)
 		return fmt.Errorf("jwtutil: failed making auth request: %w", err)
 	}
-	defer func() {
-		deferredErr := resp.Body.Close()
-		if deferredErr != nil {
-			err = fmt.Errorf("jwtutil: failed to close resp.Body: %w", err)
-		}
-	}()
 
 	result := &response{}
 	err = json.NewDecoder(strings.NewReader(s)).Decode(result)
