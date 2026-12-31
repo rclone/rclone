@@ -8,12 +8,14 @@ import (
 	"io/fs"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/rclone/rclone/lib/random"
 	"github.com/rclone/rclone/lib/readers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 )
 
 const blockSize = 4096
@@ -649,4 +651,149 @@ func TestRWUseAfterClose(t *testing.T) {
 	assert.ErrorIs(t, err, ErrClosed)
 	_, err = rw.Read(buf)
 	assert.ErrorIs(t, err, ErrClosed)
+}
+
+func TestRWReserveContext(t *testing.T) {
+	t.Run("Normal", func(t *testing.T) {
+		bp := New(60*time.Second, blockSize, 2, false)
+		rw := NewRW(bp)
+		res, err := rw.ReserveContext(context.Background(), blockSize*2)
+		assert.NoError(t, err)
+		assert.Equal(t, rw, res)
+		assert.Equal(t, 2, bp.InUse())
+
+		testData := make([]byte, blockSize*2)
+		n, err := rw.Write(testData)
+		assert.NoError(t, err)
+		assert.Equal(t, len(testData), n)
+
+		buf := make([]byte, blockSize*2)
+		n, err = io.ReadFull(rw, buf)
+		assert.NoError(t, err)
+		assert.Equal(t, len(testData), n)
+
+		assert.NoError(t, rw.Close())
+		assert.Equal(t, 0, bp.InUse())
+	})
+
+	t.Run("PreCancelled", func(t *testing.T) {
+		bp := New(60*time.Second, blockSize, 2, false)
+		rw := NewRW(bp)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		res, err := rw.ReserveContext(ctx, blockSize*2)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, res)
+		assert.Equal(t, 0, bp.InUse())
+		assert.NoError(t, rw.Close())
+	})
+
+	t.Run("AlreadyClosed", func(t *testing.T) {
+		bp := New(60*time.Second, blockSize, 2, false)
+		rw := NewRW(bp)
+		assert.NoError(t, rw.Close())
+
+		res, err := rw.ReserveContext(context.Background(), blockSize*2)
+		assert.ErrorIs(t, err, ErrClosed)
+		assert.Nil(t, res)
+		assert.Equal(t, 0, bp.InUse())
+	})
+
+	t.Run("ConcurrentCloseDuringAlloc", func(t *testing.T) {
+		bp := New(60*time.Second, blockSize, 2, false)
+		var allocStartedOnce sync.Once
+		allocStarted := make(chan struct{})
+		allocRelease := make(chan struct{})
+
+		bp.alloc = func(size int) ([]byte, error) {
+			allocStartedOnce.Do(func() {
+				close(allocStarted)
+			})
+			<-allocRelease
+			return make([]byte, size), nil
+		}
+
+		rw := NewRW(bp)
+		var (
+			res *RW
+			err error
+			wg  sync.WaitGroup
+		)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err = rw.ReserveContext(context.Background(), blockSize*2)
+		}()
+
+		<-allocStarted
+		assert.NoError(t, rw.Close())
+		close(allocRelease)
+		wg.Wait()
+
+		assert.ErrorIs(t, err, ErrClosed)
+		assert.Nil(t, res)
+		assert.Equal(t, 0, bp.InUse())
+	})
+}
+
+func TestRWReadFromExactBufferSizeNoExtraPage(t *testing.T) {
+	for _, multiplier := range []int{1, 2} {
+		size := int64(multiplier * blockSize)
+		bp := New(60*time.Second, blockSize, 4, false)
+		rw := NewRW(bp)
+		data := []byte(random.String(int(size)))
+
+		rw.Reserve(size)
+		n, err := io.CopyN(rw, bytes.NewReader(data), size)
+		assert.NoError(t, err)
+		assert.Equal(t, size, n)
+		assert.Equal(t, int(size/blockSize), bp.InUse())
+		assert.Equal(t, int(size/blockSize), bp.Alloced())
+
+		readBack := make([]byte, size)
+		readN, err := io.ReadFull(rw, readBack)
+		assert.NoError(t, err)
+		assert.Equal(t, int(size), readN)
+		assert.Equal(t, data, readBack)
+
+		assert.NoError(t, rw.Close())
+		assert.Equal(t, 0, bp.InUse())
+	}
+
+	bp := New(60*time.Second, blockSize, 4, false)
+	closedRW := NewRW(bp)
+	assert.NoError(t, closedRW.Close())
+
+	_, err := closedRW.ReadFrom(&io.LimitedReader{R: bytes.NewReader(nil), N: 0})
+	assert.ErrorIs(t, err, ErrClosed)
+}
+
+func TestRWCloseWhileWaitingForMemory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bp := New(time.Hour, blockSize, 2, false)
+		defer bp.timer.Stop()
+		previous := totalMemory
+		defer func() { totalMemory = previous }()
+		totalMemory = semaphore.NewWeighted(blockSize)
+		held := bp.GetN(1)
+		defer bp.PutN(held)
+		rw := NewRW(bp)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := rw.ReserveContext(ctx, blockSize); done <- err }()
+		synctest.Wait()
+		require.NoError(t, rw.Close())
+		synctest.Wait()
+		select {
+		case err := <-done:
+			assert.ErrorIs(t, err, ErrClosed)
+		default:
+			cancel()
+			err := <-done
+			t.Errorf("ReserveContext remained blocked after Close (after cancel: %v)", err)
+		}
+	})
 }

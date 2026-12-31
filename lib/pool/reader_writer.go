@@ -28,12 +28,13 @@ type RW struct {
 	// Shared variables between Read and Write
 	// Write updates these but Read reads from them
 	// They must all stay in sync together
-	mu         sync.Mutex    // protect the shared variables
-	pages      [][]byte      // backing store
-	size       int           // size written
-	lastOffset int           // size in last page
-	written    chan struct{} // signalled when a write happens
-	closed     bool          // set after Close and the pages are returned to the pool
+	mu            sync.Mutex         // protect the shared variables
+	pages         [][]byte           // backing store
+	size          int                // size written
+	lastOffset    int                // size in last page
+	written       chan struct{}      // signalled when a write happens
+	closed        bool               // set after Close and the pages are returned to the pool
+	reserveCancel context.CancelFunc // cancels an in-progress ReserveContext when Close is called
 
 	// Read side Variables
 	out   int // offset we are reading from
@@ -75,11 +76,56 @@ func NewRW(pool *Pool) *RW {
 //
 // Only safe to call once.
 func (rw *RW) Reserve(n int64) *RW {
-	rw.mu.Lock()
-	defer rw.mu.Unlock()
-	buffers := int((n + int64(rw.pool.bufferSize) - 1) / int64(rw.pool.bufferSize))
-	rw.reserved = rw.pool.GetN(buffers)
+	_, _ = rw.ReserveContext(context.Background(), n)
 	return rw
+}
+
+// ReserveContext allocates n bytes of memory for later use, returning
+// early if ctx is cancelled while waiting for memory or if the RW is closed.
+//
+// This is rounded up to the nearest buffer page size.
+//
+// Only safe to call once.
+func (rw *RW) ReserveContext(ctx context.Context, n int64) (*RW, error) {
+	rw.mu.Lock()
+	if rw.closed {
+		rw.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		rw.mu.Unlock()
+		return nil, err
+	}
+	if n <= 0 {
+		rw.mu.Unlock()
+		return rw, nil
+	}
+	buffers := int((n + int64(rw.pool.bufferSize) - 1) / int64(rw.pool.bufferSize))
+	reserveCtx, cancel := context.WithCancel(ctx)
+	rw.reserveCancel = cancel
+	rw.mu.Unlock()
+	defer cancel()
+
+	bufs, err := rw.pool.GetNContext(reserveCtx, buffers)
+
+	rw.mu.Lock()
+	rw.reserveCancel = nil
+	closed := rw.closed
+	if err != nil {
+		rw.mu.Unlock()
+		if closed {
+			return nil, ErrClosed
+		}
+		return nil, err
+	}
+	if closed {
+		rw.mu.Unlock()
+		rw.pool.PutN(bufs)
+		return nil, ErrClosed
+	}
+	rw.reserved = bufs
+	rw.mu.Unlock()
+	return rw, nil
 }
 
 // SetAccounting should be provided with a function which will be
@@ -277,11 +323,21 @@ func (rw *RW) Write(p []byte) (n int, err error) {
 // The Copy function uses ReadFrom if available. This avoids an
 // allocation and a copy.
 func (rw *RW) ReadFrom(r io.Reader) (n int64, err error) {
+	rw.mu.Lock()
+	closed := rw.closed
+	rw.mu.Unlock()
+	if closed {
+		return 0, ErrClosed
+	}
 	var (
 		nn   int
 		page []byte
 	)
+	lr, isLimited := r.(*io.LimitedReader)
 	for err == nil {
+		if isLimited && lr.N <= 0 {
+			break
+		}
 		page, err = rw.writePage()
 		if err != nil {
 			return n, err
@@ -368,8 +424,9 @@ func (rw *RW) Seek(offset int64, whence int) (int64, error) {
 // ErrClosed afterwards.
 func (rw *RW) Close() error {
 	rw.mu.Lock()
-	defer rw.mu.Unlock()
 	rw.closed = true
+	reserveCancel := rw.reserveCancel
+	rw.reserveCancel = nil
 	rw.signalWrite() // signal more data available
 	rw.pool.PutN(rw.pages)
 	clear(rw.pages)
@@ -377,6 +434,10 @@ func (rw *RW) Close() error {
 	rw.pool.PutN(rw.reserved)
 	clear(rw.reserved)
 	rw.reserved = nil
+	rw.mu.Unlock()
+	if reserveCancel != nil {
+		reserveCancel()
+	}
 	return nil
 }
 

@@ -204,11 +204,10 @@ func (bp *Pool) updateMinFill() {
 }
 
 // acquire mem bytes of memory for the user
-func (bp *Pool) acquire(mem int64) error {
+func (bp *Pool) acquire(ctx context.Context, mem int64) error {
 	if totalMemory == nil {
 		return nil
 	}
-	ctx := context.Background()
 	return totalMemory.Acquire(ctx, mem)
 }
 
@@ -227,6 +226,19 @@ func (bp *Pool) Get() []byte {
 
 // GetN get n buffers atomically from the pool or allocate them
 func (bp *Pool) GetN(n int) [][]byte {
+	bufs, _ := bp.GetNContext(context.Background(), n)
+	return bufs
+}
+
+// GetNContext gets n buffers atomically from the pool or allocates them,
+// returning early if ctx is cancelled while waiting for memory.
+func (bp *Pool) GetNContext(ctx context.Context, n int) ([][]byte, error) {
+	if n <= 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	bp.mu.Lock()
 	var (
 		waitTime = time.Millisecond // retry time if allocation failed
@@ -240,9 +252,13 @@ func (bp *Pool) GetN(n int) [][]byte {
 	for {
 		acquired = false
 		bp.mu.Unlock()
-		err = bp.acquire(int64(bp.bufferSize) * int64(n))
+		err = bp.acquire(ctx, int64(bp.bufferSize)*int64(n))
 		bp.mu.Lock()
 		if err != nil {
+			if ctx.Err() != nil {
+				bp.mu.Unlock()
+				return nil, err
+			}
 			goto FAIL
 		}
 		acquired = true
@@ -261,12 +277,26 @@ func (bp *Pool) GetN(n int) [][]byte {
 	FAIL:
 		// Release the buffers and the allocation if it succeeded
 		bp.putN(bufs)
+		if len(bufs) > 0 {
+			bp.kickFlusher()
+		}
 		if acquired {
 			bp.release(int64(bp.bufferSize) * int64(n))
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			clear(bufs)
+			bp.mu.Unlock()
+			return nil, ctxErr
+		}
 		fs.Logf(nil, "Failed to get memory for buffer, waiting for %v: %v", waitTime, err)
 		bp.mu.Unlock()
-		time.Sleep(waitTime)
+		timer := time.NewTimer(waitTime)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 		bp.mu.Lock()
 		waitTime *= 2
 		clear(bufs)
@@ -275,7 +305,7 @@ func (bp *Pool) GetN(n int) [][]byte {
 	bp.inUse += n
 	bp.updateMinFill()
 	bp.mu.Unlock()
-	return bufs
+	return bufs, nil
 }
 
 // freeBuffer returns mem to the os if required - call with lock held
@@ -324,6 +354,9 @@ func (bp *Pool) Put(buf []byte) {
 // Note that if you try to return a buffer of the wrong size to PutN it
 // will panic.
 func (bp *Pool) PutN(bufs [][]byte) {
+	if len(bufs) == 0 {
+		return
+	}
 	bp.mu.Lock()
 	defer bp.mu.Unlock()
 	for _, buf := range bufs {

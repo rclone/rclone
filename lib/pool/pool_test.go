@@ -314,3 +314,88 @@ func TestPoolMaxBufferMemory(t *testing.T) {
 	assert.Equal(t, maxBufs, 4)
 	assert.Equal(t, bp.alloced, 2)
 }
+
+func TestPoolGetNContextCancelled(t *testing.T) {
+	bp := New(60*time.Second, 4096, 2, false)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	bufs, err := bp.GetNContext(ctx, 2)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, bufs)
+	assert.Equal(t, 0, bp.InUse())
+	assert.Equal(t, 0, bp.Alloced())
+
+	for _, n := range []int{0, -1} {
+		bufs, err = bp.GetNContext(context.Background(), n)
+		assert.NoError(t, err)
+		assert.Nil(t, bufs)
+		assert.Equal(t, 0, bp.InUse())
+	}
+}
+
+func TestPoolGetNContextMaxBufferMemoryCancel(t *testing.T) {
+	ctx := context.Background()
+	ci := fs.GetConfig(ctx)
+	ci.MaxBufferMemory = 2 * 4096
+	defer func() {
+		ci.MaxBufferMemory = 0
+		totalMemory = nil
+		totalMemoryInit = sync.Once{}
+	}()
+	totalMemoryInit = sync.Once{}
+	totalMemory = nil
+	bp := New(60*time.Second, 4096, 2, false)
+	assert.NotNil(t, totalMemory)
+
+	b := bp.GetN(2)
+	assert.Equal(t, 2, bp.InUse())
+
+	var (
+		err     error
+		elapsed time.Duration
+		wg      sync.WaitGroup
+	)
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err = bp.GetNContext(cancelCtx, 1)
+	}()
+	wg.Wait()
+	elapsed = time.Since(start)
+
+	assert.True(t, errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+	assert.Less(t, elapsed, 500*time.Millisecond)
+
+	bp.PutN(b)
+	assert.Equal(t, 0, bp.InUse())
+
+	b2 := bp.GetN(2)
+	assert.Equal(t, 2, bp.InUse())
+	bp.PutN(b2)
+	assert.Equal(t, 0, bp.InUse())
+}
+
+func TestPoolGetNContextAllocFailureCancel(t *testing.T) {
+	bp := New(60*time.Second, 4096, 2, false)
+	bp.alloc = func(size int) ([]byte, error) {
+		return nil, errors.New("failed to allocate memory")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(30*time.Millisecond, cancel)
+	defer cancel()
+
+	start := time.Now()
+	bufs, err := bp.GetNContext(ctx, 2)
+	elapsed := time.Since(start)
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, bufs)
+	assert.Less(t, elapsed, 500*time.Millisecond)
+	assert.Equal(t, 0, bp.InUse())
+}
