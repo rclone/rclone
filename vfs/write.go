@@ -27,6 +27,7 @@ type WriteFileHandle struct {
 	ctx         context.Context    // the streaming upload runs under this
 	cancel      context.CancelFunc // fails the streaming upload, unblocking a stalled write
 	offset      int64
+	uploadSize  int64 // exact size of the upload, or -1 if unknown
 	flags       int
 	closed      bool // set if handle has been closed
 	writeCalled bool // set the first time Write() is called
@@ -46,15 +47,26 @@ func newWriteFileHandle(d *Dir, f *File, remote string, flags int) (*WriteFileHa
 		remote += fs.LinkSuffix
 	}
 	fh := &WriteFileHandle{
-		remote: remote,
-		flags:  flags,
-		result: make(chan error, 1),
-		file:   f,
+		remote:     remote,
+		flags:      flags,
+		result:     make(chan error, 1),
+		file:       f,
+		uploadSize: -1,
 	}
 	fh.ctx, fh.cancel = context.WithCancel(f.ctx)
 	fh.cond = sync.Cond{L: &fh.mu}
 	fh.file.addWriter(fh)
 	return fh, nil
+}
+
+// SetUploadSize supplies the exact number of bytes to upload. It must be
+// called before the first write. A negative size means the size is unknown.
+func (fh *WriteFileHandle) SetUploadSize(size int64) {
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	if !fh.opened {
+		fh.uploadSize = size
+	}
 }
 
 // returns whether it is OK to truncate the file
@@ -90,8 +102,8 @@ func (fh *WriteFileHandle) openPending() (err error) {
 			fh.result <- err
 		}()
 		defer vfscommon.RecoverPanic(fh.remote, &err)
-		// NB Rcat deals with Stats.Transferring, etc.
-		o, err = operations.Rcat(fh.ctx, fh.file.Fs(), fh.remote, pipeReader, time.Now(), nil)
+		// NB RcatSize deals with Stats.Transferring, etc.
+		o, err = operations.RcatSize(fh.ctx, fh.file.Fs(), fh.remote, pipeReader, fh.uploadSize, time.Now(), nil)
 		if err != nil {
 			fs.Errorf(fh.remote, "WriteFileHandle.New Rcat failed: %v", err)
 		}
