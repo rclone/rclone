@@ -155,6 +155,13 @@ You can either:
 
 ### Metadata
 
+With `--metadata`, iCloud Drive files expose and accept `btime`, the
+time the file was created. It is stored as the file's creation date in
+iCloud Drive, separately from the modification time. When uploading
+with `--metadata`, rclone uses the source's `btime` (for example the
+birth time from the local disk) and falls back to the modification time
+if the source has none. Directories do not support `btime`.
+
 With `--metadata`, Photos entries expose these read-only metadata keys:
 
 - `width`

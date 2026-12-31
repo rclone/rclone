@@ -9,6 +9,7 @@ import (
 	"path"
 
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -701,6 +702,8 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		CaseInsensitive:         true, // names are matched with EqualFold, see findLeafItem
 		CanHaveEmptyDirectories: true,
 		PartialUploads:          false,
+		ReadMetadata:            true, // btime from dateCreated
+		WriteMetadata:           true, // btime sent on upload
 	}).Fill(ctx, f)
 
 	rootID := f.rootID
@@ -935,6 +938,17 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	remote := o.Remote()
 	modTime := src.ModTime(ctx)
 
+	// Creation time: the source's btime metadata when --metadata is in use,
+	// otherwise the modification time
+	meta, err := fs.GetMetadataOptions(ctx, o.fs, src, options)
+	if err != nil {
+		return fmt.Errorf("failed to read metadata from source object: %w", err)
+	}
+	btime, err := btimeFromMetadata(meta, modTime)
+	if err != nil {
+		return err
+	}
+
 	leaf, dirID, _, err := o.fs.FindPath(ctx, path.Clean(remote), true)
 	if err != nil {
 		return err
@@ -988,7 +1002,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	r.Data.WrappingKey = upload.SingleFile.WrappingKey
 	r.Data.Size = upload.SingleFile.Size
 	r.Mtime = modTime.Unix() * 1000
-	r.Btime = modTime.Unix() * 1000
+	r.Btime = btime.Unix() * 1000
 
 	// Update metadata
 	var item *api.DriveItem
@@ -1005,9 +1019,47 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	}
 
 	o.modTime = modTime
+	o.createdTime = btime
 	o.size = src.Size()
 
 	return nil
+}
+
+// btimeFromMetadata returns the btime metadata value, or def if it is not set
+func btimeFromMetadata(meta fs.Metadata, def time.Time) (time.Time, error) {
+	v, ok := meta["btime"]
+	if !ok || v == "" {
+		return def, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, v)
+	if err != nil {
+		return def, fmt.Errorf("failed to parse btime metadata %q: %w", v, err)
+	}
+	return t, nil
+}
+
+// Metadata returns the object's metadata: btime is iCloud Drive's dateCreated.
+//
+// Folder listings return files without dateCreated, so it is fetched for the
+// item when missing.
+func (o *Object) Metadata(ctx context.Context) (fs.Metadata, error) {
+	if o.createdTime.IsZero() && o.driveID != "" {
+		var item *api.DriveItem
+		var resp *http.Response
+		err := o.fs.pacer.Call(func() (bool, error) {
+			var err error
+			item, resp, err = o.fs.service.GetItemByDriveID(ctx, o.driveID, false)
+			return shouldRetry(ctx, resp, err)
+		})
+		if err != nil {
+			return nil, err
+		}
+		o.createdTime = item.DateCreated
+	}
+	if o.createdTime.IsZero() {
+		return nil, nil
+	}
+	return fs.Metadata{"btime": o.createdTime.UTC().Format(time.RFC3339Nano)}, nil
 }
 
 // Disconnect clears authentication state and removes disk caches
@@ -1026,4 +1078,5 @@ var (
 	_ fs.Copier          = (*Fs)(nil)
 	_ fs.Object          = &Object{}
 	_ fs.IDer            = (*Object)(nil)
+	_ fs.Metadataer      = (*Object)(nil)
 )
