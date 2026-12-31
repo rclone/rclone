@@ -9,7 +9,6 @@ import (
 	"os"
 	"path"
 	"strings"
-	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
@@ -245,7 +244,7 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 			continue
 		}
 
-		entries = append(entries, fs.NewDir(remotePathWithoutRoot, time.Now()))
+		entries = append(entries, fs.NewDir(remotePathWithoutRoot, parseDate(folder.Created)))
 	}
 
 	for _, file := range result.Result.Files {
@@ -256,7 +255,8 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 			fs:      f,
 			remote:  remote,
 			size:    file.Size,
-			modTime: time.Now(),
+			modTime: parseDate(file.Uploaded),
+			md5:     file.MD5,
 		}
 		entries = append(entries, obj)
 	}
