@@ -42,7 +42,7 @@ func TestListFilesAndFoldersFollowsPages(t *testing.T) {
 	var pages []int
 	f := newFakeFs(fakeListServer(t, 2*listPageSize+7, &pages))
 
-	listing, err := f.listFilesAndFolders(context.Background(), "fld_parent")
+	listing, err := f.listFilesAndFolders(context.Background(), "fld_parent", false)
 	require.NoError(t, err)
 
 	assert.Equal(t, []int{1, 2, 3}, pages)
@@ -50,4 +50,23 @@ func TestListFilesAndFoldersFollowsPages(t *testing.T) {
 	assert.Equal(t, "f01006.txt", listing.Files[len(listing.Files)-1].Name)
 	// folders repeat on every page and must not be duplicated
 	assert.Len(t, listing.Folders, 1)
+}
+
+func TestListFilesAndFoldersWhileOneIsRemoved(t *testing.T) {
+	s := newFakeServer(t)
+	for i := range 2*listPageSize + 7 {
+		s.write(fmt.Sprintf("dir/%05d", i), "")
+	}
+	f := s.mustFs("")
+	pages := 0
+	s.hook("GET /api/files", func(w http.ResponseWriter, r *http.Request, serve http.HandlerFunc) {
+		serve(w, r)
+		if pages++; pages == 1 {
+			_, file := s.named(s.mkdir("dir").ID, "00000")
+			delete(s.files, file.ID)
+		}
+	})
+	listing, err := f.listFilesAndFolders(context.Background(), s.mkdir("dir").ID, false)
+	require.NoError(t, err)
+	assert.Len(t, listing.Files, 2*listPageSize+7)
 }

@@ -178,13 +178,11 @@ func decodeBody(t *testing.T, r *http.Request) map[string]any {
 
 func TestMoveFolderSendsName(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		newName     string
-		respBody    string
-		wantRenamed bool
+		name    string
+		newName string
 	}{
-		{"older server ignores name", "dst", `{"ok":true}`, false},
-		{"no rename requested", "", `{"ok":true,"name":"src"}`, false},
+		{"rename requested", "dst"},
+		{"no rename requested", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeFs(rtFunc(func(r *http.Request) (*http.Response, error) {
@@ -196,12 +194,10 @@ func TestMoveFolderSendsName(t *testing.T) {
 				} else {
 					assert.Equal(t, tc.newName, body["name"])
 				}
-				return jsonResp(http.StatusOK, tc.respBody), nil
+				return jsonResp(http.StatusOK, `{"ok":true}`), nil
 			}))
 
-			renamed, err := f.moveFolder(context.Background(), "fld_1", "fld_parent", tc.newName)
-			require.NoError(t, err)
-			assert.Equal(t, tc.wantRenamed, renamed)
+			require.NoError(t, f.moveFolder(context.Background(), "fld_1", "fld_parent", tc.newName))
 		})
 	}
 }

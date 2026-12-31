@@ -1,39 +1,77 @@
 package dosya
 
 import (
-	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"path"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/rclone/rclone/backend/dosya/api"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/lib/multipart"
 	"github.com/rclone/rclone/lib/pacer"
 	"github.com/rclone/rclone/lib/readers"
 	"github.com/rclone/rclone/lib/rest"
-	"golang.org/x/sync/errgroup"
 )
 
-// sourceMTimeHeader is the request header the upload endpoints read to set a
-// file's modification time (Unix seconds); see lib/upload/source-timestamps.ts.
-const sourceMTimeHeader = "x-dosya-source-mtime"
+// Request headers the upload endpoints read to set the modification and
+// creation time of a file (Unix seconds); see lib/upload/source-timestamps.ts.
+const (
+	sourceMTimeHeader = "x-dosya-source-mtime"
+	sourceCTimeHeader = "x-dosya-source-ctime"
+)
 
-// modTimeHeaders returns the ExtraHeaders that carry a source modification time
-// on an upload, or nil when there is nothing plausible to send. The server
-// clamps implausible values itself, but a zero time is never worth a header.
-func modTimeHeaders(modTime time.Time) map[string]string {
-	if modTime.IsZero() {
-		return nil
+// fileTimes are the times to store a file with, zero for one that isn't known
+type fileTimes struct {
+	modified, created time.Time
+}
+
+// headers returns the ExtraHeaders that carry the times on an upload. The
+// server clamps implausible values itself, but a zero time is never worth a
+// header.
+func (t fileTimes) headers() map[string]string {
+	headers := map[string]string{}
+	if !t.modified.IsZero() {
+		headers[sourceMTimeHeader] = strconv.FormatInt(t.modified.Unix(), 10)
 	}
-	return map[string]string{sourceMTimeHeader: strconv.FormatInt(modTime.Unix(), 10)}
+	if !t.created.IsZero() {
+		headers[sourceCTimeHeader] = strconv.FormatInt(t.created.Unix(), 10)
+	}
+	return headers
+}
+
+// timesOf returns the times to store src with. Those from its metadata take
+// precedence if --metadata is in use.
+func (f *Fs) timesOf(ctx context.Context, src fs.ObjectInfo, options []fs.OpenOption) (times fileTimes, err error) {
+	times.modified = src.ModTime(ctx)
+	meta, err := fs.GetMetadataOptions(ctx, f, src, options)
+	if err != nil {
+		return times, fmt.Errorf("failed to read metadata from source object: %w", err)
+	}
+	for key, dst := range map[string]*time.Time{"mtime": &times.modified, "btime": &times.created} {
+		if value, ok := meta[key]; ok {
+			t, err := time.Parse(time.RFC3339Nano, value)
+			if err != nil {
+				fs.Debugf(src, "Ignoring metadata %s: %v", key, err)
+				continue
+			}
+			*dst = t
+		}
+	}
+	return times, nil
 }
 
 // workspaceHintHeader names the workspace a by-id request is about. The API
@@ -117,6 +155,31 @@ func errorHandler(resp *http.Response) error {
 	return apiErr
 }
 
+// hasStatus returns whether err is an answer from the API with one of the status
+// codes
+func hasStatus(err error, statusCodes ...int) bool {
+	var apiErr *api.Error
+	return errors.As(err, &apiErr) && slices.Contains(statusCodes, apiErr.StatusCode)
+}
+
+// encodeName returns the name to store leaf under. The server removes white
+// space around names, of which the encoding only takes care of the space. It is
+// an error if there is any other, as the file wouldn't be found again.
+func (f *Fs) encodeName(leaf string) (string, error) {
+	name := f.opt.Enc.FromStandardName(leaf)
+	if trimName(name) != name {
+		return "", fserrors.NoRetryError(fmt.Errorf("can't store %+q as the server removes this white space from the start and end of names", leaf))
+	}
+	return name, nil
+}
+
+// trimName does to a name what the server does
+func trimName(name string) string {
+	return strings.TrimFunc(name, func(r rune) bool {
+		return r == 0xFEFF || (r != 0x85 && unicode.IsSpace(r))
+	})
+}
+
 // The workspace caps the number of in-flight uploads per user. The API
 // refuses an upload/init past that cap with a 400 carrying
 // error_code "concurrent_upload_limit", and documents it as an error to
@@ -124,9 +187,10 @@ func errorHandler(resp *http.Response) error {
 // server marks sessions idle for 10 minutes as failed, so waiting up to
 // that long guarantees progress unless the workspace really is saturated.
 // A 400 is deliberately outside the pacer's retry codes, so the wait
-// lives in initUpload instead of shouldRetry.
+// lives in waitForUploadSlot instead of shouldRetry.
 var (
-	concurrentUploadRetryDelay = 5 * time.Second
+	concurrentUploadRetryDelay = 100 * time.Millisecond // doubled each time
+	concurrentUploadDelayMax   = 5 * time.Second
 	concurrentUploadWaitMax    = 10 * time.Minute
 )
 
@@ -145,14 +209,19 @@ func isConcurrentUploadLimit(err error) bool {
 // listPageSize is the largest page GET /api/files will serve
 const listPageSize = 500
 
-// listFilesAndFolders lists files and folders in a directory
+// listFilesAndFolders lists files and folders in a directory, or those in the
+// trash of the workspace if deleted is set
 //
 // The API pages files (at most listPageSize per page) but returns every
 // folder on each page, so the files from all pages are gathered and the
-// folders are taken from the first page only. Pages are ordered by name,
-// which the API tie-breaks on id, so offsets are stable between requests.
-func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string) (*api.ListResponse, error) {
+// folders are taken from the first page only.
+//
+// Each page starts at the cursor that came with the one before, as a file could
+// be missed by going by page numbers if another is removed meanwhile. The trash
+// only has those though.
+func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string, deleted bool) (*api.ListResponse, error) {
 	var listing *api.ListResponse
+	cursor := ""
 	for page := 1; ; page++ {
 		opts := rest.Opts{
 			Method: "GET",
@@ -161,6 +230,7 @@ func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string) (*api.Lis
 				"workspace_id": {f.opt.WorkspaceID},
 				"per_page":     {strconv.Itoa(listPageSize)},
 				"page":         {strconv.Itoa(page)},
+				"cursor":       {cursor},
 				"sort":         {"name"},
 				"dir":          {"asc"},
 			},
@@ -168,9 +238,13 @@ func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string) (*api.Lis
 		if folderID != "" && folderID != rootID {
 			opts.Parameters["folder_id"] = []string{folderID}
 		}
+		if deleted {
+			opts.Parameters["deleted"] = []string{"1"}
+		}
 
 		var result api.ListResponse
 		err := f.pacer.Call(func() (bool, error) {
+			result = api.ListResponse{}
 			resp, err := f.rest.CallJSON(ctx, &opts, nil, &result)
 			return shouldRetry(ctx, resp, err)
 		})
@@ -185,9 +259,11 @@ func (f *Fs) listFilesAndFolders(ctx context.Context, folderID string) (*api.Lis
 		} else {
 			listing.Files = append(listing.Files, result.Files...)
 		}
-		if page >= result.Pagination.TotalPages || len(result.Files) == 0 {
+		next := result.Pagination.NextCursor
+		if next == "" && (cursor != "" || page >= result.Pagination.TotalPages) {
 			return listing, nil
 		}
+		cursor = next
 	}
 }
 
@@ -208,6 +284,7 @@ func (f *Fs) createFolder(ctx context.Context, name string, parentID string) (*a
 
 	var result api.CreateFolderResponse
 	err := f.pacer.Call(func() (bool, error) {
+		result = api.CreateFolderResponse{}
 		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
 		return shouldRetry(ctx, resp, err)
 	})
@@ -244,6 +321,7 @@ func (f *Fs) removeFolder(ctx context.Context, folderID string, ifEmpty bool) er
 		ExtraHeaders: f.byIDHeaders(),
 	}
 
+	tries := 0
 	for pass := 0; ; pass++ {
 		var result api.DeleteFolderResponse
 		var statusCode int
@@ -252,8 +330,12 @@ func (f *Fs) removeFolder(ctx context.Context, folderID string, ifEmpty bool) er
 			if resp != nil {
 				statusCode = resp.StatusCode
 			}
+			tries++
 			return shouldRetry(ctx, resp, err)
 		})
+		if tries > 1 && statusCode == http.StatusNotFound {
+			return nil // an earlier try did it and only the answer was lost
+		}
 		if err != nil {
 			if ifEmpty && statusCode == http.StatusConflict {
 				return fs.ErrorDirectoryNotEmpty
@@ -278,31 +360,9 @@ func (f *Fs) removeFolder(ctx context.Context, folderID string, ifEmpty bool) er
 // maxFolderPurgePasses bounds the DELETE calls spent purging one folder
 const maxFolderPurgePasses = 1000
 
-// renameFolder renames a folder
-func (f *Fs) renameFolder(ctx context.Context, folderID string, newName string) error {
-	request := api.RenameFolderRequest{Name: newName}
-	opts := rest.Opts{
-		Method:       "PUT",
-		Path:         "/api/folders/" + folderID + "/rename",
-		ExtraHeaders: f.byIDHeaders(),
-	}
-
-	var result api.Response
-	err := f.pacer.Call(func() (bool, error) {
-		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
-		return shouldRetry(ctx, resp, err)
-	})
-	if err != nil {
-		return fmt.Errorf("couldn't rename folder: %w", err)
-	}
-	if !result.OK {
-		return fmt.Errorf("API error: %s", result.Error)
-	}
-	return nil
-}
-
-// moveFolder moves a folder to a new parent
-func (f *Fs) moveFolder(ctx context.Context, folderID string, newParentID string, newName string) (renamed bool, err error) {
+// moveFolder moves a folder to a new parent and, if newName is non-empty,
+// renames it in the same request
+func (f *Fs) moveFolder(ctx context.Context, folderID string, newParentID string, newName string) error {
 	request := api.MoveFolderRequest{Name: newName}
 	if newParentID != "" && newParentID != rootID {
 		request.ParentID = &newParentID
@@ -313,20 +373,28 @@ func (f *Fs) moveFolder(ctx context.Context, folderID string, newParentID string
 		ExtraHeaders: f.byIDHeaders(),
 	}
 
-	var result api.MoveFolderResponse
-	err = f.pacer.Call(func() (bool, error) {
+	var result api.Response
+	err := f.pacer.Call(func() (bool, error) {
 		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
 		return shouldRetry(ctx, resp, err)
 	})
+	if isSamePlace(err) {
+		return nil
+	}
 	if err != nil {
-		return false, fmt.Errorf("couldn't move folder: %w", err)
+		return fmt.Errorf("couldn't move folder: %w", err)
 	}
 	if !result.OK {
-		return false, fmt.Errorf("API error: %s", result.Error)
+		return fmt.Errorf("API error: %s", result.Error)
 	}
-	// Servers that predate the name field ignore it and answer without a
-	// name, leaving the caller to rename separately
-	return newName != "" && result.Name == newName, nil
+	return nil
+}
+
+// isSamePlace returns whether err is that what was to be moved is there
+// already, which is what an earlier try did if only the answer to it was lost
+func isSamePlace(err error) bool {
+	var apiErr *api.Error
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == "same_place"
 }
 
 // deleteFile deletes a file
@@ -344,10 +412,15 @@ func (f *Fs) deleteFile(ctx context.Context, fileID string) error {
 	}
 
 	var result api.DeleteFileResponse
+	tries := 0
 	err := f.pacer.Call(func() (bool, error) {
 		resp, err := f.rest.CallJSON(ctx, &opts, nil, &result)
+		tries++
 		return shouldRetry(ctx, resp, err)
 	})
+	if tries > 1 && hasStatus(err, http.StatusNotFound) {
+		return nil // an earlier try did it and only the answer was lost
+	}
 	if err != nil {
 		return fmt.Errorf("couldn't delete file: %w", err)
 	}
@@ -373,22 +446,28 @@ func (f *Fs) deleteFile(ctx context.Context, fileID string) error {
 	return nil
 }
 
-// renameFile renames a file
-func (f *Fs) renameFile(ctx context.Context, fileID string, newName string) error {
-	request := api.RenameFileRequest{Name: newName}
+// setModified sets the modification time of a file. It returns
+// fs.ErrorCantSetModTime if only uploading the file again may do that: the
+// server is too old, or doesn't take that time or a change of this file.
+func (f *Fs) setModified(ctx context.Context, fileID string, modTime time.Time) error {
+	request := api.SetModifiedRequest{ModifiedAt: modTime.Unix()}
 	opts := rest.Opts{
 		Method:       "PUT",
-		Path:         "/api/files/" + fileID + "/rename",
+		Path:         "/api/files/" + fileID + "/modified",
 		ExtraHeaders: f.byIDHeaders(),
 	}
 
-	var result api.RenameFileResponse
+	var result api.Response
 	err := f.pacer.Call(func() (bool, error) {
 		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
 		return shouldRetry(ctx, resp, err)
 	})
+	if hasStatus(err, http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound) {
+		fs.Debugf(f, "Couldn't set modification time: %v", err)
+		return fs.ErrorCantSetModTime
+	}
 	if err != nil {
-		return fmt.Errorf("couldn't rename file: %w", err)
+		return fmt.Errorf("couldn't set modification time: %w", err)
 	}
 	if !result.OK {
 		return fmt.Errorf("API error: %s", result.Error)
@@ -417,6 +496,9 @@ func (f *Fs) moveFile(ctx context.Context, fileID string, folderID string, newNa
 		resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
 		return shouldRetry(ctx, resp, err)
 	})
+	if isSamePlace(err) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("couldn't move file: %w", err)
 	}
@@ -452,32 +534,33 @@ func (f *Fs) copyFile(ctx context.Context, fileID string, folderID string, name 
 	return &result, nil
 }
 
-// downloadFile downloads a file by its ID
+// downloadURL returns a signed storage URL for a file
 //
-// The download endpoint answers 302 with a presigned R2 URL in Location, so
-// this is two calls. Both go through the rest client, which is built on
-// fshttp, so --timeout, --contimeout, --ca-cert, --no-check-certificate,
-// --user-agent, --bind, --dump and the proxy settings apply to downloads as
-// they do to every other call, and errorHandler and shouldRetry decide the
-// errors and the retries uniformly.
-func (f *Fs) downloadFile(ctx context.Context, fileID string, options []fs.OpenOption) (io.ReadCloser, error) {
-	// NoRedirect stops the client following the 302 with the API's
-	// Authorization header attached. A 302 is not a 2xx, so Call reports it
-	// as an error (having read and closed the body); the Location header
-	// is what actually matters, and finding it clears the error, as in
-	// backend/linkbox.
+// NoRedirect stops the client following the 302 with the API's
+// Authorization header attached. A 302 is not a 2xx, so Call reports it
+// as an error (having read and closed the body); the Location header
+// is what actually matters, and finding it clears the error, as in
+// backend/linkbox.
+func (f *Fs) downloadURL(ctx context.Context, fileID string) (*link, error) {
 	opts := rest.Opts{
 		Method:       "GET",
 		Path:         "/api/files/" + fileID + "/download",
 		ExtraHeaders: f.byIDHeaders(),
 		NoRedirect:   true,
 	}
-	var downloadURL string
+	var l *link
 	err := f.pacer.Call(func() (bool, error) {
+		asked := time.Now()
 		resp, err := f.rest.Call(ctx, &opts)
 		if resp != nil {
 			if location := resp.Header.Get("Location"); location != "" {
-				downloadURL, err = location, nil
+				l, err = newLink(location, asked), nil
+			} else if resp.StatusCode == http.StatusTooManyRequests {
+				// Files that are open come first when more are allowed
+				d, _ := retryAfter(resp)
+				f.ahead.mu.Lock()
+				f.ahead.wait(d + signPause)
+				f.ahead.mu.Unlock()
 			}
 		}
 		return shouldRetry(ctx, resp, err)
@@ -485,93 +568,124 @@ func (f *Fs) downloadFile(ctx context.Context, fileID string, options []fs.OpenO
 	if err != nil {
 		return nil, fmt.Errorf("couldn't get download URL: %w", err)
 	}
-	if downloadURL == "" {
+	if l == nil {
 		return nil, errors.New("no download URL in redirect response")
 	}
-
-	// Fetch the object from the presigned URL. It carries its own
-	// credentials and R2 refuses a request that also has an Authorization
-	// header, so the client-level bearer token is removed by setting the
-	// header empty: the rest client skips a header with an empty value.
-	opts = rest.Opts{
-		Method:       "GET",
-		RootURL:      downloadURL,
-		Options:      options,
-		ExtraHeaders: map[string]string{"Authorization": ""},
-	}
-	var resp *http.Response
-	err = f.pacer.Call(func() (bool, error) {
-		var err error
-		resp, err = f.rest.Call(ctx, &opts)
-		return shouldRetry(ctx, resp, err)
-	})
-	if err != nil {
-		return nil, fmt.Errorf("couldn't download file: %w", err)
-	}
-	return resp.Body, nil
+	return l, nil
 }
 
-// uploadSmallFile uploads a file smaller than 10MB in a single request
-func (f *Fs) uploadSmallFile(ctx context.Context, in io.Reader, sessionID string, size int64, modTime time.Time) (*api.UploadCompleteResponse, error) {
-	opts := rest.Opts{
-		Method:        "PUT",
-		Path:          "/api/upload/" + sessionID,
-		Body:          in,
-		ContentLength: &size,
-		ContentType:   "application/octet-stream",
-		ExtraHeaders:  modTimeHeaders(modTime),
-	}
+const (
+	downloadURLsPath     = "/api/files/download-urls"
+	downloadMarkerHeader = "X-Dosya-Download" // set on every answer from the route
+	downloadURLsMax      = 100                // most files it takes
+)
 
-	// The body is a stream which can't be rewound, so a low level retry
-	// would resend whatever is left of it - nothing - and the server
-	// would store that as an empty file. Don't retry here; rclone's high
-	// level retries redo the whole transfer instead.
-	var result api.UploadCompleteResponse
-	err := f.pacer.CallNoRetry(func() (bool, error) {
-		resp, err := f.rest.CallJSON(ctx, &opts, nil, &result)
+// downloadURLs returns signed storage URLs by file ID, leaving out files that
+// can't be downloaded
+func (f *Fs) downloadURLs(ctx context.Context, fileIDs []string) (map[string]*link, error) {
+	request := api.DownloadURLsRequest{FileIDs: fileIDs}
+	opts := rest.Opts{
+		Method:       "POST",
+		Path:         downloadURLsPath,
+		ExtraHeaders: f.byIDHeaders(),
+	}
+	var result api.DownloadURLsResponse
+	var resp *http.Response
+	var asked time.Time
+	err := f.ahead.pacer.Call(func() (bool, error) {
+		var err error
+		asked = time.Now()
+		resp, err = f.rest.CallJSON(ctx, &opts, &request, &result)
+		if hasStatus(err, http.StatusTooManyRequests) {
+			return false, err // asking for one at a time may work
+		}
 		return shouldRetry(ctx, resp, err)
 	})
+	if resp != nil && resp.StatusCode == http.StatusNotFound && resp.Header.Get(downloadMarkerHeader) != "" {
+		return nil, nil // none of the files
+	}
 	if err != nil {
-		return nil, fmt.Errorf("couldn't upload file: %w", err)
+		return nil, fmt.Errorf("couldn't get download URLs: %w", err)
 	}
 	if !result.OK {
 		return nil, fmt.Errorf("API error: %s", result.Error)
 	}
-	return &result, nil
+	links := make(map[string]*link, len(result.Files))
+	for _, file := range result.Files {
+		if file.URL != "" {
+			links[file.ID] = newLink(file.URL, asked)
+		}
+	}
+	return links, nil
 }
 
-// uploadPart uploads a single part of a multipart upload
-func (f *Fs) uploadPart(ctx context.Context, part []byte, sessionID string, partNumber int) (*api.UploadPartResponse, error) {
-	size := int64(len(part))
+// totalParts returns the parameters to tell the server the number of parts of
+// a file of unknown size, or none if that is 0
+func totalParts(total int) url.Values {
+	if total == 0 {
+		return nil
+	}
+	return url.Values{"total_parts": {strconv.Itoa(total)}}
+}
+
+// uploadPart uploads in as one part of a multipart upload. total is the number
+// of parts if the server doesn't know it yet and this is the last one.
+func (f *Fs) uploadPart(ctx context.Context, in io.ReadSeeker, size int64, sessionID string, partNumber, total int) error {
+	hasher := md5.New()
+	var hashed *readers.CountingReader
 	opts := rest.Opts{
 		Method:        "PUT",
 		Path:          "/api/upload/" + sessionID + "/part/" + strconv.Itoa(partNumber),
+		Parameters:    totalParts(total),
 		ContentLength: &size,
 		ContentType:   "application/octet-stream",
 	}
 
 	var result api.UploadPartResponse
 	err := f.pacer.Call(func() (bool, error) {
-		// A fresh reader per attempt so a retry resends the whole part
-		opts.Body = bytes.NewReader(part)
+		if _, err := in.Seek(0, io.SeekStart); err != nil {
+			return false, err
+		}
+		hasher.Reset()
+		hashed = readers.NewCountingReader(io.TeeReader(in, hasher))
+		// With a Close method the call waits until in is no longer in use
+		opts.Body = io.NopCloser(hashed)
 		resp, err := f.rest.CallJSON(ctx, &opts, nil, &result)
 		return shouldRetry(ctx, resp, err)
 	})
 	if err != nil {
-		return nil, fmt.Errorf("couldn't upload part %d: %w", partNumber, err)
+		return fmt.Errorf("couldn't upload part %d: %w", partNumber, err)
 	}
 	if !result.OK {
-		return nil, fmt.Errorf("API error: %s", result.Error)
+		return fmt.Errorf("API error: %s", result.Error)
 	}
-	return &result, nil
+	if len(result.ETag) != 2*md5.Size {
+		return nil
+	}
+	if hashed.BytesRead() != uint64(size) {
+		// The server had the part from an earlier try and didn't read it
+		if _, err := in.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		hasher.Reset()
+		if _, err := io.Copy(hasher, in); err != nil {
+			return err
+		}
+	}
+	if sum := hex.EncodeToString(hasher.Sum(nil)); sum != result.ETag {
+		return fmt.Errorf("part %d corrupted on transfer: MD5 differs, sent %q but server has %q", partNumber, sum, result.ETag)
+	}
+	return nil
 }
 
-// completeUpload finalizes a multipart upload
-func (f *Fs) completeUpload(ctx context.Context, sessionID string, modTime time.Time) (*api.UploadCompleteResponse, error) {
+// completeUpload finalizes a multipart upload. total is the number of parts if
+// the server may not know it yet.
+func (f *Fs) completeUpload(ctx context.Context, sessionID string, total int, times fileTimes) (*api.UploadCompleteResponse, error) {
 	opts := rest.Opts{
 		Method:       "POST",
 		Path:         "/api/upload/" + sessionID + "/complete",
-		ExtraHeaders: modTimeHeaders(modTime),
+		Parameters:   totalParts(total),
+		ExtraHeaders: times.headers(),
 	}
 
 	var result api.UploadCompleteResponse
@@ -588,17 +702,47 @@ func (f *Fs) completeUpload(ctx context.Context, sessionID string, modTime time.
 	return &result, nil
 }
 
-// initUpload initializes a new upload session
-func (f *Fs) initUpload(ctx context.Context, fileName string, fileSize int64, mimeType string, folderID string, fileID *string) (*api.UploadInitResponse, error) {
-	request := api.UploadInitRequest{
-		WorkspaceID: f.opt.WorkspaceID,
-		FileName:    fileName,
-		FileSize:    fileSize,
-		MimeType:    mimeType,
-		FileID:      fileID,
+// waitForUploadSlot runs call, and when the API refuses it because every
+// upload slot is taken, waits and runs it again until it is accepted or
+// concurrentUploadWaitMax has passed with no other upload from here to wait
+// for. Any other error is returned as is.
+func (f *Fs) waitForUploadSlot(ctx context.Context, fileName string, call func() error) error {
+	deadline := time.Now().Add(concurrentUploadWaitMax)
+	for delay := concurrentUploadRetryDelay; ; delay = min(2*delay, concurrentUploadDelayMax) {
+		err := call()
+		if err == nil {
+			return nil
+		}
+		if !isConcurrentUploadLimit(err) || (time.Now().After(deadline) && len(f.parts) == 0) {
+			return err
+		}
+		fs.Debugf(f, "Upload slots in use, waiting %v before retrying %q: %v", delay, fileName, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
 	}
-	if folderID != "" && folderID != rootID {
-		request.FolderID = &folderID
+}
+
+// initUpload initializes a new upload session in parts. size is -1 if it isn't
+// known.
+func (f *Fs) initUpload(ctx context.Context, size int64, mimeType string, to target) (*api.UploadInitResponse, error) {
+	name, err := to.name()
+	if err != nil {
+		return nil, err
+	}
+	request := api.UploadInitRequest{
+		WorkspaceID:    f.opt.WorkspaceID,
+		FileName:       name,
+		FileSize:       max(size, 0),
+		MimeType:       mimeType,
+		FileID:         to.fileID,
+		ForceMultipart: true,
+		SizeUnknown:    size < 0,
+	}
+	if to.dirID != rootID {
+		request.FolderID = &to.dirID
 	}
 
 	opts := rest.Opts{
@@ -607,25 +751,15 @@ func (f *Fs) initUpload(ctx context.Context, fileName string, fileSize int64, mi
 	}
 
 	var result api.UploadInitResponse
-	deadline := time.Now().Add(concurrentUploadWaitMax)
-	for {
+	err = f.waitForUploadSlot(ctx, name, func() error {
 		result = api.UploadInitResponse{}
-		err := f.pacer.Call(func() (bool, error) {
+		return f.pacer.Call(func() (bool, error) {
 			resp, err := f.rest.CallJSON(ctx, &opts, &request, &result)
 			return shouldRetry(ctx, resp, err)
 		})
-		if err == nil {
-			break
-		}
-		if !isConcurrentUploadLimit(err) || time.Now().After(deadline) {
-			return nil, fmt.Errorf("couldn't init upload: %w", err)
-		}
-		fs.Debugf(f, "Upload slots in use, waiting %v before retrying %q: %v", concurrentUploadRetryDelay, fileName, err)
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("couldn't init upload: %w", ctx.Err())
-		case <-time.After(concurrentUploadRetryDelay):
-		}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("couldn't init upload: %w", err)
 	}
 	if !result.OK {
 		return nil, fmt.Errorf("API error: %s", result.Error)
@@ -633,88 +767,92 @@ func (f *Fs) initUpload(ctx context.Context, fileName string, fileSize int64, mi
 	return &result, nil
 }
 
-// uploadParts reads the source part by part and uploads the parts.
+const (
+	oneShotPath         = "/api/upload/file"
+	clientSHA256Header  = "x-dosya-sha256"
+	oneShotServerMax    = 50 * 1024 * 1024 // most bytes it takes
+	defaultUploadCutoff = fs.SizeSuffix(oneShotServerMax)
+
+	// How much of a file of unknown size is read to see whether one request is
+	// enough for it
+	streamStart = 10 * fs.Mebi
+)
+
+// uploadCutoff is the configured cutoff, clamped to what the server takes and
+// to what there is memory for
+func (f *Fs) uploadCutoff(ctx context.Context) int64 {
+	cutoff := min(int64(f.opt.UploadCutoff), oneShotServerMax)
+	if memory := int64(fs.GetConfig(ctx).MaxBufferMemory); memory > 0 {
+		cutoff = min(cutoff, memory/2)
+	}
+	return cutoff
+}
+
+// uploadOneShot uploads the size bytes of in as a whole file in one request.
 //
-// Part 1 goes on its own: the server creates the R2 multipart upload (and a
-// new file's id and key) when it receives the first part, so parts sent
-// before that has finished would each start an upload of their own. The
-// rest go out opt.UploadConcurrency at a time. A part is only read from the
-// source once a buffer is free, so at most that many parts are held in
-// memory, and a short source is still found by the reader before the part
-// it could not fill is sent.
-func (f *Fs) uploadParts(ctx context.Context, in *readers.CountingReader, sessionID string, size, partSize int64, totalParts int) error {
-	readPart := func(buf []byte, partNum int) ([]byte, error) {
-		currentPartSize := partSize
-		if partNum == totalParts {
-			currentPartSize = size - partSize*int64(totalParts-1)
-		}
-		part := buf[:currentPartSize]
-		if _, err := io.ReadFull(in, part); err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return nil, fmt.Errorf("expected %d bytes in input, but got %d: %w", size, in.BytesRead(), io.ErrUnexpectedEOF)
-			}
-			return nil, fmt.Errorf("failed to read part %d: %w", partNum, err)
-		}
-		return part, nil
-	}
-
-	concurrency := max(f.opt.UploadConcurrency, 1)
-	buffers := make(chan []byte, concurrency)
-	buffers <- make([]byte, partSize)
-	allocated := 1
-
-	first := <-buffers
-	part, err := readPart(first, 1)
+// They are held in memory, so that a retry can send all of them again, and
+// their SHA-256 goes along so the server checks the bytes it stored against
+// the ones that were sent.
+func (f *Fs) uploadOneShot(ctx context.Context, in io.Reader, size int64, mimeType string, to target) (_ *api.UploadCompleteResponse, err error) {
+	name, err := to.name()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := f.uploadPart(ctx, part, sessionID, 1); err != nil {
-		return err
+	// One byte more as it takes another page to find the end of the last one
+	rw := multipart.NewRW().Reserve(size + 1)
+	defer fs.CheckClose(rw, &err)
+	in, wrap := accounting.UnWrap(in) // to account for it when it is sent
+	hasher := sha256.New()
+	n, err := io.CopyN(rw, io.TeeReader(in, hasher), size)
+	if err == io.EOF {
+		return nil, fmt.Errorf("expected %d bytes in input, but got %d: %w", size, n, io.ErrUnexpectedEOF)
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
-	buffers <- first
 
-	// A failed read has to take the parts already in flight down with it,
-	// or they upload to completion while the error waits on Wait.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	g, gCtx := errgroup.WithContext(ctx)
-	var readErr error
-	for partNum := 2; partNum <= totalParts; partNum++ {
-		// Take a free buffer, allocating one while under the limit.
-		var buf []byte
-		select {
-		case buf = <-buffers:
-		default:
-			if allocated < concurrency {
-				buf = make([]byte, partSize)
-				allocated++
-			} else {
-				select {
-				case buf = <-buffers:
-				case <-gCtx.Done():
-				}
+	headers := to.times.headers()
+	headers[clientSHA256Header] = hex.EncodeToString(hasher.Sum(nil))
+	params := url.Values{}
+	params.Set("workspace_id", f.opt.WorkspaceID)
+	params.Set("file_name", name)
+	if mimeType != "" {
+		params.Set("mime_type", mimeType)
+	}
+	if to.dirID != rootID {
+		params.Set("folder_id", to.dirID)
+	}
+	if to.fileID != nil {
+		params.Set("file_id", *to.fileID)
+	}
+	opts := rest.Opts{
+		Method:        "PUT",
+		Path:          oneShotPath,
+		Parameters:    params,
+		ContentLength: &size,
+		ContentType:   "application/octet-stream",
+		ExtraHeaders:  headers,
+	}
+
+	var result api.UploadCompleteResponse
+	err = f.waitForUploadSlot(ctx, name, func() error {
+		return f.pacer.Call(func() (bool, error) {
+			if _, err := rw.Seek(0, io.SeekStart); err != nil {
+				return false, err
 			}
-		}
-		if buf == nil {
-			break // a part failed; its error comes back from Wait
-		}
-		part, err := readPart(buf, partNum)
-		if err != nil {
-			readErr = err
-			cancel()
-			break
-		}
-		g.Go(func() error {
-			defer func() { buffers <- buf }()
-			_, err := f.uploadPart(gCtx, part, sessionID, partNum)
-			return err
+			// With a Close method the call waits until rw is no longer in use
+			opts.Body = io.NopCloser(wrap(rw))
+			result = api.UploadCompleteResponse{}
+			resp, err := f.rest.CallJSON(ctx, &opts, nil, &result)
+			return shouldRetry(ctx, resp, err)
 		})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("couldn't upload file: %w", err)
 	}
-	err = g.Wait()
-	if readErr != nil {
-		return readErr
+	if !result.OK {
+		return nil, fmt.Errorf("API error: %s", result.Error)
 	}
-	return err
+	return &result, nil
 }
 
 // abortUpload retires an upload session the client is giving up on.
@@ -739,70 +877,6 @@ func (f *Fs) abortUpload(ctx context.Context, sessionID string) {
 	if err != nil {
 		fs.Debugf(f, "Couldn't abort upload session %q: %v", sessionID, err)
 	}
-}
-
-// uploadFile handles the full upload flow (small or multipart)
-func (f *Fs) uploadFile(ctx context.Context, in io.Reader, remote string, size int64, modTime time.Time, mimeType string, folderID string, fileID *string) (resp *api.UploadCompleteResponse, err error) {
-	// Both refusals live here so a new file and a new version of an existing
-	// one answer the same way: upload/init needs a byte count up front, and
-	// the server stores no zero-length object.
-	if size < 0 {
-		return nil, errors.New("can't upload files with unknown size")
-	}
-	if size == 0 {
-		return nil, fs.ErrorCantUploadEmptyFiles
-	}
-
-	leaf := f.opt.Enc.FromStandardName(path.Base(remote))
-
-	initResp, err := f.initUpload(ctx, leaf, size, mimeType, folderID, fileID)
-	if err != nil {
-		return nil, err
-	}
-	// A session abandoned here holds one of the workspace's upload slots
-	// until the server's sweep retires it ten minutes later, and rclone's
-	// high-level retry opens a fresh session rather than resuming this one -
-	// so without this, a few failed attempts use up every slot.
-	defer func() {
-		if err != nil {
-			f.abortUpload(ctx, initResp.SessionID)
-		}
-	}()
-
-	// Count what the source actually supplies, so a source which ends
-	// early is reported as an error rather than stored as a truncated
-	// file.
-	counter := readers.NewCountingReader(in)
-
-	// Small file upload (single PUT, no resumable)
-	if initResp.Resumable == nil {
-		resp, err = f.uploadSmallFile(ctx, counter, initResp.SessionID, size, modTime)
-		if err != nil {
-			return nil, err
-		}
-		if got := int64(counter.BytesRead()); got != size {
-			return nil, fmt.Errorf("expected %d bytes in input, but got %d: %w", size, got, io.ErrUnexpectedEOF)
-		}
-		return resp, nil
-	}
-
-	// Multipart upload. Each part is read fully into memory before it is
-	// sent, so a short source is caught before the part goes out and a
-	// part which has to be retried is resent with all of its bytes.
-	partSize := initResp.Resumable.PartSize
-	totalParts := initResp.Resumable.TotalParts
-	// Both bounds matter. partSize*(totalParts-1) >= size means a part would
-	// have nothing to carry; size > partSize*totalParts means the last part
-	// is bigger than partSize, and readPart would slice past its buffer and
-	// panic.
-	if partSize <= 0 || totalParts <= 0 || partSize*int64(totalParts-1) >= size || size > partSize*int64(totalParts) {
-		return nil, fmt.Errorf("invalid multipart layout from server: %d parts of %d bytes for %d bytes", totalParts, partSize, size)
-	}
-	if err = f.uploadParts(ctx, counter, initResp.SessionID, size, partSize, totalParts); err != nil {
-		return nil, err
-	}
-
-	return f.completeUpload(ctx, initResp.SessionID, modTime)
 }
 
 // createShareLink creates a public share link for a file
