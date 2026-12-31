@@ -163,3 +163,32 @@ func TestMoveCopy(t *testing.T) {
 		})
 	})
 }
+
+// TestCreateRoot checks that the root of a union pointing at the root
+// of its upstreams can be made, and written to when the upstream roots
+// don't exist yet, with every create policy
+func TestCreateRoot(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping as -remote set")
+	}
+	ctx := context.Background()
+	for _, policy := range []string{"all", "epall", "epff", "eplfs", "eplno", "eplus", "epmfs", "eprand", "ff", "lfs", "lno", "lus", "mfs", "newest", "rand"} {
+		t.Run(policy, func(t *testing.T) {
+			dirs := MakeTestDirs(t, 2)
+			fsString := fmt.Sprintf(":union,upstreams='%s %s',create_policy=%s:", dirs[0], dirs[1], policy)
+			f, err := fs.NewFs(ctx, fsString)
+			require.NoError(t, err)
+			require.NoError(t, f.Mkdir(ctx, ""))
+
+			fsString = fmt.Sprintf(":union,upstreams='%s/new %s/new',create_policy=%s:", dirs[0], dirs[1], policy)
+			f, err = fs.NewFs(ctx, fsString)
+			require.NoError(t, err)
+			contents := random.String(50)
+			item := fstest.NewItem("file.txt", contents, time.Now())
+			in := bytes.NewBufferString(contents)
+			src := object.NewStaticObjectInfo(item.Path, item.ModTime, item.Size, true, nil, nil)
+			_, err = f.Put(ctx, in, src)
+			require.NoError(t, err)
+		})
+	}
+}
