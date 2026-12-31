@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -435,5 +437,159 @@ func TestStripHeadersOnCrossHostRedirectFn(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "stopped after 10 redirects")
 		require.NotNil(t, resp)
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestClientCallLocking(t *testing.T) {
+	okClient := func() *http.Client {
+		return &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Body:       http.NoBody,
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			}),
+		}
+	}
+
+	t.Run("ConcurrentSetSigner", func(t *testing.T) {
+		api := NewClient(okClient()).SetRoot("https://example.com")
+		signer := func(req *http.Request) error {
+			req.Header.Set("X-Signed", "1")
+			return nil
+		}
+		api.SetSigner(signer)
+
+		var stop atomic.Bool
+		var writerWG sync.WaitGroup
+		writerWG.Add(1)
+		go func() {
+			defer writerWG.Done()
+			for !stop.Load() {
+				api.SetSigner(nil)
+				api.SetSigner(signer)
+			}
+		}()
+
+		var callerWG sync.WaitGroup
+		for range 4 {
+			callerWG.Add(1)
+			go func() {
+				defer callerWG.Done()
+				for range 2000 {
+					_, err := api.Call(context.Background(), &Opts{
+						Method:     http.MethodGet,
+						Path:       "/",
+						NoResponse: true,
+					})
+					assert.NoError(t, err)
+				}
+			}()
+		}
+		callerWG.Wait()
+		stop.Store(true)
+		writerWG.Wait()
+	})
+
+	t.Run("ErrorHandlerMutatesClient", func(t *testing.T) {
+		var sawHeader atomic.Value
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/fail" {
+					return &http.Response{
+						StatusCode: http.StatusInternalServerError,
+						Status:     "500 Internal Server Error",
+						Body:       io.NopCloser(strings.NewReader("err")),
+						Header:     make(http.Header),
+						Request:    req,
+					}, nil
+				}
+				sawHeader.Store(req.Header.Get("X-Error-Handled"))
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Body:       http.NoBody,
+					Header:     make(http.Header),
+					Request:    req,
+				}, nil
+			}),
+		}
+		api := NewClient(client).SetRoot("https://example.com")
+		api.SetErrorHandler(func(resp *http.Response) error {
+			_ = resp.Body.Close()
+			api.SetHeader("X-Error-Handled", "1")
+			return io.ErrUnexpectedEOF
+		})
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := api.Call(context.Background(), &Opts{
+				Method: http.MethodGet,
+				Path:   "/fail",
+			})
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		case <-time.After(2 * time.Second):
+			t.Fatal("Call deadlocked while errorHandler mutated Client")
+		}
+
+		_, err := api.Call(context.Background(), &Opts{
+			Method:     http.MethodGet,
+			Path:       "/ok",
+			NoResponse: true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "1", sawHeader.Load())
+	})
+
+	t.Run("SignerPanic", func(t *testing.T) {
+		api := NewClient(okClient()).SetRoot("https://example.com")
+		api.SetSigner(func(*http.Request) error {
+			panic("signer boom")
+		})
+		require.PanicsWithValue(t, "signer boom", func() {
+			_, _ = api.Call(context.Background(), &Opts{
+				Method:     http.MethodGet,
+				Path:       "/",
+				NoResponse: true,
+			})
+		})
+		api.SetSigner(nil)
+		_, err := api.Call(context.Background(), &Opts{
+			Method:     http.MethodGet,
+			Path:       "/",
+			NoResponse: true,
+		})
+		require.NoError(t, err)
+	})
+
+	t.Run("RoundTripPanic", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				panic("transport boom")
+			}),
+		}
+		api := NewClient(client).SetRoot("https://example.com")
+		require.PanicsWithValue(t, "transport boom", func() {
+			_, _ = api.Call(context.Background(), &Opts{
+				Method:     http.MethodGet,
+				Path:       "/",
+				NoResponse: true,
+			})
+		})
+		api.SetHeader("X-After-Panic", "1")
 	})
 }
