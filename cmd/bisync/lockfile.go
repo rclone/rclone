@@ -32,13 +32,15 @@ func (b *bisyncRun) setLockFile() (err error) {
 	b.setLockFileExpiration()
 	if !b.opt.DryRun {
 		b.lockFile = b.basePath + ".lck"
-		if bilib.FileExists(b.lockFile) {
+		if _, statErr := os.Stat(b.lockFile); statErr == nil {
 			if !b.lockFileIsExpired() {
 				errTip := Color(terminal.MagentaFg, "Tip: this indicates that another bisync run (of these same paths) either is still running or was interrupted before completion. \n")
 				errTip += Color(terminal.MagentaFg, "If you're SURE you want to override this safety feature, you can delete the lock file with the following command, then run bisync again: \n")
 				errTip += fmt.Sprintf(Color(terminal.HiRedFg, "rclone deletefile \"%s\""), b.lockFile)
 				return fmt.Errorf(Color(terminal.RedFg, "prior lock file found: %s \n")+errTip, Color(terminal.HiYellowFg, b.lockFile))
 			}
+		} else if !os.IsNotExist(statErr) {
+			return fmt.Errorf(Color(terminal.RedFg, "cannot check lock file: %s: %w"), b.lockFile, statErr)
 		}
 
 		pidStr := []byte(strconv.Itoa(os.Getpid()))
@@ -97,7 +99,17 @@ func (b *bisyncRun) renewLockFile() {
 func (b *bisyncRun) lockFileIsExpired() bool {
 	if b.lockFile != "" && bilib.FileExists(b.lockFile) {
 		rdf, err := os.Open(b.lockFile)
-		b.handleErr(b.lockFile, "error reading lock file", err, true, true)
+		if err != nil {
+			b.handleErr(b.lockFile, "error reading lock file", err, true, true)
+			if b.opt.MaxLock < basicallyforever {
+				fs.Infof(b.lockFile, Color(terminal.YellowFg, "Lock file is unreadable (open error: %v) and --max-lock is set. Treating as expired."), err)
+				markFailed(b.listing1)
+				markFailed(b.listing2)
+				return true
+			}
+			fs.Errorf(b.lockFile, Color(terminal.RedFg, "Lock file exists, but contents are unreadable. (open error: %v)"), err)
+			return false
+		}
 		dec := json.NewDecoder(rdf)
 		var decodeErr error
 		for {
