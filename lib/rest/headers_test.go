@@ -73,6 +73,12 @@ func TestParseContentRange(t *testing.T) {
 		{in: "bytes 4-2/10", wantErr: true},
 		{in: "bytes 2-10/10", wantErr: true},
 		{in: "bytes */10", wantErr: true},
+		{in: "bytes 0x40-4/10", wantErr: true},
+		{in: "bytes 2-0x4/10", wantErr: true},
+		{in: "bytes 2-4/0x10", wantErr: true},
+		{in: "bytes 2a-4/10", wantErr: true},
+		{in: "bytes 2-4/1_0", wantErr: true},
+		{in: "bytes  2-4/10", wantErr: true},
 	} {
 		got, err := ParseContentRange(test.in)
 		if test.wantErr {

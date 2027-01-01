@@ -59,15 +59,13 @@ func ParseContentRange(value string) (ContentRange, error) {
 // digits 0-9, as the Content-Range grammar requires. Unlike
 // strconv.ParseInt it rejects a leading '+' or '-'.
 func parseDigits(s string) (int64, error) {
-	if s == "" {
-		return 0, errors.New("empty number")
+	// ParseUint rejects a leading '+' or '-', unlike ParseInt, and bitSize
+	// 63 keeps the result within int64.
+	n, err := strconv.ParseUint(s, 10, 63)
+	if err != nil {
+		return 0, err
 	}
-	for _, c := range s {
-		if c < '0' || c > '9' {
-			return 0, fmt.Errorf("invalid digit %q", c)
-		}
-	}
-	return strconv.ParseInt(s, 10, 64)
+	return int64(n), nil
 }
 
 // CheckContentRange checks that a response satisfies a Range open option.
