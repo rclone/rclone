@@ -250,6 +250,29 @@ func TestInternalFindExportFormat(t *testing.T) {
 	}
 }
 
+func TestUpdateMetadataContentTypeSkipGdocs(t *testing.T) {
+	ctx := context.Background()
+	const gdocType = "application/vnd.google-apps.spreadsheet"
+	for _, test := range []struct {
+		name      string
+		skipGdocs bool
+		in        string
+		want      string
+	}{
+		{name: "google docs type", skipGdocs: false, in: gdocType, want: gdocType},
+		{name: "google docs type with skip-gdocs", skipGdocs: true, in: gdocType, want: "text/csv"},
+		{name: "plain type with skip-gdocs", skipGdocs: true, in: "text/plain", want: "text/plain"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := &Fs{opt: Options{SkipGdocs: test.skipGdocs}}
+			info := &drive.File{MimeType: "text/csv"}
+			_, err := f.updateMetadata(ctx, info, fs.Metadata{"content-type": test.in}, false, false)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, info.MimeType)
+		})
+	}
+}
+
 func TestShortcutLoop(t *testing.T) {
 	f := &Fs{}
 	f.dirCache = dircache.New("", "root", f)
