@@ -123,7 +123,7 @@ func (t *transform) parseKeyVal(s string) (err error) {
 		}
 		return nil
 	}
-	split := strings.Split(s, "=")
+	split := strings.SplitN(s, "=", 2)
 	if len(split) != 2 {
 		return errors.New("too many values")
 	}
