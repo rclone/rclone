@@ -153,10 +153,10 @@ func (tr *Transfer) Done(ctx context.Context, err error) {
 
 // Reset allows to switch the Account to another transfer method.
 func (tr *Transfer) Reset(ctx context.Context) {
-	tr.mu.RLock()
+	tr.mu.Lock()
 	acc := tr.acc
 	tr.acc = nil
-	tr.mu.RUnlock()
+	tr.mu.Unlock()
 	ci := fs.GetConfig(ctx)
 
 	if acc != nil {
@@ -176,8 +176,9 @@ func (tr *Transfer) Account(ctx context.Context, in io.ReadCloser) *Account {
 		tr.acc.UpdateReader(ctx, in)
 	}
 	tr.acc.checking = tr.checking
+	acc := tr.acc
 	tr.mu.Unlock()
-	return tr.acc
+	return acc
 }
 
 // TimeRange returns the time transfer started and ended at. If not completed
