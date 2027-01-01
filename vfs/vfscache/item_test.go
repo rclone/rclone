@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -868,4 +869,90 @@ func TestItemHandleCachingStaleReopenReadsRemote(t *testing.T) {
 	n, err = item.ReadAt(buf, 0)
 	require.NoError(t, err)
 	assert.Equal(t, contents, string(buf[:n]))
+}
+
+// blockPutFs blocks the upload of the object called name until
+// release is closed, so the test can rename the item while it is
+// being uploaded. Copy uploads to a "<name>.<hash>.partial" first.
+type blockPutFs struct {
+	fs.Fs
+	name    string
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (f *blockPutFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	if strings.HasPrefix(src.Remote(), f.name+".") {
+		f.once.Do(func() { close(f.started) })
+		<-f.release
+	}
+	return f.Fs.Put(ctx, in, src, options...)
+}
+
+// An item renamed while its writeback upload is in progress must end
+// up under the new name, with no stale object left at the old name
+func TestItemRenameDuringStore(t *testing.T) {
+	const oldName, newName = "old", "new"
+	const contents = "HELLO"
+
+	// Build the cache on the blocking remote, the cache cleaner
+	// reads the remote so it can't be swapped in afterwards
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.WriteBack = 0
+	opt.HandleCaching = 0
+	r := fstest.NewRun(t)
+	blocker := &blockPutFs{
+		Fs:      r.Fremote,
+		name:    oldName,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	avInfos = nil
+	c, err := New(ctx, blocker, &opt, addVirtual)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, c.CleanUp())
+		assertPathNotExist(t, c.root)
+		cancel()
+	})
+
+	item, _ := c.get(oldName)
+	require.NoError(t, item.Open(nil))
+	n, err := item.WriteAt([]byte(contents), 0)
+	require.NoError(t, err)
+	require.Equal(t, len(contents), n)
+
+	// Close does a synchronous store which blocks in Put
+	done := make(chan error, 1)
+	go func() {
+		done <- item.Close(nil)
+	}()
+
+	select {
+	case <-blocker.started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("upload never started")
+	}
+
+	require.NoError(t, item.rename(oldName, newName, nil))
+	close(blocker.release)
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("store never finished")
+	}
+
+	checkObject(t, r, newName, contents)
+	_, err = r.Fremote.NewObject(context.Background(), oldName)
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+
+	item.mu.Lock()
+	dirty := item.info.Dirty
+	item.mu.Unlock()
+	assert.False(t, dirty)
 }
