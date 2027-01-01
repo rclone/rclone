@@ -326,6 +326,43 @@ to start uploading.`,
 			Default:  false,
 			Advanced: true,
 		}, {
+			Name: "md5_metadata_keys",
+			Help: `Ordered list of metadata keys to use for MD5 checksums.
+
+Set this to a comma-separated list of metadata keys without the
+x-amz-meta- prefix (it is removed if present). Keys are case insensitive.
+
+The metadata is read when the ETag is not a usable MD5 (e.g. multipart
+uploads or SSE-KMS/SSE-C), or when the object's metadata has already
+been read. In that case the first valid MD5 in the list is used in
+preference to the ETag. By default, rclone reads metadata MD5 values
+as base64. Set md5_metadata_allow_hex to also accept 32-character
+hexadecimal values.
+
+A supplied list replaces the default md5chksum key. Include md5chksum
+in the list if it should still be read. When rclone would normally write
+MD5 metadata, it writes the MD5 to the first key in this list. If this
+option is not set, rclone preserves the existing md5chksum behavior.
+
+The keys in this list are not returned as metadata, so they are not
+copied to other backends when using --metadata.
+
+Only enable this if you trust the metadata to describe the current
+object contents. Stale or incorrect checksums can cause incorrect
+comparisons.`,
+			Advanced: true,
+		}, {
+			Name: "md5_metadata_allow_hex",
+			Help: `Accept hexadecimal MD5 values in metadata when reading.
+
+By default, rclone only accepts base64-encoded MD5 values in metadata.
+This option also accepts 32-character hexadecimal MD5 values. It only
+affects reading: on upload, rclone stores MD5 metadata as base64 under
+md5chksum, unless md5_metadata_keys is set, in which case it uses the
+first key in that list.`,
+			Default:  false,
+			Advanced: true,
+		}, {
 			Name: "shared_credentials_file",
 			Help: `Path to the shared credentials file.
 
@@ -1130,6 +1167,8 @@ type Options struct {
 	MaxUploadParts              int                  `config:"max_upload_parts"`
 	Hashes                      fs.CommaSepList      `config:"hashes"`
 	DisableChecksum             bool                 `config:"disable_checksum"`
+	MD5MetadataKeys             fs.CommaSepList      `config:"md5_metadata_keys"`
+	MD5MetadataAllowHex         bool                 `config:"md5_metadata_allow_hex"`
 	SharedCredentialsFile       string               `config:"shared_credentials_file"`
 	Profile                     string               `config:"profile"`
 	SessionToken                string               `config:"session_token"`
@@ -1864,6 +1903,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	if opt.BucketACL == "" {
 		opt.BucketACL = opt.ACL
 	}
+	opt.MD5MetadataKeys = normalizeMD5MetadataKeys(opt.MD5MetadataKeys)
 	if opt.SSECustomerKeyBase64 != "" && opt.SSECustomerKey != "" {
 		return nil, errors.New("s3: can't use sse_customer_key and sse_customer_key_base64 at the same time")
 	} else if opt.SSECustomerKeyBase64 != "" {
@@ -4334,6 +4374,49 @@ func s3MetadataToMap(s3Meta map[string]string) map[string]string {
 	return meta
 }
 
+// normalizeMD5MetadataKeys lowercases and trims the keys, removes any
+// x-amz-meta- prefix and drops empty entries
+func normalizeMD5MetadataKeys(keys fs.CommaSepList) fs.CommaSepList {
+	var out fs.CommaSepList
+	for _, key := range keys {
+		key = strings.ToLower(strings.TrimSpace(key))
+		key = strings.TrimPrefix(key, "x-amz-meta-")
+		if key != "" {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+var defaultMD5MetadataKeys = []string{metaMD5Hash}
+
+// md5MetadataKeys returns the metadata keys to read MD5s from in
+// priority order. The first key is the one written on upload.
+func (f *Fs) md5MetadataKeys() []string {
+	if len(f.opt.MD5MetadataKeys) == 0 {
+		return defaultMD5MetadataKeys
+	}
+	return f.opt.MD5MetadataKeys
+}
+
+// parseMD5Metadata returns the MD5 in a metadata value as lowercase hex
+func (f *Fs) parseMD5Metadata(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if f.opt.MD5MetadataAllowHex {
+		if lower := strings.ToLower(value); matchMd5.MatchString(lower) {
+			return lower, nil
+		}
+	}
+	sum, err := base64.StdEncoding.DecodeString(value)
+	if err != nil {
+		return "", err
+	}
+	if len(sum) != md5.Size {
+		return "", errors.New("wrong length")
+	}
+	return hex.EncodeToString(sum), nil
+}
+
 // Convert our metadata back into S3 metadata
 func mapToS3Metadata(meta map[string]string) map[string]string {
 	return meta
@@ -4348,16 +4431,18 @@ func (o *Object) setMetaData(resp *s3.HeadObjectOutput) {
 	o.setMD5FromEtag(deref(resp.ETag))
 	o.setCRC32C(resp.ChecksumCRC32C, resp.ChecksumType)
 	o.meta = s3MetadataToMap(resp.Metadata)
-	// Read MD5 from metadata if present
-	if md5sumBase64, ok := o.meta[metaMD5Hash]; ok {
-		md5sumBytes, err := base64.StdEncoding.DecodeString(md5sumBase64)
-		if err != nil {
-			fs.Debugf(o, "Failed to read md5sum from metadata %q: %v", md5sumBase64, err)
-		} else if len(md5sumBytes) != 16 {
-			fs.Debugf(o, "Failed to read md5sum from metadata %q: wrong length", md5sumBase64)
-		} else {
-			o.md5 = hex.EncodeToString(md5sumBytes)
+	for _, key := range o.fs.md5MetadataKeys() {
+		value, ok := o.meta[key]
+		if !ok {
+			continue
 		}
+		sum, err := o.fs.parseMD5Metadata(value)
+		if err != nil {
+			fs.Debugf(o, "Failed to read md5sum from metadata %q=%q: %v", key, value, err)
+			continue
+		}
+		o.md5 = sum
+		break
 	}
 	if resp.LastModified == nil {
 		o.lastModified = time.Now()
@@ -5231,7 +5316,7 @@ func (o *Object) prepareUpload(ctx context.Context, src fs.ObjectInfo, options [
 					// - a multipart upload
 					// - the Etag is not an MD5, eg when using SSE/SSE-C or directory buckets
 					// provided checksums aren't disabled
-					ui.req.Metadata[metaMD5Hash] = md5sumBase64
+					ui.req.Metadata[o.fs.md5MetadataKeys()[0]] = md5sumBase64
 				}
 			}
 		}
@@ -5609,10 +5694,10 @@ func (o *Object) Metadata(ctx context.Context) (metadata fs.Metadata, err error)
 			if modTime, err := swift.FloatStringToTime(v); err == nil {
 				metadata["mtime"] = modTime.Format(time.RFC3339Nano)
 			}
-		case metaMD5Hash:
-			// don't write hash metadata
 		default:
-			metadata[k] = v
+			if k != metaMD5Hash && !slices.Contains(o.fs.opt.MD5MetadataKeys, k) {
+				metadata[k] = v
+			}
 		}
 	}
 	if o.mimeType != "" {
