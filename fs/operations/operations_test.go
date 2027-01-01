@@ -922,14 +922,14 @@ func TestCopyURL(t *testing.T) {
 
 	// check when reading from regular HTTP server
 	status := 0
-	nameHeader := false
 	headerFilename := "headerfilename.txt"
+	contentDisposition := ""
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if status != 0 {
 			http.Error(w, "an error occurred", status)
 		}
-		if nameHeader {
-			w.Header().Set("Content-Disposition", `attachment; filename="folder\`+headerFilename+`"`)
+		if contentDisposition != "" {
+			w.Header().Set("Content-Disposition", contentDisposition)
 		}
 		_, err := w.Write([]byte(contents))
 		assert.NoError(t, err)
@@ -956,7 +956,7 @@ func TestCopyURL(t *testing.T) {
 	assert.Equal(t, urlFileName, o.Remote())
 
 	// Check header file naming
-	nameHeader = true
+	contentDisposition = `attachment; filename="folder\` + headerFilename + `"`
 	o, err = operations.CopyURL(ctx, r.Fremote, "", ts.URL, true, true, false)
 	require.NoError(t, err)
 	assert.Equal(t, int64(len(contents)), o.Size())
@@ -967,9 +967,18 @@ func TestCopyURL(t *testing.T) {
 	require.Error(t, err)
 
 	// Check header file naming without header set
-	nameHeader = false
+	contentDisposition = ""
 	_, err = operations.CopyURL(ctx, r.Fremote, "file1", ts.URL, true, true, false)
 	require.Error(t, err)
+
+	// Check header file naming with a header that has no usable filename
+	for _, header := range []string{`attachment`, `attachment; filename=""`, `attachment; filename="/"`} {
+		contentDisposition = header
+		_, err = operations.CopyURL(ctx, r.Fremote, "", ts.URL, true, true, false)
+		require.Error(t, err, header)
+		assert.Contains(t, err.Error(), "filename not found in the Content-Disposition header", header)
+	}
+	contentDisposition = ""
 
 	// Check an error is returned for a 404
 	status = http.StatusNotFound

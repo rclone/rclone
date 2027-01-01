@@ -1964,7 +1964,7 @@ func copyURLFn(ctx context.Context, dstFileName string, url string, autoFilename
 		if dstFileNameFromHeader {
 			_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
 			headerFilename := path.Base(strings.ReplaceAll(params["filename"], "\\", "/"))
-			if err != nil || headerFilename == "" {
+			if err != nil || headerFilename == "." || headerFilename == "/" {
 				return fmt.Errorf("CopyURL failed: filename not found in the Content-Disposition header")
 			}
 			fs.DebugfCtx(ctx, headerFilename, "filename found in Content-Disposition header.")
