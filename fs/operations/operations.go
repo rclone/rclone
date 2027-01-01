@@ -2733,10 +2733,28 @@ func SkipDestructive(ctx context.Context, subject any, action string) (skip bool
 		if do, ok := subject.(interface{ Size() int64 }); ok {
 			size = do.Size()
 		}
+		logf := fs.LogfCtx
+		// --dry-run-output applies to dry run only so --interactive keeps its prompts and NOTICE logs
+		if ci.DryRun && ci.DryRunOutput != fs.DryRunOutputLog {
+			logf = fs.DebugfCtx
+			if ci.DryRunOutput == fs.DryRunOutputList {
+				sizeStr := "-"
+				if size >= 0 {
+					sizeStr = SizeString(size, ci.HumanReadable)
+				}
+				name := fmt.Sprintf("%T", subject)
+				switch subject.(type) {
+				case fmt.Stringer, string:
+					name = fmt.Sprint(subject)
+				}
+				// SyncPrintf is progress-aware under -P so lines print cleanly above the stats block
+				SyncPrintf("%9s %s %s\n", sizeStr, action, name)
+			}
+		}
 		if size >= 0 {
-			fs.LogfCtx(ctx, subject, "Skipped %s as %s is set (size %v)", fs.LogValue("skipped", action), flag, fs.LogValue("size", fs.SizeSuffix(size)))
+			logf(ctx, subject, "Skipped %s as %s is set (size %v)", fs.LogValue("skipped", action), flag, fs.LogValue("size", fs.SizeSuffix(size)))
 		} else {
-			fs.LogfCtx(ctx, subject, "Skipped %s as %s is set", fs.LogValue("skipped", action), flag)
+			logf(ctx, subject, "Skipped %s as %s is set", fs.LogValue("skipped", action), flag)
 		}
 	}
 	return skip

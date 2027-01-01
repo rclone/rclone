@@ -118,6 +118,17 @@ var ConfigOptionsInfo = Options{{
 	Help:     "Do a trial run with no permanent changes",
 	Groups:   "Config,Important",
 }, {
+	Name:    "dry_run_output",
+	Default: DryRunOutputLog,
+	Help: `How to show skipped items with --dry-run
+
+- LOG: log each skipped item at NOTICE level (default)
+- LIST: print compact "<size> <action> <path>" lines to standard output instead of NOTICE logs, and log details at DEBUG level
+- NONE: suppress per item output, logging details at DEBUG level only
+
+Only applies with --dry-run; --interactive output is unchanged. In LIST mode sizes follow --human-readable and items without a known size show "-" for size.`,
+	Groups: "Config,Logging",
+}, {
 	Name:     "interactive",
 	ShortOpt: "i",
 	Default:  false,
@@ -628,6 +639,7 @@ type ConfigInfo struct {
 	StatsLogLevel              LogLevel          `config:"stats_log_level"`
 	UseJSONLog                 bool              `config:"use_json_log"`
 	DryRun                     bool              `config:"dry_run"`
+	DryRunOutput               DryRunOutput      `config:"dry_run_output"`
 	Interactive                bool              `config:"interactive"`
 	Links                      bool              `config:"links"`
 	CheckSum                   bool              `config:"checksum"`
