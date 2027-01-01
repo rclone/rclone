@@ -580,6 +580,83 @@ func TestNotFoundInMultistatus(t *testing.T) {
 	assert.Equal(t, fs.ErrorDirNotFound, err)
 }
 
+// TestListPropstatStatusError checks that an item whose properties all fail
+// to load is reported as a listing error instead of appearing absent.
+func TestListPropstatStatusError(t *testing.T) {
+	listing := `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/processing.txt</d:href><d:propstat>
+ <d:prop><d:getcontentlength>10</d:getcontentlength><d:resourcetype/></d:prop>
+ <d:status>HTTP/1.1 425 Too Early</d:status>
+</d:propstat></d:response></d:multistatus>`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "PROPFIND", r.Method)
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, err := io.WriteString(w, listing)
+		require.NoError(t, err)
+	}))
+	defer ts.Close()
+
+	configfile.Install()
+	m := configmap.Simple{"type": "webdav", "url": ts.URL}
+	f, err := webdav.NewFs(context.Background(), remoteName, "", m)
+	require.NoError(t, err)
+
+	_, err = f.List(context.Background(), "")
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "processing.txt")
+	assert.ErrorContains(t, err, "425")
+
+	called := false
+	listP, ok := f.(interface {
+		ListP(context.Context, string, fs.ListRCallback) error
+	})
+	require.True(t, ok)
+	err = listP.ListP(context.Background(), "", func(fs.DirEntries) error {
+		called = true
+		return nil
+	})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "processing.txt")
+	assert.False(t, called)
+}
+
+// TestListPropstatStatusSuccess checks that normal and mixed propstat statuses
+// still produce listed items.
+func TestListPropstatStatusSuccess(t *testing.T) {
+	listing := `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">
+<d:response><d:href>/normal.txt</d:href><d:propstat>
+ <d:prop><d:getcontentlength>10</d:getcontentlength><d:resourcetype/></d:prop>
+ <d:status>HTTP/1.1 200 OK</d:status>
+</d:propstat></d:response>
+<d:response><d:href>/mixed.txt</d:href>
+ <d:propstat><d:prop><d:getcontentlength>20</d:getcontentlength><d:resourcetype/></d:prop>
+  <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+ <d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>
+</d:response></d:multistatus>`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "PROPFIND", r.Method)
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		w.WriteHeader(http.StatusMultiStatus)
+		_, err := io.WriteString(w, listing)
+		require.NoError(t, err)
+	}))
+	defer ts.Close()
+
+	configfile.Install()
+	m := configmap.Simple{"type": "webdav", "url": ts.URL}
+	f, err := webdav.NewFs(context.Background(), remoteName, "", m)
+	require.NoError(t, err)
+
+	entries, err := f.List(context.Background(), "")
+	require.NoError(t, err)
+	var remotes []string
+	for _, entry := range entries {
+		remotes = append(remotes, entry.Remote())
+	}
+	assert.ElementsMatch(t, []string{"normal.txt", "mixed.txt"}, remotes)
+}
+
 // TestNextcloudPublicShareHeader checks X-Requested-With is sent for
 // Nextcloud public shares unless the user overrides it.
 func TestNextcloudPublicShareHeader(t *testing.T) {

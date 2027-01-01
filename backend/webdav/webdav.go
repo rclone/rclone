@@ -953,8 +953,7 @@ func (f *Fs) listAll(ctx context.Context, dir string, directoriesOnly bool, file
 
 		// Check OK
 		if !item.Props.StatusOK() {
-			fs.Debugf(remote, "Ignoring item with bad status %q", item.Props.Status)
-			continue
+			return found, fmt.Errorf("couldn't list item %q: bad status %s", remote, strings.Join(item.Props.Status, ", "))
 		}
 
 		if isDir {
