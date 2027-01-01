@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +18,8 @@ import (
 	"github.com/rclone/rclone/fs/accounting"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
+	"github.com/rclone/rclone/fstest/mockfs"
+	"github.com/rclone/rclone/fstest/mockobject"
 	"github.com/rclone/rclone/lib/random"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -223,6 +227,41 @@ func testArchive(t *testing.T) {
 					})
 				})
 			}
+		})
+	}
+}
+
+// failingObject is an object which can be listed but not read
+type failingObject struct {
+	fs.Object
+}
+
+var errFailingObject = errors.New("can't open")
+
+func (o failingObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	return nil, errFailingObject
+}
+
+// test that a file which can't be read fails the archive and leaves an
+// existing archive alone
+func TestArchiveCreateReadError(t *testing.T) {
+	ctx := context.Background()
+	src, err := mockfs.NewFs(ctx, "src", "", nil)
+	require.NoError(t, err)
+	content := func(name string) fs.Object {
+		return mockobject.New(name).WithContent([]byte("content of "+name), mockobject.SeekModeNone)
+	}
+	src.(*mockfs.Fs).AddObject(content("file1.txt"))
+	src.(*mockfs.Fs).AddObject(failingObject{content("file2.txt")})
+	src.(*mockfs.Fs).AddObject(content("file3.txt"))
+
+	for _, name := range []string{"test.zip", "test.tar", "test.tar.gz"} {
+		t.Run(name, func(t *testing.T) {
+			r := fstest.NewRun(t)
+			old := r.WriteObject(ctx, name, "old archive", t1)
+			err := create.ArchiveCreate(ctx, r.Fremote, name, src, "", "")
+			require.ErrorIs(t, err, errFailingObject)
+			r.CheckRemoteItems(t, old)
 		})
 	}
 }

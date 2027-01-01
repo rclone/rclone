@@ -131,48 +131,51 @@ will make an archive with the contents:
 
 // Globals
 var (
+	// Don't set ContinueOnError for tar. It carries on after a file which
+	// failed part way through, but nothing more can be written to the archive
+	// then, and it doesn't return the error.
 	archiveFormats = map[string]archives.CompressedArchive{
 		"zip": archives.CompressedArchive{
 			Archival: archives.Zip{ContinueOnError: true},
 		},
 		"tar": archives.CompressedArchive{
-			Archival: archives.Tar{ContinueOnError: true},
+			Archival: archives.Tar{},
 		},
 		"tar.gz": archives.CompressedArchive{
 			Compression: archives.Gz{},
-			Archival:    archives.Tar{ContinueOnError: true},
+			Archival:    archives.Tar{},
 		},
 		"tar.bz2": archives.CompressedArchive{
 			Compression: archives.Bz2{},
-			Archival:    archives.Tar{ContinueOnError: true},
+			Archival:    archives.Tar{},
 		},
 		"tar.lz": archives.CompressedArchive{
 			Compression: archives.Lzip{},
-			Archival:    archives.Tar{ContinueOnError: true},
+			Archival:    archives.Tar{},
 		},
 		"tar.lz4": archives.CompressedArchive{
 			Compression: archives.Lz4{},
-			Archival:    archives.Tar{ContinueOnError: true},
+			Archival:    archives.Tar{},
 		},
 		"tar.xz": archives.CompressedArchive{
 			Compression: archives.Xz{},
-			Archival:    archives.Tar{ContinueOnError: true},
+			Archival:    archives.Tar{},
 		},
 		"tar.zst": archives.CompressedArchive{
 			Compression: archives.Zstd{},
-			Archival:    archives.Tar{ContinueOnError: true},
+			Archival:    archives.Tar{},
 		},
 		"tar.br": archives.CompressedArchive{
 			Compression: archives.Brotli{},
-			Archival:    archives.Tar{ContinueOnError: true},
+			Archival:    archives.Tar{},
 		},
 		"tar.sz": archives.CompressedArchive{
 			Compression: archives.Sz{},
-			Archival:    archives.Tar{ContinueOnError: true},
+			Archival:    archives.Tar{},
 		},
 		"tar.mz": archives.CompressedArchive{
 			Compression: archives.MinLZ{},
-			Archival:    archives.Tar{ContinueOnError: true},
+			Archival:    archives.Tar{},
 		},
 	}
 	archiveExtensions = map[string]string{
