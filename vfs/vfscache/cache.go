@@ -427,11 +427,22 @@ func (c *Cache) Rename(name string, newName string, newObj fs.Object) (err error
 
 	// Move the item in the cache
 	c.mu.Lock()
+	oldItem := c.item[newName]
+	if oldItem == item {
+		oldItem = nil
+	}
 	if item, ok := c.item[name]; ok {
 		c.item[newName] = item
 		delete(c.item, name)
 	}
 	c.mu.Unlock()
+
+	// Displace any item previously cached at newName: the cache file
+	// and metadata there belong to the renamed item now, and the old
+	// item may still be referenced by open file handles
+	if oldItem != nil {
+		oldItem.displace()
+	}
 
 	fs.Infof(name, "vfs cache: renamed in cache to %q", newName)
 	return nil
