@@ -616,3 +616,32 @@ func TestNextcloudPublicShareHeader(t *testing.T) {
 		})
 	}
 }
+
+// TestHTMLResponseIsNotAnEmptyDirectory checks that a PROPFIND answered with a
+// well formed HTML page and status 200 - an expired login page, say - is
+// reported as an error. Parsed as a multistatus it looks like a directory with
+// no entries, which lets a sync delete the files in the destination.
+func TestHTMLResponseIsNotAnEmptyDirectory(t *testing.T) {
+	const page = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>Sign in</body></html>`
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "PROPFIND", r.Method)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, err := fmt.Fprint(w, page)
+		require.NoError(t, err)
+	}))
+	defer ts.Close()
+
+	configfile.Install()
+	m := configmap.Simple{
+		"type": "webdav",
+		"url":  ts.URL,
+	}
+	ctx := context.Background()
+
+	f, err := webdav.NewFs(ctx, remoteName, "", m)
+	if err == nil {
+		_, err = f.List(ctx, "")
+	}
+	assert.Error(t, err, "an HTML page answering PROPFIND must not be read as an empty directory")
+}
