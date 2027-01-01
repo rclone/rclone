@@ -234,7 +234,10 @@ func (r *chargenReader) Read(p []byte) (n int, err error) {
 // fileName creates a unique random file or directory name
 func fileName() (name string) {
 	for {
-		length := randSource.Intn(maxFileNameLength-minFileNameLength) + minFileNameLength
+		length := minFileNameLength
+		if maxFileNameLength > minFileNameLength {
+			length += randSource.Intn(maxFileNameLength - minFileNameLength)
+		}
 		name = random.StringFn(length, randSource)
 		if _, found := fileNames[name]; !found {
 			break
