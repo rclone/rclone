@@ -1,6 +1,7 @@
 package bisync
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"runtime"
@@ -101,6 +102,9 @@ func encode(s string) string {
 
 // prettyprint formats JSON for improved readability in debug logs
 func prettyprint(in any, label string, level fs.LogLevel) {
+	if fs.GetConfig(context.Background()).LogLevel < level {
+		return // marshalling is slow for large listings
+	}
 	inBytes, err := json.MarshalIndent(in, "", "\t")
 	if err != nil {
 		fs.Debugf(nil, "failed to marshal input: %v", err)

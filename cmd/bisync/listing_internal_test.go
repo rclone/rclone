@@ -2,6 +2,7 @@ package bisync
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,41 @@ func TestFileListPut(t *testing.T) {
 			assert.True(t, test.modtime.Equal(ls.getTime("file")), "got %v, want %v", ls.getTime("file"), test.modtime)
 			assert.EqualValues(t, 2, ls.getSize("file"))
 		})
+	}
+}
+
+func TestFileListRemove(t *testing.T) {
+	ls := newFileList()
+	put := func(file string) { ls.put(file, 1, time.Time{}, "", "-", "-") }
+	for _, file := range []string{"a", "b", "c", "d"} {
+		put(file)
+	}
+	ls.remove("b")
+	ls.remove("b")
+	ls.remove("missing")
+	ls.remove("c")
+	assert.False(t, ls.has("b"))
+	put("c") // put back before compact
+	put("e")
+	ls.compact()
+	assert.Equal(t, []string{"a", "c", "d", "e"}, ls.list)
+	assert.Len(t, ls.info, 4)
+	put("b") // put back after compact
+	ls.compact()
+	assert.Equal(t, []string{"a", "c", "d", "e", "b"}, ls.list)
+}
+
+func BenchmarkFileListRemove(b *testing.B) {
+	const n = 20000
+	for b.Loop() {
+		ls := newFileList()
+		for i := range n {
+			ls.put(fmt.Sprintf("dir/file%06d", i), 1, time.Time{}, "", "-", "-")
+		}
+		for i := n / 2; i < n; i++ {
+			ls.remove(ls.list[i])
+		}
+		ls.compact()
 	}
 }
 
