@@ -1746,6 +1746,7 @@ use.
 Rclone also supports the standard HTTP proxy environment variables
 which it will pick up automatically. This is the way the HTTP proxy
 will normally be set but this flag can be used to override it.
+See the [proxy setup examples](/faq/#can-i-use-rclone-with-an-http-proxy).
 
 With the [rc](/rc/) this can be set for a single call with `_config`,
 or changed with `options/set`, for example
