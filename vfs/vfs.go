@@ -23,11 +23,15 @@ package vfs
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,6 +46,7 @@ import (
 	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/fs/walk"
 	"github.com/rclone/rclone/vfs/vfscache"
+	"github.com/rclone/rclone/vfs/vfscache/writeback"
 	"github.com/rclone/rclone/vfs/vfscommon"
 )
 
@@ -70,6 +75,8 @@ type Node interface {
 	SetSys(any)
 	Aux(owner any) any
 	SetAux(owner, value any)
+	UID() uint32
+	GID() uint32
 }
 
 // Check interfaces
@@ -182,8 +189,17 @@ type VFS struct {
 	root        *Dir
 	Opt         vfscommon.Options
 	cache       *vfscache.Cache
+	permWB      *writeback.WriteBack // holds permission metadata for writeback
 	cancel      context.CancelFunc
 	cancelCache context.CancelFunc
+
+	// pending POSIX permission changes buffered for writeback, keyed by
+	// remote path so they survive the directory cache being re-read (a
+	// node can be recreated by a re-stat, so the pending state must not
+	// live on the node itself)
+	permMu      sync.Mutex
+	pendingPerm map[string]fs.Metadata      // remote path → pending permission keys
+	permHandles map[string]writeback.Handle // remote path → writeback queue handle
 	usageMu     sync.Mutex
 	usageTime   time.Time
 	usage       *fs.Usage
@@ -243,6 +259,26 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	}
 	// Put the VFS into the active cache
 	active[configName] = append(active[configName], vfs)
+
+	// Queue for buffering permission metadata writes. This is separate
+	// from the file content cache so it works regardless of cache mode.
+	if vfs.Opt.Permissions {
+		// --vfs-permissions works through the backend metadata framework:
+		// the mode/uid/gid keys round-trip on any metadata-capable remote,
+		// but only backends which store those keys themselves (e.g. local
+		// as xattrs) interpret them. Warn so this isn't a silent no-op.
+		ft := f.Features()
+		if !ft.ReadMetadata || !ft.WriteMetadata {
+			fs.Logf(f, "--vfs-permissions is set but this remote doesn't support metadata so permissions won't be read or written - see --vfs-permissions")
+		} else if ft.IsLocal && runtime.GOOS == "windows" {
+			fs.Logf(f, "--vfs-permissions is set but the local backend on Windows cannot store mode or uid/gid (only the read-only bit of mode is honoured) - see --vfs-permissions")
+		} else if !metadataSupportsPermissions(f) {
+			fs.Logf(f, "--vfs-permissions is set but this remote doesn't store mode/uid/gid itself - permissions only appear if they arrived in the metadata (e.g. from a POSIX source)")
+		}
+		vfs.permWB = writeback.New(vfs.ctx, &vfs.Opt)
+		vfs.pendingPerm = make(map[string]fs.Metadata)
+		vfs.permHandles = make(map[string]writeback.Handle)
+	}
 
 	// Create root directory
 	vfs.root = newDir(vfs, f, nil, fsDir)
@@ -335,6 +371,13 @@ func (vfs *VFS) Stats() (out rc.Params) {
 	if vfs.cache != nil {
 		out["diskCache"] = vfs.cache.Stats()
 	}
+	if vfs.permWB != nil {
+		uploadsInProgress, uploadsQueued := vfs.permWB.Stats()
+		out["permWriteBack"] = rc.Params{
+			"uploadsInProgress": uploadsInProgress,
+			"uploadsQueued":     uploadsQueued,
+		}
+	}
 	return out
 }
 
@@ -426,6 +469,10 @@ func (vfs *VFS) Shutdown() {
 	activeMu.Unlock()
 
 	vfs.shutdownCache()
+
+	// Write back any buffered permission changes before the background
+	// goroutines are cancelled so a graceful shutdown persists them.
+	vfs.FlushPermissions()
 
 	// Cancel any background go routines
 	vfs.cancel()
@@ -782,20 +829,41 @@ func (vfs *VFS) Chtimes(name string, atime time.Time, mtime time.Time) error {
 	return nil
 }
 
-// Chmod changes the mode of the named file.
+// Chmod changes the permission bits of the named file or directory.
 //
-// If name is a symlink the mode of the link itself is changed, not
-// its target (like lchmod). It does not follow the link, so it works
-// on symlinks whose target doesn't exist.
+// Changing a file's mode bits is not supported (so this returns ENOSYS),
+// as the object metadata has no way to represent them. If name is a
+// symlink the permission of the link itself is changed, not its target
+// (like lchmod). It does not follow the link, so it works on symlinks
+// whose target doesn't exist.
 //
-// The VFS doesn't store file permissions so currently this returns
-// ENOSYS if the file exists and ENOENT if it doesn't.
+// When --vfs-permissions is enabled the permissions are stored in the object
+// metadata, so this can change them. The change is applied to the in-memory
+// permissions immediately (so it is visible locally at once) and the new value
+// is buffered and written back to the object metadata once --vfs-write-back
+// elapses, just like a file data write. It returns ENOSYS if the file exists
+// but can't have its permissions changed and ENOENT if it doesn't.
 func (vfs *VFS) Chmod(name string, mode os.FileMode) error {
-	_, err := vfs.Stat(name)
+	if vfs.Opt.ReadOnly {
+		return EROFS
+	}
+	node, err := vfs.Stat(name)
 	if err != nil {
 		return err
 	}
-	return ENOSYS
+	if !vfs.Opt.Permissions {
+		return ENOSYS
+	}
+	fileType := os.FileMode(0o100000) // regular file
+	if node.IsDir() {
+		fileType = os.FileMode(0o040000)
+	} else if f, ok := node.(*File); ok && f.isLink {
+		fileType = os.FileMode(0o120000)
+	}
+	mode = os.FileMode(uint32(mode)&0o7777) | fileType
+	return vfs.setPermMetadata(node, func(metadata fs.Metadata) {
+		metadata[fs.MetadataKeyMode] = fmt.Sprintf("%0o", uint32(mode))
+	})
 }
 
 // Chown changes the uid and gid of the named file.
@@ -804,14 +872,221 @@ func (vfs *VFS) Chmod(name string, mode os.FileMode) error {
 // not its target (like lchown). It does not follow the link, so it
 // works on symlinks whose target doesn't exist.
 //
-// The VFS doesn't store file ownership so currently this returns
-// ENOSYS if the file exists and ENOENT if it doesn't.
+// When --vfs-permissions is enabled the ownership is stored in the object
+// metadata, so this can change it. The change is applied to the in-memory
+// ownership immediately and the new value is buffered and written back to the
+// object metadata once --vfs-write-back elapses, just like a file data write.
+// It returns ENOSYS if the file exists but can't have its ownership changed and
+// ENOENT if it doesn't. A uid or gid of -1 leaves that field unchanged.
 func (vfs *VFS) Chown(name string, uid, gid int) error {
-	_, err := vfs.Stat(name)
+	if vfs.Opt.ReadOnly {
+		return EROFS
+	}
+	node, err := vfs.Stat(name)
 	if err != nil {
 		return err
 	}
-	return ENOSYS
+	if !vfs.Opt.Permissions {
+		return ENOSYS
+	}
+	return vfs.setPermMetadata(node, func(metadata fs.Metadata) {
+		if uid >= 0 {
+			metadata[fs.MetadataKeyUID] = strconv.Itoa(uid)
+		}
+		if gid >= 0 {
+			metadata[fs.MetadataKeyGID] = strconv.Itoa(gid)
+		}
+	})
+}
+
+// setPermMetadata buffers a POSIX permission change for the node's object so
+// it is written back to the object metadata once --vfs-write-back elapses.
+//
+// The update function is called with a fresh metadata map that it fills with
+// the permission keys that changed; only those keys are written back, letting
+// the backend merge them without clobbering other user metadata.
+//
+// It applies the change to the in-memory node permissions immediately so it is
+// visible locally at once. It returns ENOSYS if the object can't have its
+// metadata set in place.
+func (vfs *VFS) setPermMetadata(node Node, update func(fs.Metadata)) error {
+	pw, ok := node.(permWritable)
+	if !ok {
+		return ENOSYS
+	}
+	// If the entry is known and can't have its metadata set in place, fail
+	// now rather than silently dropping the change at write back time.
+	if entry := node.DirEntry(); entry != nil {
+		if _, ok := entry.(fs.SetMetadataer); !ok {
+			return ENOSYS
+		}
+	}
+	keys := make(fs.Metadata)
+	update(keys)
+	pw._setPermKeys(keys)
+	return nil
+}
+
+// _enqueuePerm adds (or re-arms) a permission writeback for the node in the
+// VFS permission writeback queue, returning the handle to store on the node.
+func (vfs *VFS) _enqueuePerm(handle writeback.Handle, name string, putFn writeback.PutFn) writeback.Handle {
+	if vfs.permWB == nil {
+		return handle
+	}
+	return vfs.permWB.Add(handle, name, 0, true, putFn)
+}
+
+// pendingSetPerm records buffered permission keys for the object at the given
+// remote path and (re)queues them for writeback. Keying by path means the
+// buffered state survives the directory cache being re-read, and repeated
+// changes to the same object coalesce into a single write.
+func (vfs *VFS) pendingSetPerm(path string, keys fs.Metadata) {
+	vfs.permMu.Lock()
+	pending := vfs.pendingPerm[path]
+	if pending == nil {
+		pending = make(fs.Metadata, len(keys))
+		vfs.pendingPerm[path] = pending
+	}
+	for k, v := range keys {
+		pending[k] = v
+	}
+	handle := vfs.permHandles[path]
+	vfs.permMu.Unlock()
+
+	handle = vfs._enqueuePerm(handle, path, func(ctx context.Context) error {
+		return vfs._flushPerm(ctx, path)
+	})
+	vfs.permMu.Lock()
+	vfs.permHandles[path] = handle
+	vfs.permMu.Unlock()
+}
+
+// pendingPermFor returns a copy of the pending permission keys for the object
+// at the given path, or nil if there are none.
+func (vfs *VFS) pendingPermFor(path string) fs.Metadata {
+	vfs.permMu.Lock()
+	defer vfs.permMu.Unlock()
+	p := vfs.pendingPerm[path]
+	if p == nil {
+		return nil
+	}
+	return maps.Clone(p)
+}
+
+// _flushPerm writes the pending permission keys for the object at the given
+// path to its object metadata. It is called by the writeback queue once the
+// keys expire, or directly when the object materializes after a write.
+//
+// The pending keys are merged into the existing object metadata before the
+// write so the change works on backends whose SetMetadata replaces the whole
+// metadata map rather than merging per-key.
+//
+// It returns a non-nil error only for transient failures so the writeback
+// queue can retry; permanent conditions drop the pending keys.
+func (vfs *VFS) _flushPerm(ctx context.Context, path string) error {
+	keys := vfs.pendingPermFor(path)
+	if len(keys) == 0 {
+		return nil
+	}
+	node, err := vfs.Stat(path)
+	if err != nil {
+		// The node no longer exists so drop the pending keys.
+		vfs.delPendingPerm(path)
+		return nil
+	}
+	entry := node.DirEntry()
+	if entry == nil {
+		// The object is not materialized yet (the file is still being
+		// written); the pending keys stay and will be flushed when the
+		// object appears.
+		return nil
+	}
+	setter, ok := entry.(fs.SetMetadataer)
+	if !ok {
+		vfs.delPendingPerm(path)
+		return nil
+	}
+	// Merge the pending permission keys into the existing object metadata so
+	// that a SetMetadata which replaces the whole map doesn't wipe out other
+	// user metadata. Backends which merge per-key are unaffected.
+	metadata, err := fs.GetMetadata(ctx, entry)
+	if err != nil {
+		return err
+	}
+	if metadata == nil {
+		metadata = fs.Metadata{}
+	} else {
+		metadata = maps.Clone(metadata)
+	}
+	metadata.Merge(keys)
+	err = setter.SetMetadata(ctx, metadata)
+	if err != nil {
+		if errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorNotImplemented) {
+			// The object is gone or can't be changed so drop the keys.
+			vfs.delPendingPerm(path)
+			return nil
+		}
+		return err
+	}
+	vfs.delPendingPerm(path)
+	return nil
+}
+
+// delPendingPerm removes the pending permission state for the given path.
+func (vfs *VFS) delPendingPerm(path string) {
+	vfs.permMu.Lock()
+	delete(vfs.pendingPerm, path)
+	delete(vfs.permHandles, path)
+	vfs.permMu.Unlock()
+}
+
+// flushPerms immediately writes any pending permission keys for the path to
+// the object metadata. It is used once a file's object materializes after a
+// write so that a permission change made while it was being written is
+// persisted at upload time.
+func (vfs *VFS) flushPerms(path string) {
+	if vfs.permWB == nil || !vfs.Opt.Permissions {
+		return
+	}
+	// If the write fails transitorily, re-queue for the writeback to retry.
+	if err := vfs._flushPerm(vfs.ctx, path); err != nil {
+		vfs.permMu.Lock()
+		handle := vfs.permHandles[path]
+		h := vfs._enqueuePerm(handle, path, func(ctx context.Context) error {
+			return vfs._flushPerm(ctx, path)
+		})
+		vfs.permHandles[path] = h
+		vfs.permMu.Unlock()
+	}
+}
+
+// FlushPermissions forces any buffered permission metadata changes to be
+// written back to the remote immediately, waiting for them to complete, and
+// returns the number flushed.
+func (vfs *VFS) FlushPermissions() int {
+	if vfs.permWB == nil {
+		return 0
+	}
+	return vfs.permWB.Flush()
+}
+
+// metadataSupportsPermissions reports whether the backend advertises that it
+// stores the mode, uid and gid keys itself, by checking its registered
+// metadata help. Backends which don't declare the keys (most cloud remotes)
+// still round-trip the keys if they arrived via the metadata framework, but
+// don't interpret them.
+func metadataSupportsPermissions(f fs.Fs) bool {
+	ri := fs.FindFromFs(f)
+	if ri == nil || ri.MetadataInfo == nil {
+		// Can't tell, so assume the keys may be present.
+		return true
+	}
+	for _, key := range []string{fs.MetadataKeyMode, fs.MetadataKeyUID, fs.MetadataKeyGID} {
+		if _, ok := ri.MetadataInfo.System[key]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // mkdir creates a new directory with the specified name and permission bits

@@ -59,6 +59,9 @@ type File struct {
 	nwriters         atomic.Int32                    // len(writers)
 	appendMode       bool                            // file was opened with O_APPEND
 	isLink           bool                            // file represents a symlink
+
+	permsLoaded atomic.Bool    // whether perms has been resolved from metadata
+	perms       permissionInfo // POSIX perms from object metadata (see permsLoaded)
 }
 
 // newFile creates a new File
@@ -122,17 +125,93 @@ func (f *File) setSymlink() {
 
 // Mode bits of the file or directory - satisfies Node interface
 func (f *File) Mode() (mode os.FileMode) {
+	f._loadPerms()
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	if f.isLink {
 		mode = os.FileMode(f.d.vfs.Opt.LinkPerms)
+		if f.perms.hasMode {
+			mode = f.perms.mode | os.ModeSymlink
+		}
 	} else {
 		mode = os.FileMode(f.d.vfs.Opt.FilePerms)
+		if f.perms.hasMode {
+			mode = f.perms.mode
+		}
 		if f.appendMode {
 			mode |= os.ModeAppend
 		}
 	}
 	return mode
+}
+
+// _loadPerms reads the POSIX permissions from the object metadata and caches
+// them if the VFS is configured to use them and they haven't been resolved
+// yet.
+//
+// It must be called without the File lock held; f.perms is then read under
+// the lock.
+func (f *File) _loadPerms() {
+	if !f.d.vfs.Opt.Permissions || f.o == nil || f.permsLoaded.Load() {
+		return
+	}
+	pi, _, err := permissionsFromEntry(f.ctx, f.o)
+	if err != nil {
+		fs.Debugf(f, "failed to read permissions from metadata: %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.perms = pi
+	// Overlay any permission changes that are buffered for writeback so a
+	// node recreated by a re-stat still shows the pending values locally.
+	if pending := f.d.vfs.pendingPermFor(f._path()); pending != nil {
+		f.perms.applyMetadata(pending)
+	}
+	f.permsLoaded.Store(true)
+}
+
+// _setPermKeys applies the given permission keys to the in-memory
+// permissions so the change is visible immediately, and buffers them for
+// writeback to the object metadata.
+//
+// It must only be called when the VFS has permissions enabled.
+func (f *File) _setPermKeys(keys fs.Metadata) {
+	f.mu.Lock()
+	f.perms.applyMetadata(keys)
+	f.permsLoaded.Store(true)
+	f.mu.Unlock()
+	f.d.vfs.pendingSetPerm(f.Path(), keys)
+}
+
+// _flushPermKeys writes this file's buffered permission keys to the object
+// metadata. It is called once the file's object is available (after a write)
+// so a permission change made while the file was being written is persisted
+// at upload time. It re-queues on a transient failure for the writeback to
+// retry.
+func (f *File) _flushPermKeys() {
+	f.d.vfs.flushPerms(f._path())
+}
+
+// UID returns the user ID of the file - satisfies os.FileInfo/Node
+func (f *File) UID() uint32 {
+	f._loadPerms()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.perms.hasUID {
+		return f.perms.uid
+	}
+	return f.d.vfs.Opt.UID
+}
+
+// GID returns the group ID of the file - satisfies os.FileInfo/Node
+func (f *File) GID() uint32 {
+	f._loadPerms()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.perms.hasGID {
+		return f.perms.gid
+	}
+	return f.d.vfs.Opt.GID
 }
 
 // Name (base) of the directory - satisfies Node interface
@@ -546,6 +625,20 @@ func (f *File) setObject(o fs.Object) {
 
 	// Release File.mu before calling Dir method
 	d.addObject(f)
+
+	// The object has now materialized so flush any permission changes
+	// that were buffered while the file was being written.
+	f.reflushPerms()
+}
+
+// reflushPerms writes buffered permission changes for the file to the object
+// metadata now. It is called once the file's object becomes available (after
+// a write), so a permission change made while the file was being written is
+// persisted at upload time.
+func (f *File) reflushPerms() {
+	if f.d.vfs.Opt.Permissions {
+		f._flushPermKeys()
+	}
 }
 
 // Update the object but don't update the directory cache - for use by

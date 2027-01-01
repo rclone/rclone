@@ -516,6 +516,34 @@ func TestWriteBackGetStats(t *testing.T) {
 
 }
 
+// TestWriteBackFlush checks that Flush forces all queued items to
+// upload now and waits for them to complete.
+func TestWriteBackFlush(t *testing.T) {
+	wb, cancel := newTestWriteBack(t)
+	defer cancel()
+
+	pi1 := newPutItem(t)
+	pi2 := newPutItem(t)
+	wb.Add(0, "one", 10, true, pi1.put)
+	wb.Add(0, "two", 10, true, pi2.put)
+
+	flushed := make(chan int)
+	go func() {
+		flushed <- wb.Flush()
+	}()
+
+	// The put functions block so feed them to let the Flush complete
+	<-pi1.started
+	<-pi2.started
+	pi1.finish(nil)
+	pi2.finish(nil)
+
+	assert.Equal(t, 2, <-flushed)
+	inProgress, queued := wb.Stats()
+	assert.Equal(t, 0, queued)
+	assert.Equal(t, 0, inProgress)
+}
+
 func TestWriteBackQueue(t *testing.T) {
 	wb, cancel := newTestWriteBack(t)
 	defer cancel()
