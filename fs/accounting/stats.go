@@ -57,6 +57,7 @@ type StatsInfo struct {
 	deletesSize           int64
 	deletedDirs           int64
 	updatedDirs           int64
+	mergedDirs            int64
 	inProgress            *inProgress
 	startedTransfers      []*Transfer   // currently active transfers
 	oldTimeRanges         timeRanges    // a merged list of time ranges for the transfers
@@ -131,6 +132,7 @@ func (s *StatsInfo) RemoteStats(short bool) (out rc.Params, err error) {
 	out["deletes"] = s.deletes
 	out["deletedDirs"] = s.deletedDirs
 	out["updatedDirs"] = s.updatedDirs
+	out["mergedDirs"] = s.mergedDirs
 	out["renames"] = s.renames
 	out["listed"] = s.listed
 	out["elapsedTime"] = time.Since(s.startTime).Seconds()
@@ -495,6 +497,9 @@ func (s *StatsInfo) String() string {
 		if s.updatedDirs != 0 {
 			_, _ = fmt.Fprintf(buf, "Updated dirs:  %10d\n", s.updatedDirs)
 		}
+		if s.mergedDirs != 0 {
+			_, _ = fmt.Fprintf(buf, "Merged dirs:   %10d\n", s.mergedDirs)
+		}
 		if s.renames != 0 {
 			_, _ = fmt.Fprintf(buf, "Renamed:       %10d\n", s.renames)
 		}
@@ -714,6 +719,14 @@ func (s *StatsInfo) UpdatedDirs(updatedDirs int64) int64 {
 	return s.updatedDirs
 }
 
+// MergedDirs updates the stats for mergedDirs
+func (s *StatsInfo) MergedDirs(mergedDirs int64) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mergedDirs += mergedDirs
+	return s.mergedDirs
+}
+
 // Renames updates the stats for renames
 func (s *StatsInfo) Renames(renames int64) int64 {
 	s.mu.Lock()
@@ -747,6 +760,7 @@ func (s *StatsInfo) ResetCounters() {
 	s.deletesSize = 0
 	s.deletedDirs = 0
 	s.updatedDirs = 0
+	s.mergedDirs = 0
 	s.renames = 0
 	s.listed = 0
 	s.startedTransfers = nil
