@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -162,4 +164,41 @@ func TestMoveCopy(t *testing.T) {
 			assert.Equal(t, fileMemory.Size, obj.Size())
 		})
 	})
+}
+
+// Purge must act on the upstreams which have the directory, not on
+// those which have the root
+func TestPurge(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping as -remote set")
+	}
+	ctx := context.Background()
+	dirs := MakeTestDirs(t, 2)
+	// epmfs prefers the first upstream when choosing by the root
+	f, err := fs.NewFs(ctx, fmt.Sprintf(":union,action_policy=epmfs,upstreams='%s %s':", dirs[0], dirs[1]))
+	require.NoError(t, err)
+	unionFs := f.(*Fs)
+
+	// local can't Purge or report a fixed free space, so fake both
+	for i, u := range unionFs.upstreams {
+		u.Features().Purge = func(ctx context.Context, dir string) error {
+			dirPath := filepath.Join(dirs[i], dir)
+			if _, err := os.Stat(dirPath); err != nil {
+				return fs.ErrorDirNotFound
+			}
+			return os.RemoveAll(dirPath)
+		}
+		free := int64(len(unionFs.upstreams) - i)
+		u.RootFs.Features().About = func(ctx context.Context) (*fs.Usage, error) {
+			return &fs.Usage{Free: &free}, nil
+		}
+	}
+
+	purgeDir := filepath.Join(dirs[1], "dir")
+	require.NoError(t, os.Mkdir(purgeDir, 0o777))
+
+	require.NoError(t, unionFs.Purge(ctx, "dir"))
+	assert.NoDirExists(t, purgeDir)
+
+	assert.ErrorIs(t, unionFs.Purge(ctx, "dir"), fs.ErrorDirNotFound)
 }
