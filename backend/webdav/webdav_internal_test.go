@@ -106,6 +106,80 @@ func TestChunkedUploadRetriesOnlyFailedChunk(t *testing.T) {
 	}
 }
 
+func TestPurgeAndRmdirReportMultistatusDeleteErrors(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		status      int
+		body        string
+		wantError   bool
+		wantMessage string
+		do          func(context.Context, fs.Fs) error
+	}{
+		{
+			name:        "Purge reports failed item",
+			status:      http.StatusMultiStatus,
+			body:        `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/locked</d:href><d:status>HTTP/1.1 423 Locked</d:status></d:response></d:multistatus>`,
+			wantError:   true,
+			wantMessage: "/locked: HTTP/1.1 423 Locked",
+			do:          func(ctx context.Context, f fs.Fs) error { return f.Features().Purge(ctx, "") },
+		},
+		{
+			name:        "Rmdir reports failed item",
+			status:      http.StatusMultiStatus,
+			body:        `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/read-only</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response></d:multistatus>`,
+			wantError:   true,
+			wantMessage: "/read-only: HTTP/1.1 403 Forbidden",
+			do:          func(ctx context.Context, f fs.Fs) error { return f.Rmdir(ctx, "") },
+		},
+		{
+			name:   "Purge accepts successful statuses",
+			status: http.StatusMultiStatus,
+			body: `<d:multistatus xmlns:d="DAV:">` +
+				`<d:response><d:href>/deleted</d:href><d:status>HTTP/1.1 200 OK</d:status></d:response>` +
+				`<d:response><d:href>/also-deleted</d:href><d:status>HTTP/1.1 204 No Content</d:status></d:response>` +
+				`</d:multistatus>`,
+			do: func(ctx context.Context, f fs.Fs) error { return f.Features().Purge(ctx, "") },
+		},
+		{
+			name:   "Purge accepts empty multistatus",
+			status: http.StatusMultiStatus,
+			do:     func(ctx context.Context, f fs.Fs) error { return f.Features().Purge(ctx, "") },
+		},
+		{
+			name:   "Purge accepts no content",
+			status: http.StatusNoContent,
+			do:     func(ctx context.Context, f fs.Fs) error { return f.Features().Purge(ctx, "") },
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "PROPFIND" {
+					w.WriteHeader(http.StatusMultiStatus)
+					_, _ = io.WriteString(w, `<d:multistatus xmlns:d="DAV:"></d:multistatus>`)
+					return
+				}
+				require.Equal(t, http.MethodDelete, r.Method)
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.body)
+			}))
+			defer ts.Close()
+
+			configfile.Install()
+			m := configmap.Simple{"type": "webdav", "url": ts.URL}
+			f, err := webdav.NewFs(context.Background(), remoteName, "", m)
+			require.NoError(t, err)
+
+			err = test.do(context.Background(), f)
+			if test.wantError {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), test.wantMessage)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 var (
 	remoteName = "TestWebDAV"
 	headers    = []string{"X-Potato", "sausage", "X-Rhubarb", "cucumber"}
