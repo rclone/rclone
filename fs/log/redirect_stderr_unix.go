@@ -19,6 +19,7 @@ func redirectStderr(f *os.File) {
 		fs.Fatalf(nil, "Failed to duplicate stderr: %v", err)
 	}
 	config.PasswordPromptOutput = os.NewFile(uintptr(passPromptFd), "passPrompt")
+	consoleOutput = config.PasswordPromptOutput
 	err = unix.Dup2(int(f.Fd()), int(os.Stderr.Fd()))
 	if err != nil {
 		fs.Fatalf(nil, "Failed to redirect stderr to file: %v", err)
