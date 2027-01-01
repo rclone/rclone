@@ -747,9 +747,14 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 
 	var response []api.ListDirResponse
 	res, err := f.callAPI(ctx, "GET", fmt.Sprintf("/%s/fs/listdir?path=%s", f.drive, fullPath), &response)
-
-	if res != nil && res.StatusCode != http.StatusOK {
+	if err != nil {
 		return err
+	}
+	if res == nil {
+		return errors.New("listdir returned no response")
+	}
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("listdir failed with status code: %d", res.StatusCode)
 	}
 
 	if len(response) > 0 {
