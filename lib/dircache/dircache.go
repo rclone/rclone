@@ -113,9 +113,20 @@ func (dc *DirCache) GetInv(id string) (path string, ok bool) {
 // Put a (path, directory ID) pair into the cache
 func (dc *DirCache) Put(path, id string) {
 	dc.cacheMu.Lock()
+	defer dc.cacheMu.Unlock()
+	// Remove the previous pairing for this path, if it is being
+	// remapped to a different ID, so the two maps stay inverses of
+	// each other.
+	if oldID, ok := dc.cache[path]; ok && oldID != id {
+		delete(dc.invCache, oldID)
+	}
+	// Likewise remove the previous pairing for this ID if it is
+	// being remapped to a different path.
+	if oldPath, ok := dc.invCache[id]; ok && oldPath != path {
+		delete(dc.cache, oldPath)
+	}
 	dc.cache[path] = id
 	dc.invCache[id] = path
-	dc.cacheMu.Unlock()
 }
 
 // Flush the cache of all data
@@ -136,8 +147,15 @@ func (dc *DirCache) Flush() {
 // for some operations.
 func (dc *DirCache) SetRootIDAlias(rootID string) {
 	// No locking as this is called from FindLeaf
+	oldRootID := dc.rootID
 	dc.rootID = rootID
 	dc.Put("", dc.rootID)
+	// The old root ID is an alias for the root directory, so keep it
+	// resolving to the root path even though Put removed the inverse
+	// entry when the root path was remapped to the new ID.
+	if oldRootID != "" && oldRootID != rootID {
+		dc.invCache[oldRootID] = ""
+	}
 }
 
 // FlushDir flushes the map of all data starting with the path
