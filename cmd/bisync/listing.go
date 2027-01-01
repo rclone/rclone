@@ -63,9 +63,10 @@ type fileInfo struct {
 
 // fileList represents a listing
 type fileList struct {
-	list []string
-	info map[string]*fileInfo
-	hash hash.Type
+	list    []string
+	info    map[string]*fileInfo
+	hash    hash.Type
+	removed map[string]struct{} // files deleted from info but still in list, see compact
 }
 
 func newFileList() *fileList {
@@ -118,11 +119,31 @@ func (ls *fileList) getPutAll(dest *fileList) {
 	}
 }
 
+// remove deletes file from the listing.
+//
+// Call compact before reading ls.list after this.
 func (ls *fileList) remove(file string) {
-	if ls.has(file) {
-		ls.list = slices.Delete(ls.list, slices.Index(ls.list, file), slices.Index(ls.list, file)+1)
-		delete(ls.info, file)
+	if _, found := ls.info[file]; !found {
+		return
 	}
+	delete(ls.info, file)
+	if ls.removed == nil {
+		ls.removed = map[string]struct{}{}
+	}
+	ls.removed[file] = struct{}{}
+}
+
+// compact drops the removed files from ls.list in a single pass, as
+// searching the list for each one is very slow for large listings.
+func (ls *fileList) compact() {
+	if len(ls.removed) == 0 {
+		return
+	}
+	ls.list = slices.DeleteFunc(ls.list, func(file string) bool {
+		_, found := ls.removed[file]
+		return found
+	})
+	ls.removed = nil
 }
 
 func (ls *fileList) put(file string, size int64, modtime time.Time, hash, id string, flags string) {
@@ -142,7 +163,11 @@ func (ls *fileList) put(file string, size int64, modtime time.Time, hash, id str
 			flags: flags,
 		}
 		ls.info[file] = fi
-		ls.list = append(ls.list, file)
+		if _, found := ls.removed[file]; found {
+			delete(ls.removed, file) // still in ls.list
+		} else {
+			ls.list = append(ls.list, file)
+		}
 	}
 }
 
@@ -252,6 +277,7 @@ func (ls *fileList) save(listing string) error {
 	if err != nil {
 		return err
 	}
+	ls.compact()
 	ls.sort()
 
 	hashName := ""
@@ -671,7 +697,7 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 	}
 
 	if b.InGracefulShutdown {
-		var toKeep []string
+		toKeep := bilib.Names{}
 		var toRollback []string
 		fs.Debugf(direction, "stats for %s", direction)
 		trs := accounting.Stats(ctx).Transferred()
@@ -681,18 +707,20 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 			})
 			if tr.Error == nil && (tr.Bytes > 0 || tr.Size <= 0) {
 				prettyprint(tr, "keeping: "+tr.Name, fs.LogLevelDebug)
-				toKeep = append(toKeep, tr.Name)
+				toKeep.Add(tr.Name)
 			}
 		}
 		// Dirs (for the unlikely event that the shutdown was triggered post-sync during syncEmptyDirs)
 		for _, r := range results {
 			if r.Origin == "syncEmptyDirs" {
 				if srcWinners.has(r.Name) || dstWinners.has(r.Name) {
-					toKeep = append(toKeep, r.Name)
+					toKeep.Add(r.Name)
 					fs.Infof(r.Name, "keeping empty dir")
 				}
 			}
 		}
+		srcList.compact()
+		dstList.compact()
 		oldSrc, oldDst := b.getOldLists(is1to2)
 		prettyprint(oldSrc.list, "oldSrc", fs.LogLevelDebug)
 		prettyprint(oldDst.list, "oldDst", fs.LogLevelDebug)
@@ -700,11 +728,13 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 		prettyprint(dstList.list, "dstList", fs.LogLevelDebug)
 		combinedList := Concat(oldSrc.list, oldDst.list, srcList.list, dstList.list)
 		for _, f := range combinedList {
-			if !slices.Contains(toKeep, f) && !slices.Contains(toKeep, b.aliases.Alias(f)) && !b.opt.DryRun {
+			if !toKeep.Has(f) && !toKeep.Has(b.aliases.Alias(f)) && !b.opt.DryRun {
 				toRollback = append(toRollback, f)
 			}
 		}
 		b.prepareRollback(toRollback, srcList, dstList, is1to2)
+		srcList.compact()
+		dstList.compact()
 		prettyprint(oldSrc.list, "oldSrc", fs.LogLevelDebug)
 		prettyprint(oldDst.list, "oldDst", fs.LogLevelDebug)
 		prettyprint(srcList.list, "srcList", fs.LogLevelDebug)
@@ -731,7 +761,6 @@ func (b *bisyncRun) modifyListing(ctx context.Context, src fs.Fs, dst fs.Fs, res
 func (b *bisyncRun) recheck(ctxRecheck context.Context, src, dst fs.Fs, srcList, dstList *fileList, is1to2 bool) {
 	var srcObjs []fs.Object
 	var dstObjs []fs.Object
-	var resolved []string
 	var toRollback []string
 
 	if err := operations.ListFn(ctxRecheck, src, func(obj fs.Object) {
@@ -761,24 +790,33 @@ func (b *bisyncRun) recheck(ctxRecheck context.Context, src, dst fs.Fs, srcList,
 		list.put(obj.Remote(), obj.Size(), modtime, hashVal, "-", "-")
 	}
 
+	// index dstObjs by the names a srcObj can match
+	dstByName := make(map[string][]fs.Object, len(dstObjs))
+	for _, dstObj := range dstObjs {
+		remote := dstObj.Remote()
+		dstByName[remote] = append(dstByName[remote], dstObj)
+		if alias := b.aliases.Alias(remote); alias != remote {
+			dstByName[alias] = append(dstByName[alias], dstObj)
+		}
+	}
+
+	resolved := bilib.Names{}
 	for _, srcObj := range srcObjs {
 		fs.Debugf(srcObj, "rechecking")
-		for _, dstObj := range dstObjs {
-			if srcObj.Remote() == dstObj.Remote() || srcObj.Remote() == b.aliases.Alias(dstObj.Remote()) {
-				// note: unlike Equal(), WhichEqual() does not update the modtime in dest if sums match but modtimes don't.
-				if b.opt.DryRun || b.WhichEqual(ctxRecheck, srcObj, dstObj, src, dst) {
-					putObj(srcObj, srcList)
-					putObj(dstObj, dstList)
-					resolved = append(resolved, srcObj.Remote())
-				} else {
-					fs.Infof(srcObj, "files not equal on recheck: %v %v", srcObj, dstObj)
-				}
+		for _, dstObj := range dstByName[srcObj.Remote()] {
+			// note: unlike Equal(), WhichEqual() does not update the modtime in dest if sums match but modtimes don't.
+			if b.opt.DryRun || b.WhichEqual(ctxRecheck, srcObj, dstObj, src, dst) {
+				putObj(srcObj, srcList)
+				putObj(dstObj, dstList)
+				resolved.Add(srcObj.Remote())
+			} else {
+				fs.Infof(srcObj, "files not equal on recheck: %v %v", srcObj, dstObj)
 			}
 		}
 		// if srcObj not resolved by now (either because no dstObj match or files not equal),
 		// roll it back to old version, so it gets retried next time.
 		// skip and error during --resync, as rollback is not possible
-		if !slices.Contains(resolved, srcObj.Remote()) && !b.opt.DryRun {
+		if !resolved.Has(srcObj.Remote()) && !b.opt.DryRun {
 			if b.opt.Resync {
 				err := errors.New("no dstObj match or files not equal")
 				b.handleErr(srcObj, "Unable to rollback during --resync", err, true, false)
@@ -821,7 +859,6 @@ func (b *bisyncRun) rollback(item string, oldList, newList *fileList) {
 		fs.Debugf(nil, "adding to newlist: %s", alias)
 	} else {
 		fs.Debugf(nil, "removing from newlist: %s (has it?: %v)", item, newList.has(item))
-		prettyprint(newList.list, "newList", fs.LogLevelDebug)
 		newList.remove(item)
 		newList.remove(alias)
 	}
