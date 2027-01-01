@@ -35,35 +35,23 @@ const (
 
 // Turn SizeSuffix into a string and a suffix
 func (x SizeSuffix) string() (string, string) {
-	scaled := float64(0)
-	suffix := ""
-	switch {
-	case x < 0:
+	if x < 0 {
 		return "off", ""
-	case x == 0:
-		return "0", ""
-	case x < Kibi:
-		scaled = float64(x)
-		suffix = ""
-	case x < Mebi:
-		scaled = float64(x) / float64(Kibi)
-		suffix = "Ki"
-	case x < Gibi:
-		scaled = float64(x) / float64(Mebi)
-		suffix = "Mi"
-	case x < Tebi:
-		scaled = float64(x) / float64(Gibi)
-		suffix = "Gi"
-	case x < Pebi:
-		scaled = float64(x) / float64(Tebi)
-		suffix = "Ti"
-	case x < Exbi:
-		scaled = float64(x) / float64(Pebi)
-		suffix = "Pi"
-	default:
-		scaled = float64(x) / float64(Exbi)
-		suffix = "Ei"
 	}
+	if x == 0 {
+		return "0", ""
+	}
+	units := []struct {
+		size   SizeSuffix
+		suffix string
+	}{{SizeSuffixBase, ""}, {Kibi, "Ki"}, {Mebi, "Mi"}, {Gibi, "Gi"}, {Tebi, "Ti"}, {Pebi, "Pi"}, {Exbi, "Ei"}}
+	i := 0
+	// Use the next unit once rounding to 3 decimal places would show 1024.000
+	for i+1 < len(units) && math.Round(float64(x)/float64(units[i].size)*1000) >= 1024*1000 {
+		i++
+	}
+	scaled := float64(x) / float64(units[i].size)
+	suffix := units[i].suffix
 	if math.Floor(scaled) == scaled {
 		return fmt.Sprintf("%.0f", scaled), suffix
 	}
