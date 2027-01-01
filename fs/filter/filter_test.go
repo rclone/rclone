@@ -499,6 +499,44 @@ func TestNewFilterMinAndMaxAge(t *testing.T) {
 	assert.False(t, f.InActive())
 }
 
+func TestNewFilterEqualMinAndMaxAge(t *testing.T) {
+	opt := Opt
+	opt.MinAge = fs.Duration(time.Hour)
+	opt.MaxAge = fs.Duration(time.Hour)
+
+	check := func(f *Filter, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		assert.True(t, f.ModTimeTo.Equal(f.ModTimeFrom))
+		assert.False(t, f.Include("file1.jpg", 100, f.ModTimeFrom.Add(-time.Nanosecond), nil))
+		assert.True(t, f.Include("file2.jpg", 101, f.ModTimeFrom, nil))
+		assert.False(t, f.Include("file3.jpg", 102, f.ModTimeTo.Add(time.Nanosecond), nil))
+		assert.False(t, f.InActive())
+	}
+	check(NewFilter(&opt))
+
+	oldOpt := Opt
+	defer func() { Opt = oldOpt }()
+	Opt = opt
+	check(NewFilter(nil))
+}
+
+func TestNewFilterMinAgeGreaterThanMaxAge(t *testing.T) {
+	opt := Opt
+	opt.MinAge = fs.Duration(2 * time.Hour)
+	opt.MaxAge = fs.Duration(time.Hour)
+
+	const want = `filter: --min-age "2h0m0s" can't be larger than --max-age "1h0m0s"`
+	_, err := NewFilter(&opt)
+	assert.EqualError(t, err, want)
+
+	oldOpt := Opt
+	defer func() { Opt = oldOpt }()
+	Opt = opt
+	_, err = NewFilter(nil)
+	assert.EqualError(t, err, want)
+}
+
 func TestNewFilterMinAge(t *testing.T) {
 	f, err := NewFilter(nil)
 	require.NoError(t, err)
