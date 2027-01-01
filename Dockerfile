@@ -39,6 +39,7 @@ ARG RCLONE_UID=1009
 ARG RCLONE_GID=1009
 
 RUN echo "**** Install Dependencies ****" && \
+    apk upgrade --no-cache && \
     apk add --no-cache \
         ca-certificates \
         fuse3 \
