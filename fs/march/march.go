@@ -486,12 +486,8 @@ func (m *March) processJob(job listDirJob) ([]listDirJob, error) {
 						t.dstMatch <- nil
 						continue
 					}
-					leaf := path.Base(t.src.Remote())
-					// Look up the path the object will have in the
-					// destination, which differs with --name-transform.
-					// job.dstRemote is never transformed here as no
-					// destination directories are matched with --no-traverse.
-					dstRemote := transform.Path(m.Ctx, path.Join(job.dstRemote, leaf), false)
+					// Look up the name Copy writes, which differs with --name-transform.
+					dstRemote := transform.Path(m.Ctx, t.src.Remote(), false)
 					if err := m.newObjectSem.Acquire(m.Ctx, 1); err != nil {
 						t.dstMatch <- nil
 						continue

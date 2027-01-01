@@ -252,9 +252,6 @@ func TestTransformCopy(t *testing.T) {
 	r.CheckRemoteItems(t, fstest.NewItem("sub dir_somesuffix/hello world_somesuffix.txt", "hello world", t1))
 }
 
-// --no-traverse must look up the transformed name in the destination,
-// otherwise --ignore-existing and the usual checks see no destination
-// file and overwrite it.
 func TestTransformCopyNoTraverse(t *testing.T) {
 	ctx := context.Background()
 	ctx, ci := fs.AddConfig(ctx)
