@@ -14,7 +14,7 @@ func TestNameTransformRunsProgram(t *testing.T) {
 	for _, choice := range Algo(0).Choices() {
 		for _, key := range []string{choice, strings.ToUpper(choice)} {
 			for _, tag := range []string{"", "file,", "dir,", "all,"} {
-				for _, value := range []string{"", "=x"} {
+				for _, value := range []string{"", "=x", "=x=y"} {
 					entry := tag + key + value
 					want := choice == "command"
 					if tr, err := parse(entry); err == nil {
