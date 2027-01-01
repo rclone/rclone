@@ -162,8 +162,10 @@ func newItem(c *Cache, name string) (item *Item) {
 		item.remove(fmt.Sprintf("failed to load metadata: %v", err))
 	}
 
-	// Get size estimate (which is best we can do until Open() called)
-	if statErr == nil {
+	// Get size estimate (which is best we can do until Open() called).
+	// Preserve a negative Size from persisted metadata: it indicates an
+	// unknown-length download that did not reach EOF before shutdown.
+	if statErr == nil && (!exists || err != nil || item.info.Size >= 0) {
 		item.info.Size = fi.Size()
 	}
 	return item
@@ -343,13 +345,30 @@ func (item *Item) Truncate(size int64) (err error) {
 		oldSize = 0
 	}
 
+	// If truncating an undownloaded unknown-length object to a non-zero
+	// size, download the full object first so existing bytes up to size
+	// are preserved and oldSize is known.
+	if oldSize < 0 && size > 0 && item.o != nil {
+		if err = item._ensure(0, size); err != nil {
+			return fmt.Errorf("truncate failed to download unknown-length file: %w", err)
+		}
+		oldSize, err = item._getSize()
+		if err != nil {
+			return fmt.Errorf("truncate failed to read size: %w", err)
+		}
+	}
+
 	err = item._truncate(size)
 	if err != nil {
 		return err
 	}
 
 	changed := true
-	if size > oldSize {
+	if oldSize < 0 {
+		// Truncating an undownloaded unknown-length object to 0 discards
+		// any partial remote data and marks the file dirty at size 0.
+		item.info.Rs = nil
+	} else if size > oldSize {
 		// Truncate extends the file in which case all new bytes are
 		// read as zeros. In this case we must show we have written to
 		// the new parts of the file.
@@ -382,6 +401,11 @@ func (item *Item) _stat() (fi os.FileInfo, err error) {
 //
 // Call with mutex held
 func (item *Item) _getSize() (size int64, err error) {
+	// Keep reporting unknown size until the full download reaches EOF
+	// (or a local write/truncate establishes a concrete size).
+	if item.info.Size < 0 {
+		return item.info.Size, nil
+	}
 	fi, err := item._stat()
 	if err != nil {
 		if os.IsNotExist(err) && item.o != nil {
@@ -914,6 +938,7 @@ func (item *Item) _checkObject(o fs.Object) error {
 	} else {
 		remoteFingerprint := fs.Fingerprint(item.c.ctx, o, item.c.opt.FastFingerprint)
 		fs.Debugf(item.name, "vfs cache: checking remote fingerprint %q against cached fingerprint %q", remoteFingerprint, item.info.Fingerprint)
+		cachedValid := false
 		if item.info.Fingerprint != "" {
 			// remote object && local object
 			if remoteFingerprint != item.info.Fingerprint {
@@ -923,14 +948,26 @@ func (item *Item) _checkObject(o fs.Object) error {
 					item.info.Fingerprint = remoteFingerprint
 				} else {
 					fs.Debugf(item.name, "vfs cache: remote object has changed but local object modified - keeping it (remote fingerprint %q != cached fingerprint %q)", remoteFingerprint, item.info.Fingerprint)
+					cachedValid = true
 				}
+			} else {
+				cachedValid = true
 			}
 		} else {
 			// remote object && no local object
 			// Set fingerprint
 			item.info.Fingerprint = remoteFingerprint
 		}
-		item.info.Size = o.Size()
+		if o.Size() >= 0 {
+			item.info.Size = o.Size()
+		} else if !cachedValid || item.info.Size < 0 || !item._exists() || (!item.info.Dirty && !item._present()) {
+			// Unknown-length remote object without a completed local cache entry:
+			// keep size negative so reads download the full object to EOF.
+			if !item.info.Dirty {
+				item.info.Rs = nil
+			}
+			item.info.Size = o.Size()
+		}
 	}
 	item.o = o
 
@@ -1234,9 +1271,87 @@ func (item *Item) FindMissing(r ranges.Range) (outr ranges.Range) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
 	outr = item.info.Rs.FindMissing(r)
-	// Clip returned block to size of file
-	outr.Clip(item.info.Size)
+	// Clip returned block to size of file when known
+	if item.info.Size >= 0 {
+		outr.Clip(item.info.Size)
+	}
 	return outr
+}
+
+// IsUnknownSize reports whether the item's concrete size is still unknown.
+func (item *Item) IsUnknownSize() bool {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	return item.info.Size < 0
+}
+
+// CompleteUnknownSize records the final size of a previously unknown-length
+// object once its full download reaches EOF.
+func (item *Item) CompleteUnknownSize(size int64) error {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.info.Size >= 0 {
+		// Size was already determined (e.g. by a concurrent Truncate or WriteAt).
+		return nil
+	}
+	if item.fd == nil {
+		return errors.New("vfs cache item CompleteUnknownSize: internal error: didn't Open file")
+	}
+	oldSize := item.info.Size
+	if err := item._truncate(size); err != nil {
+		return err
+	}
+	if err := item._save(); err != nil {
+		item.info.Size = oldSize
+		return err
+	}
+	return nil
+}
+
+// ResetUnknownSize discards partial data from a failed unknown-length download
+// before starting a fresh full download from offset 0.
+func (item *Item) ResetUnknownSize() error {
+	item.mu.Lock()
+	defer item.mu.Unlock()
+	if item.info.Size >= 0 || item.info.Dirty || item.fd == nil {
+		return nil
+	}
+	if err := item.fd.Truncate(0); err != nil {
+		return fmt.Errorf("vfs cache: reset unknown size: %w", err)
+	}
+	item.info.Rs = nil
+	return nil
+}
+
+// _getOrCreateDownloaders returns item.downloaders, creating it if nil.
+//
+// call with item.mu held; may temporarily unlock item.mu if item.o must be fetched.
+func (item *Item) _getOrCreateDownloaders() (*downloaders.Downloaders, error) {
+	if item.downloaders != nil {
+		return item.downloaders, nil
+	}
+	// Downloaders can be nil here if the file has been renamed, so need to
+	// make some more downloaders. item.o can also be nil under some
+	// circumstances:
+	// See: https://github.com/rclone/rclone/issues/6190
+	// See: https://github.com/rclone/rclone/issues/6235
+	if item.o == nil {
+		name := item.name
+		item.mu.Unlock()
+		o, err := item.c.fremote.NewObject(item.c.ctx, name)
+		item.mu.Lock()
+		if err != nil {
+			return nil, err
+		}
+		if item.o == nil {
+			item.o = o
+		}
+	}
+	if item.downloaders == nil {
+		// OK to call downloaders constructor with item.mu held
+		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item.o)
+	}
+	return item.downloaders, nil
 }
 
 // ensure the range from offset, size is present in the backing file
@@ -1244,6 +1359,20 @@ func (item *Item) FindMissing(r ranges.Range) (outr ranges.Range) {
 // call with the item lock held
 func (item *Item) _ensure(offset, size int64) (err error) {
 	// defer log.Trace(item.name, "offset=%d, size=%d", offset, size)("err=%v", &err)
+
+	// Unknown-size object whose full download has not completed yet:
+	// download the entire object to EOF so we learn its real size.
+	if item.info.Size < 0 {
+		dls, err := item._getOrCreateDownloaders()
+		if err != nil {
+			return err
+		}
+		r := ranges.Range{Pos: 0, Size: max(size, 1)}
+		item.mu.Unlock()
+		defer item.mu.Lock()
+		return dls.Download(r)
+	}
+
 	if offset+size > item.info.Size {
 		size = item.info.Size - offset
 	}
@@ -1269,34 +1398,24 @@ func (item *Item) _ensure(offset, size int64) (err error) {
 		return errors.New("no space left on device")
 	} */
 	fs.Debugf(nil, "vfs cache: looking for range=%+v in %+v - present %v", r, item.info.Rs, present)
-	item.mu.Unlock()
-	defer item.mu.Lock()
 	if present {
+		dls := item.downloaders
+		item.mu.Unlock()
+		defer item.mu.Lock()
 		// This is a file we are writing so no downloaders needed
-		if item.downloaders == nil {
+		if dls == nil {
 			return nil
 		}
 		// Otherwise start the downloader for the future if required
-		return item.downloaders.EnsureDownloader(r)
+		return dls.EnsureDownloader(r)
 	}
-	if item.downloaders == nil {
-		// Downloaders can be nil here if the file has been
-		// renamed, so need to make some more downloaders
-		// OK to call downloaders constructor with item.mu held
-
-		// item.o can also be nil under some circumstances
-		// See: https://github.com/rclone/rclone/issues/6190
-		// See: https://github.com/rclone/rclone/issues/6235
-		if item.o == nil {
-			o, err := item.c.fremote.NewObject(item.c.ctx, item.name)
-			if err != nil {
-				return err
-			}
-			item.o = o
-		}
-		item.downloaders = downloaders.New(item.c.ctx, item, item.c.opt, item.name, item.o)
+	dls, err := item._getOrCreateDownloaders()
+	if err != nil {
+		return err
 	}
-	return item.downloaders.Download(r)
+	item.mu.Unlock()
+	defer item.mu.Lock()
+	return dls.Download(r)
 }
 
 // _written marks the (offset, size) as present in the backing file
@@ -1413,7 +1532,7 @@ func (item *Item) readAt(b []byte, off int64) (n int, err error) {
 	}
 
 	// Check to see if object has shrunk - if so don't read too much.
-	if item.o != nil && !item.info.Dirty && item.o.Size() != item.info.Size {
+	if item.o != nil && !item.info.Dirty && item.o.Size() >= 0 && item.o.Size() != item.info.Size {
 		fs.Debugf(item.o, "Size has changed from %d to %d", item.info.Size, item.o.Size())
 		err = item._truncate(item.o.Size())
 		if err != nil {
@@ -1435,6 +1554,16 @@ func (item *Item) WriteAt(b []byte, off int64) (n int, err error) {
 	if item.fd == nil {
 		item.mu.Unlock()
 		return 0, errors.New("vfs cache item WriteAt: internal error: didn't Open file")
+	}
+	if item.info.Size < 0 {
+		if item.o != nil {
+			if err = item._ensure(0, 1); err != nil {
+				item.mu.Unlock()
+				return 0, err
+			}
+		} else {
+			item.info.Size = 0
+		}
 	}
 	item.mu.Unlock()
 	// Do the writing with Item.mu unlocked
@@ -1481,10 +1610,12 @@ func (item *Item) WriteAtNoOverwrite(b []byte, off int64) (n int, skipped int, e
 	// downloader would otherwise grow the cache file back to the
 	// size of the remote object.
 	beyond := 0
-	if end := off + int64(len(b)); end > item.info.Size {
-		keep := max(item.info.Size-off, 0)
-		beyond = len(b) - int(keep)
-		b = b[:keep]
+	if item.info.Size >= 0 {
+		if end := off + int64(len(b)); end > item.info.Size {
+			keep := max(item.info.Size-off, 0)
+			beyond = len(b) - int(keep)
+			b = b[:keep]
+		}
 	}
 
 	var (

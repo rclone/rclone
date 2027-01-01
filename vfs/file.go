@@ -437,9 +437,13 @@ func (f *File) Size() int64 {
 
 	// if o is nil it isn't valid yet or there are writers, so return the size so far
 	if f._writingInProgress() {
-		return f.size.Load()
+		return nonNegative(f.size.Load())
 	}
-	return nonNegative(f.o.Size())
+	if size := f.o.Size(); size >= 0 {
+		return size
+	}
+	// Remote object has unknown size: return the cached size if known
+	return nonNegative(f.size.Load())
 }
 
 // SetModTime sets the modtime for the file

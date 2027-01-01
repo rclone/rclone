@@ -106,6 +106,14 @@ func (fh *RWFileHandle) openPending() (err error) {
 
 	size := fh._size() // update size in file and read size
 	if fh.flags&os.O_APPEND != 0 {
+		if size < 0 {
+			// Unknown-length file: download it to find the real end offset
+			if _, err = fh.item.ReadAt(nil, 0); err != nil && err != io.EOF {
+				_ = fh.item.Close(fh.file.setObject)
+				return fmt.Errorf("open RW handle with O_APPEND failed to download unknown sized file: %w", err)
+			}
+			size = fh._size()
+		}
 		fh.offset = size
 		fs.Debugf(fh.logPrefix(), "open at offset %d", fh.offset)
 	} else {
@@ -239,7 +247,7 @@ func (fh *RWFileHandle) _size() int64 {
 func (fh *RWFileHandle) Size() int64 {
 	fh.mu.Lock()
 	defer fh.mu.Unlock()
-	return fh._size()
+	return nonNegative(fh._size())
 }
 
 // Stat returns info about the file
@@ -262,14 +270,15 @@ func (fh *RWFileHandle) _readAt(b []byte, off int64, release bool) (n int, err e
 	if fh.writeOnly() {
 		return n, EBADF
 	}
-	if off >= fh._size() {
+	size := fh._size()
+	if size >= 0 && off >= size {
 		return n, io.EOF
 	}
 	if err = fh.openPending(); err != nil {
 		return n, err
 	}
 	if release {
-		// Do the writing with fh.mu unlocked
+		// Do the reading with fh.mu unlocked
 		fh.mu.Unlock()
 	}
 
@@ -277,6 +286,9 @@ func (fh *RWFileHandle) _readAt(b []byte, off int64, release bool) (n int, err e
 
 	if release {
 		fh.mu.Lock()
+	}
+	if size < 0 {
+		_ = fh._size()
 	}
 	return n, err
 }
@@ -314,7 +326,14 @@ func (fh *RWFileHandle) Seek(offset int64, whence int) (ret int64, err error) {
 	case io.SeekStart:
 		fh.offset = 0
 	case io.SeekEnd:
-		fh.offset = fh._size()
+		size := fh._size()
+		if size < 0 {
+			if _, err = fh.item.ReadAt(nil, 0); err != nil && err != io.EOF {
+				return 0, err
+			}
+			size = fh._size()
+		}
+		fh.offset = size
 	}
 	fh.offset += offset
 	// we don't check the offset - the next Read will
