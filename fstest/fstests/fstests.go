@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1073,7 +1074,10 @@ func Run(t *testing.T, opt *Opt) {
 			pollInterval := make(chan time.Duration)
 			dirChanges := map[string]struct{}{}
 			objChanges := map[string]struct{}{}
+			var changesMu sync.Mutex // protects dirChanges and objChanges
 			doChangeNotify(ctx, func(x string, e fs.EntryType) {
+				changesMu.Lock()
+				defer changesMu.Unlock()
 				fs.Debugf(nil, "doChangeNotify(%q, %+v)", x, e)
 				if strings.HasPrefix(x, file1.Path[:5]) || strings.HasPrefix(x, file2.Path[:5]) {
 					fs.Debugf(nil, "Ignoring notify for file1 or file2: %q, %v", x, e)
@@ -1109,6 +1113,8 @@ func Run(t *testing.T, opt *Opt) {
 			// Looks for each item in wants in changes -
 			// if they are all found it returns true
 			contains := func(changes map[string]struct{}, wants []string) bool {
+				changesMu.Lock()
+				defer changesMu.Unlock()
 				for _, want := range wants {
 					_, ok := changes[want]
 					if !ok {
