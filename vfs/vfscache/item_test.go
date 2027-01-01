@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -872,16 +873,38 @@ func TestItemHandleCachingStaleReopenReadsRemote(t *testing.T) {
 
 type countingNewObjectFs struct {
 	fs.Fs
-	calls int
+	calls atomic.Int64
 }
 
 func (f *countingNewObjectFs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
-	f.calls++
+	f.calls.Add(1)
 	return f.Fs.NewObject(ctx, remote)
 }
 
+func newCountingItemTestCache(t *testing.T) (r *fstest.Run, c *Cache, counting *countingNewObjectFs) {
+	r = fstest.NewRun(t)
+	counting = &countingNewObjectFs{Fs: r.Fremote}
+
+	opt := vfscommon.Opt
+	opt.CachePollInterval = 0
+	opt.WriteBack = 0
+	opt.HandleCaching = 0
+
+	ctx, cancel := context.WithCancel(context.Background())
+	avInfos = nil
+	c, err := New(ctx, counting, &opt, addVirtual)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := c.CleanUp()
+		require.NoError(t, err)
+		assertPathNotExist(t, c.root)
+		cancel()
+	})
+	return r, c, counting
+}
+
 func TestItemReloadCompleteNoLookup(t *testing.T) {
-	r, c := newItemTestCache(t)
+	r, c, counting := newCountingItemTestCache(t)
 
 	_, obj, item := newFile(t, r, c, "complete")
 	require.NoError(t, item.Open(obj))
@@ -901,21 +924,18 @@ func TestItemReloadCompleteNoLookup(t *testing.T) {
 	delete(c.item, item.name)
 	c.mu.Unlock()
 
-	origRemote := c.fremote
-	counting := &countingNewObjectFs{Fs: origRemote}
-	c.fremote = counting
-	defer func() { c.fremote = origRemote }()
+	counting.calls.Store(0)
 
-	item2, _ := c._get("complete")
+	item2, _ := c.get("complete")
 	require.NoError(t, item2.reload(context.Background()))
-	assert.Equal(t, 0, counting.calls)
+	assert.Equal(t, int64(0), counting.calls.Load())
 	assert.False(t, item2.IsDirty())
 
 	checkObject(t, r, "complete", newContents)
 }
 
 func TestItemReloadCompleteRemoteResizedNoLookup(t *testing.T) {
-	r, c := newItemTestCache(t)
+	r, c, counting := newCountingItemTestCache(t)
 
 	_, obj, item := newFile(t, r, c, "complete-resized")
 	require.NoError(t, item.Open(obj))
@@ -938,14 +958,11 @@ func TestItemReloadCompleteRemoteResizedNoLookup(t *testing.T) {
 	// Resize the remote object while local edits are pending writeback.
 	r.WriteObject(context.Background(), "complete-resized", random.String(10), time.Now().Add(time.Minute))
 
-	origRemote := c.fremote
-	counting := &countingNewObjectFs{Fs: origRemote}
-	c.fremote = counting
-	defer func() { c.fremote = origRemote }()
+	counting.calls.Store(0)
 
-	item2, _ := c._get("complete-resized")
+	item2, _ := c.get("complete-resized")
 	require.NoError(t, item2.reload(context.Background()))
-	assert.Equal(t, 0, counting.calls)
+	assert.Equal(t, int64(0), counting.calls.Load())
 	assert.False(t, item2.IsDirty())
 
 	checkObject(t, r, "complete-resized", newContents)
