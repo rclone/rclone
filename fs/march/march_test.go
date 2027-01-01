@@ -144,15 +144,17 @@ func (mt *marchTester) aborting() bool {
 
 func TestMarch(t *testing.T) {
 	for _, test := range []struct {
-		what        string
-		fileSrcOnly []string
-		dirSrcOnly  []string
-		fileDstOnly []string
-		dirDstOnly  []string
-		fileMatch   []string
-		dirMatch    []string
-		noTraverse  bool
-		fastList    bool
+		what           string
+		fileSrcOnly    []string
+		dirSrcOnly     []string
+		fileDstOnly    []string
+		dirDstOnly     []string
+		fileMatch      []string
+		dirMatch       []string
+		noTraverse     bool
+		fastList       bool
+		maxDepth       int
+		deleteExcluded bool
 	}{
 		{
 			what:        "source only",
@@ -212,6 +214,23 @@ func TestMarch(t *testing.T) {
 			dirDstOnly:  []string{"dstOnlyDir"},
 			fastList:    true,
 		},
+		{
+			what:           "delete excluded beyond max depth",
+			fileSrcOnly:    []string{"source"},
+			fileDstOnly:    []string{"excluded/sub/file"},
+			dirDstOnly:     []string{"excluded", "excluded/sub"},
+			maxDepth:       1,
+			deleteExcluded: true,
+		},
+		{
+			what:           "fast list delete excluded beyond max depth",
+			fileSrcOnly:    []string{"source"},
+			fileDstOnly:    []string{"excluded/sub/file"},
+			dirDstOnly:     []string{"excluded", "excluded/sub"},
+			fastList:       true,
+			maxDepth:       1,
+			deleteExcluded: true,
+		},
 	} {
 		t.Run(fmt.Sprintf("TestMarch-%s", test.what), func(t *testing.T) {
 			r := fstest.NewRun(t)
@@ -231,11 +250,14 @@ func TestMarch(t *testing.T) {
 			for _, f := range test.fileMatch {
 				match = append(match, r.WriteBoth(ctx, f, "hello world", t1))
 			}
-
 			ctx, ci := fs.AddConfig(ctx)
 			ci.UseListR = test.fastList
+			if test.maxDepth > 0 {
+				ci.MaxDepth = test.maxDepth
+			}
 
-			fi := filter.GetConfig(ctx)
+			ctx, fi := filter.AddConfig(ctx)
+			fi.Opt.DeleteExcluded = test.deleteExcluded
 
 			// Local backend doesn't implement ListR, so monkey patch it for this test
 			if test.fastList && r.Flocal.Features().ListR == nil {
@@ -245,6 +267,15 @@ func TestMarch(t *testing.T) {
 				}
 				defer func() {
 					r.Flocal.Features().ListR = nil
+				}()
+			}
+			if test.fastList && test.deleteExcluded && r.Fremote.Features().ListR == nil {
+				r.Fremote.Features().ListR = func(ctx context.Context, dir string, callback fs.ListRCallback) error {
+					r.Fremote.Features().ListR = nil // disable ListR to avoid infinite recursion
+					return walk.ListR(ctx, r.Fremote, dir, true, -1, walk.ListAll, callback)
+				}
+				defer func() {
+					r.Fremote.Features().ListR = nil
 				}()
 			}
 
