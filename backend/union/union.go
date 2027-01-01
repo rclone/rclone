@@ -398,6 +398,28 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 		fs.Debugf(src, "Can't move directory - not same remote type")
 		return fs.ErrorCantDirMove
 	}
+	_, listErr := f.List(ctx, dstRemote)
+	if listErr == nil {
+		return fs.ErrorDirExists
+	}
+	if !errors.Is(listErr, fs.ErrorDirNotFound) {
+		// Fail closed because an unlistable upstream may contain the destination; only a confirmed file overrides this error.
+		if dstRemote != "" {
+			obj, _ := f.NewObject(ctx, dstRemote)
+			if obj != nil {
+				return fs.ErrorDirExists
+			}
+		}
+		return listErr
+	}
+	if dstRemote != "" {
+		obj, err := f.NewObject(ctx, dstRemote)
+		if obj != nil {
+			return fs.ErrorDirExists
+		} else if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
+			return err
+		}
+	}
 	upstreams, err := sfs.action(ctx, srcRemote)
 	if err != nil {
 		return err
