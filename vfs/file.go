@@ -59,6 +59,7 @@ type File struct {
 	nwriters         atomic.Int32                    // len(writers)
 	appendMode       bool                            // file was opened with O_APPEND
 	isLink           bool                            // file represents a symlink
+	removed          bool                            // file has been removed
 }
 
 // newFile creates a new File
@@ -540,12 +541,24 @@ func (f *File) setObject(o fs.Object) {
 	f.mu.Lock()
 	f.o = o
 	f._setIsLink()
-	_ = f._applyPendingModTime()
+	removed := f.removed
+	if !removed {
+		_ = f._applyPendingModTime()
+	}
 	d := f.d
 	f.mu.Unlock()
 
-	// Release File.mu before calling Dir method
-	d.addObject(f)
+	if !removed {
+		// Release File.mu before calling Dir method
+		d.addObject(f)
+	}
+}
+
+// isRemoved returns whether the file has been removed
+func (f *File) isRemoved() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.removed
 }
 
 // Update the object but don't update the directory cache - for use by
@@ -676,10 +689,35 @@ func (f *File) Remove() (err error) {
 		wasWriting = d.vfs.cache.Remove(f.CachePath())
 	}
 
+	// Mark the file as removed and snapshot any active WriteFileHandles so
+	// their in-flight uploads can be aborted before deleting the remote object.
+	var writeHandles []*WriteFileHandle
+	f.mu.Lock()
+	f.removed = true
+	f.pendingRenameFun = nil
+	for _, h := range f.writers {
+		if wfh, ok := h.(*WriteFileHandle); ok {
+			writeHandles = append(writeHandles, wfh)
+		}
+	}
+	f.mu.Unlock()
+
+	// Abort write handles with f.mu released to preserve lock ordering
+	// (fh.mu -> f.mu).
+	for _, wfh := range writeHandles {
+		wfh.abortForRemove()
+	}
+
 	f.muRW.Lock() // muRW must be locked before mu to avoid
 	f.mu.Lock()   // deadlock in RWFileHandle.openPending and .close
 	if f.o != nil {
 		err = f.o.Remove(f.ctx)
+		if err == nil {
+			f.o = nil
+		}
+	}
+	if err != nil && !wasWriting {
+		f.removed = false
 	}
 	f.mu.Unlock()
 	f.muRW.Unlock()
@@ -916,7 +954,7 @@ func (f *File) Open(flags int) (fd Handle, err error) {
 		return nil, EPERM
 	}
 	// if creating a file, add the file to the directory
-	if err == nil && flags&os.O_CREATE != 0 {
+	if err == nil && flags&os.O_CREATE != 0 && !f.isRemoved() {
 		// called without File.mu held
 		d.addObject(f)
 	}

@@ -504,3 +504,285 @@ func TestWriteFileHandleCloseWithErrorStalled(t *testing.T) {
 		t.Fatal("the blocked write was never unblocked")
 	}
 }
+
+// slowPutFs wraps an Fs so that the first Put pauses until released and
+// completes even if its context is cancelled, simulating a backend upload
+// finishing just before cancellation takes effect.
+type slowPutFs struct {
+	fs.Fs
+	putOnce    sync.Once
+	putStarted chan struct{}
+	releasePut chan struct{}
+}
+
+func newSlowPutFs(base fs.Fs) *slowPutFs {
+	return &slowPutFs{
+		Fs:         base,
+		putStarted: make(chan struct{}),
+		releasePut: make(chan struct{}),
+	}
+}
+
+// Put pauses the first upload until releasePut is closed.
+func (f *slowPutFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	intercepted := false
+	f.putOnce.Do(func() {
+		intercepted = true
+		close(f.putStarted)
+		<-f.releasePut
+	})
+	if intercepted {
+		// Complete with a non-cancelled context to simulate an upload
+		// that succeeded on the remote before cancellation arrived.
+		return f.Fs.Put(context.Background(), in, src, options...)
+	}
+	return f.Fs.Put(ctx, in, src, options...)
+}
+
+func TestWriteFileHandleRemoveBeforeRelease(t *testing.T) {
+	t.Run("EmptyAfterFlush", func(t *testing.T) {
+		r, vfs := newTestVFS(t)
+
+		h, err := vfs.OpenFile("empty", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0777)
+		require.NoError(t, err)
+		fh, ok := h.(*WriteFileHandle)
+		require.True(t, ok)
+
+		// Flush on an unwritten handle starts the upload pipe without closing it.
+		require.NoError(t, fh.Flush())
+
+		require.NoError(t, vfs.Remove("empty"))
+		require.NoError(t, fh.Release())
+
+		// Re-read directory to verify no orphan entry reappeared.
+		root, err := vfs.Root()
+		require.NoError(t, err)
+		require.NoError(t, root.readDir())
+		_, err = vfs.Stat("empty")
+		assert.Equal(t, ENOENT, err)
+		fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{}, []string{}, fs.ModTimeNotSupported)
+	})
+
+	t.Run("EmptyBeforeFlush", func(t *testing.T) {
+		r, vfs := newTestVFS(t)
+
+		h, err := vfs.OpenFile("unflushed", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0777)
+		require.NoError(t, err)
+		fh, ok := h.(*WriteFileHandle)
+		require.True(t, ok)
+
+		require.NoError(t, vfs.Remove("unflushed"))
+		require.NoError(t, fh.Release())
+
+		root, err := vfs.Root()
+		require.NoError(t, err)
+		require.NoError(t, root.readDir())
+		_, err = vfs.Stat("unflushed")
+		assert.Equal(t, ENOENT, err)
+		fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{}, []string{}, fs.ModTimeNotSupported)
+	})
+
+	t.Run("WrittenBeforeClose", func(t *testing.T) {
+		r, vfs := newTestVFS(t)
+
+		h, err := vfs.OpenFile("written", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0777)
+		require.NoError(t, err)
+		fh, ok := h.(*WriteFileHandle)
+		require.True(t, ok)
+
+		_, err = fh.Write([]byte("hello"))
+		require.NoError(t, err)
+
+		require.NoError(t, vfs.Remove("written"))
+		require.NoError(t, fh.Close())
+		assert.Equal(t, ECLOSED, fh.Close())
+
+		root, err := vfs.Root()
+		require.NoError(t, err)
+		require.NoError(t, root.readDir())
+		_, err = vfs.Stat("written")
+		assert.Equal(t, ENOENT, err)
+		fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{}, []string{}, fs.ModTimeNotSupported)
+	})
+
+	t.Run("RecreateSamePathAfterRemove", func(t *testing.T) {
+		r, vfs := newTestVFS(t)
+
+		h1, err := vfs.OpenFile("reused", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0777)
+		require.NoError(t, err)
+		fh1, ok := h1.(*WriteFileHandle)
+		require.True(t, ok)
+
+		require.NoError(t, fh1.Flush())
+		require.NoError(t, vfs.Remove("reused"))
+
+		// Immediately recreate a new file at the same path before old handle releases.
+		h2, err := vfs.OpenFile("reused", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0777)
+		require.NoError(t, err)
+		_, err = h2.Write([]byte("fresh data"))
+		require.NoError(t, err)
+		require.NoError(t, h2.Close())
+
+		// Releasing the old handle must not clobber or delete the new file.
+		require.NoError(t, fh1.Release())
+
+		root, err := vfs.Root()
+		require.NoError(t, err)
+		require.NoError(t, root.readDir())
+		checkListing(t, root, []string{"reused,10,false"})
+		want := fstest.NewItem("reused", "fresh data", t1)
+		fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{want}, []string{}, fs.ModTimeNotSupported)
+	})
+
+	t.Run("RemoveDuringInFlightReleaseUpload", func(t *testing.T) {
+		r := fstest.NewRun(t)
+		f := newSlowPutFs(r.Fremote)
+		opt := vfscommon.Opt
+		opt.WriteWait += fs.Duration(2 * time.Millisecond)
+		vfs := New(context.Background(), f, &opt)
+		t.Cleanup(vfs.Shutdown)
+
+		h1, err := vfs.OpenFile("racing", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0777)
+		require.NoError(t, err)
+		fh1, ok := h1.(*WriteFileHandle)
+		require.True(t, ok)
+
+		require.NoError(t, fh1.Flush())
+
+		// Start Release so the upload reaches Put on the backend.
+		releaseDone := make(chan error, 1)
+		go func() {
+			releaseDone <- fh1.Release()
+		}()
+
+		select {
+		case <-f.putStarted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("upload never reached Put")
+		}
+
+		// Concurrently remove the file while Put is in flight.
+		removeDone := make(chan error, 1)
+		go func() {
+			removeDone <- vfs.Remove("racing")
+		}()
+
+		// Give Remove a moment to enter, then let the Put complete.
+		time.Sleep(20 * time.Millisecond)
+		close(f.releasePut)
+
+		select {
+		case err := <-releaseDone:
+			if errors.Is(err, fs.ErrorCantUploadEmptyFiles) {
+				t.Skipf("backend does not support empty files: %v", err)
+			}
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("Release did not complete")
+		}
+		select {
+		case err := <-removeDone:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("Remove did not complete")
+		}
+
+		// File must be gone from both VFS and remote once Remove returns.
+		root, err := vfs.Root()
+		require.NoError(t, err)
+		require.NoError(t, root.readDir())
+		_, err = vfs.Stat("racing")
+		assert.Equal(t, ENOENT, err)
+		fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{}, []string{}, fs.ModTimeNotSupported)
+
+		// Recreate the same path right after Remove returns to ensure
+		// no stray cleanup removes the new file.
+		h2, err := vfs.OpenFile("racing", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0777)
+		require.NoError(t, err)
+		_, err = h2.Write([]byte("after race"))
+		require.NoError(t, err)
+		require.NoError(t, h2.Close())
+
+		require.NoError(t, root.readDir())
+		checkListing(t, root, []string{"racing,10,false"})
+		want := fstest.NewItem("racing", "after race", t1)
+		fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{want}, []string{}, fs.ModTimeNotSupported)
+	})
+
+	t.Run("OverwriteExistingAndRemove", func(t *testing.T) {
+		r, vfs := newTestVFS(t)
+
+		// Create an existing file on the remote first.
+		h0, err := vfs.OpenFile("existing", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0777)
+		require.NoError(t, err)
+		_, err = h0.Write([]byte("original"))
+		require.NoError(t, err)
+		require.NoError(t, h0.Close())
+
+		// Reopen with O_TRUNC, flush without writing, then remove before release.
+		h1, err := vfs.OpenFile("existing", os.O_WRONLY|os.O_TRUNC, 0777)
+		require.NoError(t, err)
+		fh1, ok := h1.(*WriteFileHandle)
+		require.True(t, ok)
+
+		require.NoError(t, fh1.Flush())
+		require.NoError(t, vfs.Remove("existing"))
+		require.NoError(t, fh1.Release())
+
+		root, err := vfs.Root()
+		require.NoError(t, err)
+		require.NoError(t, root.readDir())
+		_, err = vfs.Stat("existing")
+		assert.Equal(t, ENOENT, err)
+		fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{}, []string{}, fs.ModTimeNotSupported)
+	})
+
+	t.Run("ConcurrentRemoveAndRelease", func(t *testing.T) {
+		r, vfs := newTestVFS(t)
+
+		const iterations = 20
+		for i := range iterations {
+			h, err := vfs.OpenFile("concurrent", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0777)
+			require.NoError(t, err)
+			fh, ok := h.(*WriteFileHandle)
+			require.True(t, ok)
+
+			if i%2 == 0 {
+				require.NoError(t, fh.Flush())
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			var removeErr, releaseErr error
+			go func() {
+				defer wg.Done()
+				releaseErr = fh.Release()
+			}()
+			go func() {
+				defer wg.Done()
+				removeErr = vfs.Remove("concurrent")
+			}()
+			wg.Wait()
+
+			if errors.Is(releaseErr, fs.ErrorCantUploadEmptyFiles) {
+				t.Skipf("backend does not support empty files: %v", releaseErr)
+			}
+			require.NoError(t, releaseErr)
+			require.NoError(t, removeErr)
+		}
+
+		// Recreate once more after the concurrent cycles to confirm clean state.
+		h, err := vfs.OpenFile("concurrent", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0777)
+		require.NoError(t, err)
+		_, err = h.Write([]byte("final"))
+		require.NoError(t, err)
+		require.NoError(t, h.Close())
+
+		root, err := vfs.Root()
+		require.NoError(t, err)
+		require.NoError(t, root.readDir())
+		checkListing(t, root, []string{"concurrent,5,false"})
+		want := fstest.NewItem("concurrent", "final", t1)
+		fstest.CheckListingWithPrecision(t, r.Fremote, []fstest.Item{want}, []string{}, fs.ModTimeNotSupported)
+	})
+}
