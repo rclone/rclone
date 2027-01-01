@@ -150,3 +150,54 @@ func TestExtractHeadersDeletesEmptyCookies(t *testing.T) {
 	assert.Equal(t, "keep", s.Cookies[0].Name)
 	assert.Equal(t, "keep=value", s.GetCookieString())
 }
+
+// signInWith signs in to a fake Apple which refuses the first refusals signin/init requests with code
+func signInWith(t *testing.T, refusals int, code string) (keys, scnts []string, completed bool, err error) {
+	s := NewSession()
+	s.srv = rest.NewClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		status, body, header := 200, "{}", http.Header{}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/signin/init"):
+			var req struct {
+				A string `json:"a"`
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			keys = append(keys, req.A)
+			scnts = append(scnts, r.Header.Get("scnt"))
+			if len(keys) <= refusals {
+				status = 400
+				header.Set("scnt", "from-refusal")
+				body = `{"iteration":0,"serviceErrors":[{"code":"` + code + `"}]}`
+			} else {
+				body = `{"iteration":1000,"salt":"c2FsdA==","b":"Ag==","c":"c","protocol":"s2k"}`
+			}
+		case strings.HasSuffix(r.URL.Path, "/signin/complete"):
+			completed = true
+		}
+		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})})
+	err = s.SignIn(context.Background(), "a@example.com", "pw")
+	return keys, scnts, completed, err
+}
+
+func TestSignInRetriesRefusedInit(t *testing.T) {
+	keys, scnts, completed, err := signInWith(t, 1, "-900007")
+	require.NoError(t, err)
+	assert.True(t, completed)
+	require.Len(t, keys, 2)
+	assert.NotEqual(t, keys[0], keys[1])
+	assert.Equal(t, []string{"", "from-refusal"}, scnts)
+}
+
+func TestSignInRetriesOnlyOnce(t *testing.T) {
+	keys, _, completed, err := signInWith(t, 9, "-900007")
+	assert.ErrorContains(t, err, "-900007")
+	assert.False(t, completed)
+	assert.Len(t, keys, 2)
+}
+
+func TestSignInDoesNotRetryOtherErrors(t *testing.T) {
+	keys, _, _, err := signInWith(t, 9, "-20283")
+	assert.ErrorContains(t, err, "-20283")
+	assert.Len(t, keys, 1)
+}

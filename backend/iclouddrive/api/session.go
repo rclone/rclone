@@ -232,6 +232,22 @@ func (s *Session) Requires2FA() bool {
 	return s.AccountInfo.DsInfo != nil && s.AccountInfo.DsInfo.HsaVersion == 2 && s.AccountInfo.HsaChallengeRequired
 }
 
+// srpInitRefused is the service error Apple returns for a signin/init which needs sending again
+const srpInitRefused = "-900007"
+
+// startSRP sends the public value of a new SRP key to Apple and returns the key with Apple's challenge
+func (s *Session) startSRP(ctx context.Context, appleID string) (*srpClient, *srpInitResponse, error) {
+	client, err := newSRPClient()
+	if err != nil {
+		return nil, nil, fmt.Errorf("newSRPClient: %w", err)
+	}
+	initResp, err := s.authSRPInit(ctx, base64.StdEncoding.EncodeToString(client.getABytes()), appleID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("authSRPInit: %w", err)
+	}
+	return client, initResp, nil
+}
+
 // SignIn performs SRP-based authentication against Apple's idmsa endpoint
 func (s *Session) SignIn(ctx context.Context, appleID, password string) error {
 	s.needs2FA = false
@@ -246,15 +262,15 @@ func (s *Session) SignIn(ctx context.Context, appleID, password string) error {
 	}
 
 	// Step 3: SRP init - send client public value A, get salt + B
-	client, err := newSRPClient()
-	if err != nil {
-		return fmt.Errorf("newSRPClient: %w", err)
+	client, initResp, err := s.startSRP(ctx, appleID)
+	if err != nil && strings.Contains(err.Error(), srpInitRefused) {
+		// For some accounts Apple refuses the first attempt and accepts a
+		// second one in the same session, as the sign in on icloud.com does.
+		fs.Debugf(nil, "iclouddrive: signin/init refused with %s, trying once more", srpInitRefused)
+		client, initResp, err = s.startSRP(ctx, appleID)
 	}
-	aBase64 := base64.StdEncoding.EncodeToString(client.getABytes())
-
-	initResp, err := s.authSRPInit(ctx, aBase64, appleID)
 	if err != nil {
-		return fmt.Errorf("authSRPInit: %w", err)
+		return err
 	}
 
 	// Decode server values
@@ -390,6 +406,10 @@ func (s *Session) authSRPInit(ctx context.Context, aBase64, accountName string) 
 	var initResp srpInitResponse
 	resp, err := s.srv.CallJSON(ctx, &opts, nil, &initResp)
 	if err != nil {
+		if resp != nil {
+			// A second attempt has to send the scnt from the refusal
+			s.extractHeaders(resp)
+		}
 		return nil, err
 	}
 
