@@ -437,8 +437,8 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 func (f *Fs) ListR(ctx context.Context, dir string, callback fs.ListRCallback) (err error) {
 	bucket, directory := f.split(dir)
 	list := list.NewHelper(callback)
-	entries := fs.DirEntries{}
 	listR := func(bucket, directory, prefix string, addBucket bool) error {
+		entries := fs.DirEntries{}
 		err = f.list(ctx, bucket, directory, prefix, addBucket, true, func(remote string, entry fs.DirEntry, isDirectory bool) error {
 			entries = append(entries, entry) // can't list.Add here -- could deadlock
 			return nil

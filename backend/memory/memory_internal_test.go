@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	_ "github.com/rclone/rclone/backend/local"
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
 	"github.com/rclone/rclone/fstest/fstests"
@@ -38,3 +39,26 @@ func testPurgeListDeadlock(t *testing.T) {
 }
 
 var _ fstests.InternalTester = (*Fs)(nil)
+
+func TestListRRootDoesNotRepeatObjects(t *testing.T) {
+	oldBuckets := buckets
+	buckets = newBucketsInfo()
+	defer func() { buckets = oldBuckets }()
+
+	f := &Fs{}
+	for _, bucketName := range []string{"bucket1", "bucket2"} {
+		b := buckets.makeBucket(bucketName)
+		b.objects["file.txt"] = &objectData{}
+	}
+
+	got := make(map[string]int)
+	err := f.ListR(context.Background(), "", func(entries fs.DirEntries) error {
+		for _, entry := range entries {
+			got[entry.Remote()]++
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, got["bucket1/file.txt"])
+	require.Equal(t, 1, got["bucket2/file.txt"])
+}
