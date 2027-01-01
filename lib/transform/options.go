@@ -43,10 +43,13 @@ func SetOptions(ctx context.Context, s ...string) (err error) {
 }
 
 // cache to minimize re-parsing
+//
+// cacheLock protects both cachedNameTransform and cachedOpt: getOptions is
+// called from concurrent walkers, so the read side must hold the lock too.
 var (
 	cachedNameTransform []string
 	cachedOpt           []transform
-	cacheLock           sync.Mutex
+	cacheLock           sync.RWMutex
 )
 
 // getOptions sets the options from flags passed in.
@@ -58,8 +61,12 @@ func getOptions(ctx context.Context) (opt []transform, err error) {
 	ci := fs.GetConfig(ctx)
 
 	// return cached opt if available
-	if cachedNameTransform != nil && slices.Equal(ci.NameTransform, cachedNameTransform) {
-		return cachedOpt, nil
+	cacheLock.RLock()
+	hit := cachedNameTransform != nil && slices.Equal(ci.NameTransform, cachedNameTransform)
+	cached := cachedOpt
+	cacheLock.RUnlock()
+	if hit {
+		return cached, nil
 	}
 
 	for _, transform := range ci.NameTransform {
