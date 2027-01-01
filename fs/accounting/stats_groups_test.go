@@ -231,6 +231,60 @@ func TestStatsGroupOperations(t *testing.T) {
 	})
 }
 
+// Regression for #10615: names() must return a copy of the group order,
+// otherwise delete() compacting the order slice in place changes the
+// returned slice while a caller (e.g. core/group-list) still uses it.
+func TestStatsGroupsNamesIsACopy(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	sg := newStatsGroups()
+	sg.set(ctx, "a", NewStats(ctx))
+	sg.set(ctx, "b", NewStats(ctx))
+	sg.set(ctx, "c", NewStats(ctx))
+
+	names := sg.names()
+	sg.delete("a")
+
+	assert.Equal(t, []string{"a", "b", "c"}, names)
+	assert.Equal(t, []string{"b", "c"}, sg.names())
+}
+
+// names() must also stay a copy across the MaxStatsGroups eviction in set(),
+// which reslices the order (sg.order[r:]) and appends to the same backing
+// array, so a later delete() compacting in place would rewrite a shared slice.
+func TestStatsGroupsNamesIsACopyAcrossEviction(t *testing.T) {
+	t.Parallel()
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.MaxStatsGroups = 3
+	sg := newStatsGroups()
+	sg.set(ctx, "a", NewStats(ctx))
+	sg.set(ctx, "b", NewStats(ctx))
+	sg.set(ctx, "c", NewStats(ctx))
+
+	names := sg.names()
+	sg.set(ctx, "d", NewStats(ctx)) // evicts "a"
+	assert.Equal(t, []string{"a", "b", "c"}, names)
+	assert.Equal(t, []string{"b", "c", "d"}, sg.names())
+
+	sg.delete("b")
+	assert.Equal(t, []string{"a", "b", "c"}, names)
+	assert.Equal(t, []string{"c", "d"}, sg.names())
+}
+
+// Writing into the slice returned by names() must not change the stored order.
+func TestStatsGroupsNamesWriteDoesNotChangeOrder(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	sg := newStatsGroups()
+	sg.set(ctx, "a", NewStats(ctx))
+	sg.set(ctx, "b", NewStats(ctx))
+
+	names := sg.names()
+	names[0] = "x"
+
+	assert.Equal(t, []string{"a", "b"}, sg.names())
+}
+
 func TestCountError(t *testing.T) {
 	ctx := context.Background()
 	Start(ctx)
