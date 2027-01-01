@@ -53,6 +53,8 @@ type Object struct {
 	fs           *Fs               // what this object is part of
 	remote       string            // The remote path
 	md5          string            // MD5 hash if known
+	eTag         string            // ETag if known
+	versionID    string            // Version ID if known
 	bytes        int64             // Size of the object
 	lastModified time.Time         // The modified time of the object if known
 	meta         map[string]string // The object metadata if known - may be nil
@@ -109,7 +111,7 @@ func (o *Object) headObject(ctx context.Context) (info *objectstorage.HeadObject
 }
 
 func (o *Object) decodeMetaDataHead(info *objectstorage.HeadObjectResponse) (err error) {
-	return o.setMetaData(
+	err = o.setMetaData(
 		info.ContentLength,
 		info.ContentMd5,
 		info.ContentEncoding,
@@ -117,10 +119,14 @@ func (o *Object) decodeMetaDataHead(info *objectstorage.HeadObjectResponse) (err
 		info.LastModified,
 		info.StorageTier,
 		info.OpcMeta)
+	if err == nil {
+		o.setVersionMetadata(info.ETag, info.VersionId)
+	}
+	return err
 }
 
 func (o *Object) decodeMetaDataObject(info *objectstorage.GetObjectResponse) (err error) {
-	return o.setMetaData(
+	err = o.setMetaData(
 		info.ContentLength,
 		info.ContentMd5,
 		info.ContentEncoding,
@@ -128,6 +134,19 @@ func (o *Object) decodeMetaDataObject(info *objectstorage.GetObjectResponse) (er
 		info.LastModified,
 		info.StorageTier,
 		info.OpcMeta)
+	if err == nil {
+		o.setVersionMetadata(info.ETag, info.VersionId)
+	}
+	return err
+}
+
+func (o *Object) setVersionMetadata(eTag, versionID *string) {
+	if eTag != nil {
+		o.eTag = *eTag
+	}
+	if versionID != nil {
+		o.versionID = *versionID
+	}
 }
 
 func (o *Object) setMetaData(
@@ -341,6 +360,11 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 		BucketName:    new(bucketName),
 		ObjectName:    new(bucketPath),
 	}
+	if o.versionID != "" {
+		req.VersionId = &o.versionID
+	} else if o.eTag != "" {
+		req.IfMatch = &o.eTag
+	}
 	o.applyGetObjectOptions(&req, options...)
 	if req.Range != nil {
 		// Parallel range reads must not overwrite the shared object metadata.
@@ -356,6 +380,20 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 	})
 	if err != nil {
 		return nil, err
+	}
+	gotETag := ""
+	if resp.ETag != nil {
+		gotETag = *resp.ETag
+	}
+	gotVersionID := ""
+	if resp.VersionId != nil {
+		gotVersionID = *resp.VersionId
+	}
+	if (o.eTag != "" && gotETag != "" && gotETag != o.eTag) ||
+		(o.versionID != "" && gotVersionID != "" && gotVersionID != o.versionID) {
+		_ = resp.HTTPResponse().Body.Close()
+		return nil, fmt.Errorf("object version changed while reading %q: expected ETag %q and version ID %q, got ETag %q and version ID %q",
+			o.remote, o.eTag, o.versionID, gotETag, gotVersionID)
 	}
 	// read size from ContentLength or ContentRange
 	bytes := resp.ContentLength

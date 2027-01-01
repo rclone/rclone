@@ -9,6 +9,7 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -169,4 +170,95 @@ func TestConcurrentRangeOpen(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestOpenRangeMixedVersions(t *testing.T) {
+	ctx := context.Background()
+	const oldData = "AAAABBBB"
+	const newData = "CCCCDDDD"
+	tests := []struct {
+		name        string
+		getVersions []int
+		versionID   string
+		wantError   bool
+	}{
+		{name: "Mismatch", getVersions: []int{0, 1}, wantError: true},
+		{name: "MatchingETagWithoutVersionID", getVersions: []int{0, 0}},
+		{name: "MatchingVersionID", getVersions: []int{0, 0}, versionID: "v1"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			getCount := 0
+			var gotIfMatch, gotVersionIDs []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodHead:
+					w.Header().Set("Content-Length", strconv.Itoa(len(oldData)))
+					w.Header().Set("ETag", `"old"`)
+					if test.versionID != "" {
+						w.Header().Set("Version-Id", test.versionID)
+					}
+					w.Header().Set("Last-Modified", time.Unix(1000, 0).UTC().Format(http.TimeFormat))
+				case http.MethodGet:
+					gotIfMatch = append(gotIfMatch, r.Header.Get("If-Match"))
+					gotVersionIDs = append(gotVersionIDs, r.URL.Query().Get("versionId"))
+					data, etag := oldData, `"old"`
+					if test.getVersions[getCount] == 1 {
+						data, etag = newData, `"new"`
+					}
+					getCount++
+					start, end := 0, 3
+					if r.Header.Get("Range") == "bytes=4-7" {
+						start, end = 4, 7
+					}
+					body := data[start : end+1]
+					w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+					w.Header().Set("ETag", etag)
+					if test.versionID != "" {
+						w.Header().Set("Version-Id", test.versionID)
+					}
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = io.WriteString(w, body)
+				}
+			}))
+			defer srv.Close()
+
+			f, err := NewFs(ctx, "TestOOSMixedVersions", "bucket", configmap.Simple{
+				"provider": noAuth, "namespace": "test", "endpoint": srv.URL,
+			})
+			require.NoError(t, err)
+			obj, err := f.NewObject(ctx, "file")
+			require.NoError(t, err)
+
+			var parts []string
+			for i, option := range []*fs.RangeOption{
+				{Start: 0, End: 3},
+				{Start: 4, End: 7},
+			} {
+				rc, err := obj.Open(ctx, option)
+				if test.wantError && i == 1 {
+					require.ErrorContains(t, err, "object version changed")
+					break
+				}
+				require.NoError(t, err)
+				body, err := io.ReadAll(rc)
+				require.NoError(t, err)
+				require.NoError(t, rc.Close())
+				parts = append(parts, string(body))
+			}
+			if test.wantError {
+				assert.Equal(t, []string{"AAAA"}, parts)
+			} else {
+				assert.Equal(t, oldData, strings.Join(parts, ""))
+			}
+			if test.versionID == "" {
+				assert.Equal(t, []string{`"old"`, `"old"`}, gotIfMatch)
+				assert.Equal(t, []string{"", ""}, gotVersionIDs)
+			} else {
+				assert.Equal(t, []string{"", ""}, gotIfMatch)
+				assert.Equal(t, []string{test.versionID, test.versionID}, gotVersionIDs)
+			}
+		})
+	}
 }
