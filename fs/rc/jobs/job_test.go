@@ -1215,3 +1215,217 @@ func TestJobsNewJobCancelled(t *testing.T) {
 	job.mu.Unlock()
 	assert.True(t, called.Load())
 }
+
+func TestJobsMaxJobs(t *testing.T) {
+	ctx := context.Background()
+	jobs := newJobs()
+	opt := rc.Opt // copy so we don't change the global options
+	opt.MaxJobs = 2
+	jobs.opt = &opt
+
+	const n = 4
+	var release [n]chan struct{}
+	started := make(chan int, n)
+	var jobList [n]*Job
+	for i := range n {
+		release[i] = make(chan struct{})
+		job, out, err := jobs.NewJob(ctx, func(ctx context.Context, in rc.Params) (rc.Params, error) {
+			started <- i
+			<-release[i]
+			return rc.Params{}, nil
+		}, rc.Params{"_async": true})
+		require.NoError(t, err)
+		assert.Equal(t, job.ID, out["jobid"], "jobid returned straight away")
+		jobList[i] = job
+	}
+	isPending := func(i int) bool {
+		jobList[i].mu.Lock()
+		defer jobList[i].mu.Unlock()
+		return jobList[i].Pending
+	}
+	waitStart := func(want int) {
+		select {
+		case got := <-started:
+			assert.Equal(t, want, got)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for job %d to start", want)
+		}
+	}
+	noMoreStarts := func() {
+		select {
+		case got := <-started:
+			t.Fatalf("job %d started when no slot was free", got)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	// The first two jobs start at once in any order
+	got := map[int]bool{}
+	for range 2 {
+		select {
+		case i := <-started:
+			got[i] = true
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for jobs to start")
+		}
+	}
+	assert.Equal(t, map[int]bool{0: true, 1: true}, got)
+	noMoreStarts()
+	assert.False(t, isPending(0))
+	assert.False(t, isPending(1))
+	assert.True(t, isPending(2))
+	assert.True(t, isPending(3))
+	runningIDs, finishedIDs, pendingIDs := jobs.Stats()
+	assert.ElementsMatch(t, []int64{jobList[0].ID, jobList[1].ID}, runningIDs)
+	assert.Empty(t, finishedIDs)
+	assert.ElementsMatch(t, []int64{jobList[2].ID, jobList[3].ID}, pendingIDs)
+
+	// Jobs start in arrival order as slots free up
+	close(release[1])
+	waitStart(2)
+	noMoreStarts()
+	assert.False(t, isPending(2))
+	assert.True(t, isPending(3))
+
+	close(release[0])
+	waitStart(3)
+	assert.False(t, isPending(3))
+
+	close(release[2])
+	close(release[3])
+	for _, job := range jobList {
+		require.Eventually(t, func() bool {
+			job.mu.Lock()
+			defer job.mu.Unlock()
+			return job.Finished
+		}, 10*time.Second, time.Millisecond)
+		job.mu.Lock()
+		assert.True(t, job.Success)
+		job.mu.Unlock()
+	}
+	require.Eventually(t, func() bool {
+		jobs.mu.Lock()
+		defer jobs.mu.Unlock()
+		return jobs.active == 0
+	}, 10*time.Second, time.Millisecond)
+	jobs.mu.Lock()
+	assert.Empty(t, jobs.pending)
+	jobs.mu.Unlock()
+}
+
+func TestJobsMaxJobsUnlimitedWithPending(t *testing.T) {
+	ctx := context.Background()
+	jobs := newJobs()
+	opt := rc.Opt // copy so we don't change the global options
+	opt.MaxJobs = 1
+	jobs.opt = &opt
+
+	release := make(chan struct{})
+	started := make(chan int64, 3)
+	fn := func(ctx context.Context, in rc.Params) (rc.Params, error) {
+		id, _ := GetJobID(ctx)
+		started <- id
+		<-release
+		return rc.Params{}, nil
+	}
+	job1, _, err := jobs.NewJob(ctx, fn, rc.Params{"_async": true})
+	require.NoError(t, err)
+	select {
+	case id := <-started:
+		assert.Equal(t, job1.ID, id)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for job to start")
+	}
+	job2, _, err := jobs.NewJob(ctx, fn, rc.Params{"_async": true})
+	require.NoError(t, err)
+
+	// Removing the limit must not let new jobs overtake queued ones
+	jobs.mu.Lock()
+	opt.MaxJobs = 0
+	jobs.mu.Unlock()
+	job3, _, err := jobs.NewJob(ctx, fn, rc.Params{"_async": true})
+	require.NoError(t, err)
+	select {
+	case id := <-started:
+		t.Fatalf("job %d started before the queued job", id)
+	case <-time.After(50 * time.Millisecond):
+	}
+	_, _, pendingIDs := jobs.Stats()
+	assert.ElementsMatch(t, []int64{job2.ID, job3.ID}, pendingIDs)
+
+	close(release)
+	for _, job := range []*Job{job1, job2, job3} {
+		require.Eventually(t, func() bool {
+			job.mu.Lock()
+			defer job.mu.Unlock()
+			return job.Finished && job.Success
+		}, 10*time.Second, time.Millisecond)
+	}
+}
+
+func TestRcJobStopPending(t *testing.T) {
+	ctx := context.Background()
+	jobID.Store(0)
+	opt := rc.Opt // copy so we don't change the global options
+	opt.MaxJobs = 1
+	// Don't count the jobs left running by other tests
+	oldRunning := running
+	running = newJobs()
+	running.opt = &opt
+	defer func() {
+		running = oldRunning
+	}()
+
+	_, _, err := NewJob(ctx, ctxFn, rc.Params{"_async": true})
+	require.NoError(t, err)
+	var called atomic.Bool
+	_, out, err := NewJob(ctx, func(ctx context.Context, in rc.Params) (rc.Params, error) {
+		called.Store(true)
+		return rc.Params{}, nil
+	}, rc.Params{"_async": true})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), out["jobid"])
+
+	status := rc.Calls.Get("job/status")
+	out, err = status.Fn(ctx, rc.Params{"jobid": 2})
+	require.NoError(t, err)
+	assert.Equal(t, true, out["pending"])
+	assert.Equal(t, false, out["finished"])
+	out, err = status.Fn(ctx, rc.Params{"jobid": 1})
+	require.NoError(t, err)
+	assert.Equal(t, false, out["pending"])
+
+	out, err = rc.Calls.Get("job/list").Fn(ctx, rc.Params{})
+	require.NoError(t, err)
+	assert.Equal(t, []int64{1}, out["runningIds"])
+	assert.Equal(t, []int64{2}, out["pendingIds"])
+
+	stop := rc.Calls.Get("job/stop")
+	_, err = stop.Fn(ctx, rc.Params{"jobid": 2})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		out, err = status.Fn(ctx, rc.Params{"jobid": 2})
+		return err == nil && out["finished"] == true
+	}, 10*time.Second, time.Millisecond)
+	require.NoError(t, err)
+	assert.Equal(t, false, out["pending"])
+	assert.Equal(t, "context canceled", out["error"])
+	assert.Equal(t, false, out["success"])
+
+	out, err = rc.Calls.Get("job/list").Fn(ctx, rc.Params{})
+	require.NoError(t, err)
+	assert.Equal(t, []int64{1}, out["runningIds"])
+	assert.Equal(t, []int64{}, out["pendingIds"])
+
+	_, err = stop.Fn(ctx, rc.Params{"jobid": 1})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		running.mu.Lock()
+		defer running.mu.Unlock()
+		return running.active == 0
+	}, 10*time.Second, time.Millisecond)
+	assert.False(t, called.Load(), "stopped pending job was run")
+	running.mu.Lock()
+	assert.Empty(t, running.pending)
+	running.mu.Unlock()
+}
