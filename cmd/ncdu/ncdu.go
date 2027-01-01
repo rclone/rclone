@@ -865,7 +865,16 @@ func (u *UI) popupBox(text []string) {
 func (u *UI) togglePopupBox(text []string) {
 	if u.showBox && reflect.DeepEqual(u.boxText, text) {
 		u.showBox = false
+		// disarm any menu the box was showing, as closing it with Esc
+		// does, so a hidden confirmation can't run on the next Enter
+		u.boxMenuButton = 0
+		u.boxMenu = []string{}
+		u.boxMenuHandler = nil
 	} else {
+		// a new box replaces any menu the previous box was showing
+		u.boxMenuButton = 0
+		u.boxMenu = []string{}
+		u.boxMenuHandler = nil
 		u.popupBox(text)
 	}
 }
