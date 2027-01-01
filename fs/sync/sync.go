@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -20,6 +21,7 @@ import (
 	"github.com/rclone/rclone/fs/march"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/sync/trackrenames"
+	"github.com/rclone/rclone/lib/atexit"
 	"github.com/rclone/rclone/lib/errcount"
 	"github.com/rclone/rclone/lib/transform"
 	"golang.org/x/sync/errgroup"
@@ -32,6 +34,12 @@ var ErrorMaxDurationReached = errors.New("max transfer duration reached as set b
 // ErrorMaxDurationReachedFatal is returned from when the max
 // duration limit is reached.
 var ErrorMaxDurationReachedFatal = fserrors.FatalError(ErrorMaxDurationReached)
+
+// ErrorGracefulStop is returned when a graceful stop is requested while syncing.
+var ErrorGracefulStop = errors.New("graceful stop requested")
+
+// ErrorGracefulStopNoRetry is the non-retryable wrapper for ErrorGracefulStop.
+var ErrorGracefulStopNoRetry = fserrors.NoRetryError(ErrorGracefulStop)
 
 type syncCopyMove struct {
 	// parameters
@@ -98,6 +106,7 @@ type syncCopyMove struct {
 	setDirModTimesMaxLevel int                    // max level of the directories to set
 	modifiedDirs           map[string]struct{}    // dirs with changed contents (if s.setDirModTimeAfter)
 	allowOverlap           bool                   // whether we allow src and dst to overlap (i.e. for convmv)
+	gracefulStopped        atomic.Bool            // set when a graceful stop has been requested
 }
 
 // For keeping track of delayed modtime sets
@@ -797,6 +806,17 @@ func (s *syncCopyMove) run() error {
 		return nil
 	}
 
+	gracefulHandle := atexit.RegisterGraceful(func() {
+		if s.gracefulStopped.CompareAndSwap(false, true) {
+			fs.LogfCtx(s.ctx, s.fdst, "Graceful stop requested - finishing current transfers")
+			s.inCancel()
+		}
+	})
+	defer atexit.UnregisterGraceful(gracefulHandle)
+	if atexit.GracefulStopped() && s.gracefulStopped.CompareAndSwap(false, true) {
+		s.inCancel()
+	}
+
 	// Start background checking and transferring pipeline
 	s.startCheckers()
 	s.startRenamers()
@@ -846,9 +866,14 @@ func (s *syncCopyMove) run() error {
 	s.stopTransfers()
 	s.stopDeleters()
 
+	if s.gracefulStopped.Load() {
+		fs.ErrorfCtx(s.ctx, s.fdst, "%v", ErrorGracefulStopNoRetry)
+		s.processError(ErrorGracefulStopNoRetry)
+	}
+
 	// Delete files after
 	if s.deleteMode == fs.DeleteModeAfter {
-		if s.currentError() != nil && !s.ci.IgnoreErrors {
+		if (s.currentError() != nil && !s.ci.IgnoreErrors) || s.gracefulStopped.Load() {
 			fs.ErrorfCtx(s.ctx, s.fdst, "%v", fs.ErrorNotDeleting)
 		} else {
 			s.processError(s.deleteFiles(false))
@@ -862,7 +887,7 @@ func (s *syncCopyMove) run() error {
 
 	// Prune empty directories
 	if s.deleteMode != fs.DeleteModeOff {
-		if s.currentError() != nil && !s.ci.IgnoreErrors {
+		if (s.currentError() != nil && !s.ci.IgnoreErrors) || s.gracefulStopped.Load() {
 			fs.ErrorfCtx(s.ctx, s.fdst, "%v", fs.ErrorNotDeletingDirs)
 		} else {
 			s.processError(s.deleteEmptyDirectories(s.ctx, s.fdst, s.dstEmptyDirs))
@@ -871,7 +896,7 @@ func (s *syncCopyMove) run() error {
 
 	// Delete empty fsrc subdirectories
 	// if DoMove and --delete-empty-src-dirs flag is set
-	if s.DoMove && s.deleteEmptySrcDirs {
+	if s.DoMove && s.deleteEmptySrcDirs && !s.gracefulStopped.Load() {
 		// delete potentially empty subdirectories that were part of the move
 		s.processError(s.deleteEmptyDirectories(s.ctx, s.fsrc, s.srcMoveEmptyDirs))
 	}

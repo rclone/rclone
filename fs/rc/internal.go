@@ -300,6 +300,7 @@ func init() {
 		Help: `
 (Optional) Pass an exit code to be used for terminating the app:
 - exitCode - int
+- graceful - bool (if true, request graceful stop of current transfers instead of exiting immediately)
 `,
 	})
 }
@@ -313,6 +314,15 @@ func rcQuit(ctx context.Context, in Params) (out Params, err error) {
 	}
 	if IsErrParamNotFound(err) {
 		exitCode = 0
+	}
+
+	graceful, err := in.GetBool("graceful")
+	if IsErrParamInvalid(err) {
+		return nil, err
+	}
+	if graceful {
+		atexit.GracefulStop()
+		return nil, nil
 	}
 
 	go func(exitCode int) {

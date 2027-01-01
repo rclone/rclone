@@ -9,6 +9,7 @@ import (
 )
 
 var exitSignals = []os.Signal{os.Interrupt}
+var gracefulSignals []os.Signal
 
 func exitCode(_ os.Signal) int {
 	return exitcode.UncategorizedError

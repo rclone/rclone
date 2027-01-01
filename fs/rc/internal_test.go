@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/obscure"
+	"github.com/rclone/rclone/lib/atexit"
 )
 
 func TestMain(m *testing.M) {
@@ -140,6 +142,21 @@ func TestCoreQuit(t *testing.T) {
 	}
 	_, err := call.Fn(context.Background(), in)
 	require.Error(t, err)
+
+	_, err = call.Fn(context.Background(), Params{"graceful": "potato"})
+	require.Error(t, err)
+
+	t.Cleanup(atexit.ResetGraceful)
+	var called atomic.Bool
+	h := atexit.RegisterGraceful(func() {
+		called.Store(true)
+	})
+	defer atexit.UnregisterGraceful(h)
+
+	_, err = call.Fn(context.Background(), Params{"graceful": true})
+	require.NoError(t, err)
+	assert.True(t, called.Load())
+	assert.True(t, atexit.GracefulStopped())
 }
 
 // core/command: Runs a raw rclone command
