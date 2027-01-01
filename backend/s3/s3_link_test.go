@@ -50,7 +50,7 @@ func newLinkTestFs(t *testing.T) *Fs {
 	opt.AccessKeyID = "test-access-key"
 	opt.SecretAccessKey = "test-secret-key"
 	opt.SessionToken = "test-token+/="
-	c, _, err := s3Connection(ctx, opt, client)
+	c, _, _, err := s3Connection(ctx, opt, client)
 	require.NoError(t, err)
 	f := &Fs{
 		name:  "s3test",
@@ -240,7 +240,7 @@ func TestPublicLinkRequestFixups(t *testing.T) {
 			f := newLinkTestFs(t)
 			f.opt.UseXID = fs.Tristate{Value: tt.useXID, Valid: true}
 			f.opt.SignAcceptEncoding = fs.Tristate{Value: tt.signAcceptEncoding, Valid: true}
-			c, _, err := s3Connection(f.ctx, &f.opt, getClient(f.ctx, &f.opt))
+			c, _, _, err := s3Connection(f.ctx, &f.opt, getClient(f.ctx, &f.opt))
 			require.NoError(t, err)
 			f.c = c
 			link, err := f.PublicLink(context.Background(), "file", fs.Duration(time.Hour), false)
