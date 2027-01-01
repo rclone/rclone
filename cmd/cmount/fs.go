@@ -332,6 +332,9 @@ func (fsys *FS) CreateEx(filePath string, mode uint32, fi *fuse.FileInfo_t) (err
 	if err != nil {
 		return translateError(err)
 	}
+	if fsys.opt.DirectIO {
+		fi.DirectIo = true
+	}
 	fi.Fh = fsys.openHandle(handle)
 	return 0
 }
