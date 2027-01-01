@@ -1206,20 +1206,45 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 		}
 	}
 	opts := rest.Opts{
-		Method:     "DELETE",
-		Path:       f.dirPath(dir),
-		NoResponse: true,
+		Method: "DELETE",
+		Path:   f.dirPath(dir),
 	}
 	var resp *http.Response
 	var err error
 	err = f.pacer.Call(func() (bool, error) {
-		resp, err = f.srv.CallXML(ctx, &opts, nil, nil)
+		resp, err = f.srv.Call(ctx, &opts)
 		return f.shouldRetry(ctx, resp, err)
 	})
 	if err != nil {
 		return fmt.Errorf("rmdir failed: %w", err)
 	}
-	// FIXME parse Multistatus response
+	if resp.StatusCode != http.StatusMultiStatus {
+		_ = resp.Body.Close()
+		return nil
+	}
+	var result struct {
+		Responses []struct {
+			Href   string `xml:"href"`
+			Status string `xml:"status"`
+		} `xml:"response"`
+	}
+	err = rest.DecodeXML(resp, &result)
+	if err != nil && err != io.EOF {
+		return fmt.Errorf("rmdir failed: %w", err)
+	}
+	var failed []string
+	for _, item := range result.Responses {
+		if item.Status == "" {
+			continue
+		}
+		status := api.Prop{Status: []string{item.Status}}
+		if !status.StatusOK() {
+			failed = append(failed, fmt.Sprintf("%s: %s", item.Href, item.Status))
+		}
+	}
+	if len(failed) != 0 {
+		return fmt.Errorf("rmdir failed: %s", strings.Join(failed, ", "))
+	}
 	return nil
 }
 
