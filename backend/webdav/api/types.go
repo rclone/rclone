@@ -24,6 +24,7 @@ const (
 
 // Multistatus contains responses returned from an HTTP 207 return code
 type Multistatus struct {
+	XMLName   xml.Name   `xml:"multistatus"`
 	Responses []Response `xml:"response"`
 }
 
