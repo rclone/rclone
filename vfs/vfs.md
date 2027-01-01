@@ -85,6 +85,7 @@ find that you need one or the other or both.
     --vfs-cache-mode CacheMode             Cache mode off|minimal|writes|full (default off)
     --vfs-cache-max-age duration           Max time since last access of objects in the cache (default 1h0m0s)
     --vfs-cache-max-size SizeSuffix        Max total size of objects in the cache (default off)
+    --vfs-cache-max-file-size SizeSuffix   In cache mode full, don't store files larger than this in the disk cache (default off)
     --vfs-cache-min-free-space SizeSuffix  Target minimum free space on the disk containing the cache (default off)
     --vfs-cache-poll-interval duration     Interval to poll the cache for stale objects (default 1m0s)
     --vfs-write-back duration              Time to writeback files after last use when using cache (default 5s)
@@ -114,6 +115,20 @@ rclone will attempt to evict the least accessed files from the cache
 first. rclone will start with files that haven't been accessed for the
 longest. This cache flushing strategy is efficient and more relevant
 files are likely to remain cached.
+
+If using `--vfs-cache-mode full` the `--vfs-cache-max-file-size` flag
+can be used to keep large files out of the disk cache. Files larger
+than this size are not stored in the cache; they are read directly
+from the remote in the same way as with `--vfs-cache-mode off`, using
+only the in memory `--buffer-size` for read ahead. Files of this size or
+smaller are cached as normal. This is useful, for example, to cache
+small files such as artwork and subtitles on disk while streaming
+large videos without filling the cache. Files of unknown size are
+treated as larger than the limit. The limit is only applied when a
+file is opened read only: files being written, or which are already
+in the cache (for example because they were cached before the flag
+was set or have uploads pending) continue to use the cache until
+they are evicted. The default is off, meaning no limit.
 
 The `--vfs-cache-max-age` will evict files from the cache
 after the set time since last access has passed; it is based on access time,
