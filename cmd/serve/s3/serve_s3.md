@@ -9,6 +9,9 @@ S3 server supports Signature Version 4 authentication. Just use
 header correctly in the request. (See the [AWS
 docs](https://docs.aws.amazon.com/general/latest/gr/signature-version-4.html)).
 
+The access key must be at least 3 characters long and the secret key
+must not be empty.
+
 `--auth-key` can be repeated for multiple auth pairs. If
 `--auth-key` is not provided then `serve s3` will allow anonymous
 access.
