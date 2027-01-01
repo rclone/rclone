@@ -589,6 +589,20 @@ func (f *Fs) newObject(remote string) (*Object, error) {
 		name, translatedLink = strings.CutSuffix(remote, fs.LinkSuffix)
 	}
 	if translatedLink {
+		// The stem of a translated link is a name, not path
+		// navigation, so a stem ending in "." or ".." must be
+		// encoded as a name to keep it inside the root:
+		// FromStandardPath leaves dot components untouched for
+		// path navigation, which would otherwise let the name
+		// address the root itself or its parent.
+		if base := path.Base(name); base == "." || base == ".." {
+			enc := encoder.FromStandardName(f.opt.Enc, base)
+			if dir := path.Dir(name); dir == "." {
+				name = enc
+			} else {
+				name = dir + "/" + enc
+			}
+		}
 		// Check this makes a valid native file name
 		native := f.nativePath(name)
 		switch native[strings.LastIndex(native, string(filepath.Separator))+1:] {
