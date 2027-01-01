@@ -19,14 +19,20 @@ type ContentRange struct {
 
 // ParseContentRange parses a Content-Range header of the form
 // "bytes start-end/size" as returned with a ranged (206) response.
+// "bytes=start-end/size" is also accepted, as sent by some servers.
 // The Size is -1 if the complete length is unknown ("*").
 func ParseContentRange(value string) (ContentRange, error) {
 	const prefix = "bytes "
-	if !strings.HasPrefix(value, prefix) {
+	rest, ok := strings.CutPrefix(value, prefix)
+	if !ok {
+		// Mail.ru Cloud WebDAV separates the unit with "=" instead of a space.
+		rest, ok = strings.CutPrefix(value, "bytes=")
+	}
+	if !ok {
 		return ContentRange{}, fmt.Errorf("doesn't start with %q", prefix)
 	}
 
-	rangeAndSize := strings.Split(value[len(prefix):], "/")
+	rangeAndSize := strings.Split(rest, "/")
 	if len(rangeAndSize) != 2 {
 		return ContentRange{}, errors.New("must contain one '/'")
 	}

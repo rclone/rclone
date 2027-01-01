@@ -278,3 +278,25 @@ func TestCheckContentRangeMissingHeaderHTTPTest(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, got, 100)
 }
+
+func TestParseContentRange(t *testing.T) {
+	for _, test := range []struct {
+		value   string
+		want    ContentRange
+		wantErr bool
+	}{
+		{"bytes 0-99/100", ContentRange{Start: 0, End: 99, Size: 100}, false},
+		{"bytes=0-99/100", ContentRange{Start: 0, End: 99, Size: 100}, false},
+		{"bytes=0-99/*", ContentRange{Start: 0, End: 99, Size: -1}, false},
+		{"bytes=0-99", ContentRange{}, true},
+		{"bytes==0-99/100", ContentRange{}, true},
+	} {
+		got, err := ParseContentRange(test.value)
+		if test.wantErr {
+			assert.Error(t, err, test.value)
+		} else {
+			assert.NoError(t, err, test.value)
+			assert.Equal(t, test.want, got, test.value)
+		}
+	}
+}
