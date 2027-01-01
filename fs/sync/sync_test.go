@@ -2219,6 +2219,92 @@ func TestSyncCompareDest(t *testing.T) {
 	r.CheckRemoteItems(t, file2, file3, file4, file5cdst)
 }
 
+// Test with CompareDest where a whole directory is found in CompareDest
+// so it is never created on the destination
+func TestSyncCompareDestUncreatedDir(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	r := fstest.NewRun(t)
+
+	ci.CompareDest = []string{r.FremoteName + "/CompareDest"}
+
+	fdst, err := fs.NewFs(ctx, r.FremoteName+"/dst")
+	require.NoError(t, err)
+
+	r.WriteFile("same/sub/one", "one", t1)
+	r.WriteFile("mixed/same/two", "two", t1)
+	r.WriteFile("mixed/new/three", "three", t1)
+	file1 := r.WriteObject(ctx, "CompareDest/same/sub/one", "one", t1)
+	file2 := r.WriteObject(ctx, "CompareDest/mixed/same/two", "two", t1)
+
+	accounting.GlobalStats().ResetCounters()
+	err = Sync(ctx, fdst, r.Flocal, false)
+	require.NoError(t, err)
+
+	file3 := fstest.NewItem("dst/mixed/new/three", "three", t1)
+	r.CheckRemoteListing(t, []fstest.Item{file1, file2, file3}, []string{
+		"CompareDest",
+		"CompareDest/mixed",
+		"CompareDest/mixed/same",
+		"CompareDest/same",
+		"CompareDest/same/sub",
+		"dst",
+		"dst/mixed",
+		"dst/mixed/new",
+	})
+}
+
+// Test with CopyDest where a whole directory is found in CopyDest. The
+// files are server-side copied, so the directory is created on the
+// destination
+func TestSyncCopyDestWholeDir(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	r := fstest.NewRun(t)
+
+	if r.Fremote.Features().Copy == nil {
+		t.Skip("Skipping test as remote does not support server-side copy")
+	}
+
+	ci.CopyDest = []string{r.FremoteName + "/CopyDest"}
+
+	fdst, err := fs.NewFs(ctx, r.FremoteName+"/dst")
+	require.NoError(t, err)
+
+	r.WriteFile("same/sub/one", "one", t1)
+	r.WriteFile("mixed/same/two", "two", t1)
+	r.WriteFile("mixed/new/three", "three", t1)
+	file1 := r.WriteObject(ctx, "CopyDest/same/sub/one", "one", t1)
+	file2 := r.WriteObject(ctx, "CopyDest/mixed/same/two", "two", t1)
+	_, err = operations.SetDirModTime(ctx, r.Flocal, nil, "same/sub", t2)
+	require.NoError(t, err)
+
+	accounting.GlobalStats().ResetCounters()
+	err = Sync(ctx, fdst, r.Flocal, false)
+	require.NoError(t, err)
+
+	file1dst := fstest.NewItem("dst/same/sub/one", "one", t1)
+	file2dst := fstest.NewItem("dst/mixed/same/two", "two", t1)
+	file3 := fstest.NewItem("dst/mixed/new/three", "three", t1)
+	r.CheckRemoteListing(t, []fstest.Item{file1, file2, file1dst, file2dst, file3}, []string{
+		"CopyDest",
+		"CopyDest/mixed",
+		"CopyDest/mixed/same",
+		"CopyDest/same",
+		"CopyDest/same/sub",
+		"dst",
+		"dst/mixed",
+		"dst/mixed/new",
+		"dst/mixed/same",
+		"dst/same",
+		"dst/same/sub",
+	})
+
+	// The directory is written by the copy, so it gets the source modtime
+	got := fstest.NewDirectory(ctx, t, r.Fremote, "dst/same/sub")
+	fstest.CheckDirModTime(ctx, t, r.Fremote, got, t2)
+}
+
 // Test with multiple CompareDest
 func TestSyncMultipleCompareDest(t *testing.T) {
 	ctx := context.Background()
