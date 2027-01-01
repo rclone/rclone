@@ -721,6 +721,31 @@ type Abouter interface {
 	About(ctx context.Context) (*Usage, error)
 }
 
+// AboutVolumeGrouper is an optional interface for Fs
+type AboutVolumeGrouper interface {
+	// AboutVolumeGroup returns an identifier for the storage volume whose
+	// quota About reports. Backends rooted on the same volume should
+	// return the same identifier.
+	AboutVolumeGroup() (string, error)
+}
+
+// AboutVolumeGroup returns an identifier used to deduplicate About results
+// for upstreams on the same underlying volume.
+//
+// If f (after unwrapping overlay backends) implements AboutVolumeGrouper
+// then that is used. Otherwise ConfigString is used so distinct remotes are
+// not deduplicated.
+func AboutVolumeGroup(f Fs) string {
+	f = UnWrapFs(f)
+	if g, ok := f.(AboutVolumeGrouper); ok {
+		key, err := g.AboutVolumeGroup()
+		if err == nil && key != "" {
+			return key
+		}
+	}
+	return ConfigString(f)
+}
+
 // OpenWriterAter is an optional interface for Fs
 type OpenWriterAter interface {
 	// OpenWriterAt opens with a handle for random access writes
