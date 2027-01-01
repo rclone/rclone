@@ -48,6 +48,16 @@ func globToDirGlobs(glob string) (out []string) {
 	// Get rid of multiple /s
 	glob = squashSlash.ReplaceAllString(glob, "/")
 
+	// An unrooted glob that can match across directories (contains "/" or
+	// "**") may match at any depth, so any directory could be an ancestor
+	// of a match and none may be pruned. Globs starting with "**" already
+	// include "**/" in their list which matches every directory.
+	if !strings.HasPrefix(glob, "/") && !strings.HasPrefix(glob, "**") &&
+		(strings.Contains(glob, "/") || strings.Contains(glob, "**")) {
+		out = append(out, "/**")
+		return out
+	}
+
 	// Split on / or **
 	// (** can contain /)
 	for {

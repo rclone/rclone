@@ -579,6 +579,64 @@ func TestNewFilterMatches(t *testing.T) {
 	assert.False(t, f.InActive())
 }
 
+func TestNewFilterUnrootedPathGlobDirectoryInclude(t *testing.T) {
+	// An unrooted glob that can match across directories can match at any
+	// depth, so every directory may be an ancestor of a match and none
+	// may be pruned.
+	for _, test := range []struct {
+		name string
+		glob string
+		dirs []includeDirTest
+	}{
+		{
+			name: "unrooted path",
+			glob: "a/b",
+			dirs: []includeDirTest{
+				{"a", true},
+				{"x", true},
+				{"x/a", true},
+				{"x/y", true},
+			},
+		},
+		{
+			name: "unrooted path wildcard",
+			glob: "dir/**",
+			dirs: []includeDirTest{
+				{"dir", true},
+				{"c", true},
+				{"c/dir", true},
+				{"x/y", true},
+			},
+		},
+		{
+			name: "unrooted double star",
+			glob: "a**b",
+			dirs: []includeDirTest{
+				{"a", true},
+				{"x", true},
+				{"x/a", true},
+			},
+		},
+		{
+			name: "rooted path",
+			glob: "/a/b",
+			dirs: []includeDirTest{
+				{"a", true},
+				{"x", false},
+				{"x/a", false},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, err := NewFilter(nil)
+			require.NoError(t, err)
+			require.NoError(t, f.Add(true, test.glob))
+			require.NoError(t, f.Add(false, "/**"))
+			testDirInclude(t, f, test.dirs)
+		})
+	}
+}
+
 func TestNewFilterMatchesIgnoreCase(t *testing.T) {
 	f, err := NewFilter(nil)
 	require.NoError(t, err)
@@ -801,9 +859,7 @@ func TestFilterAddDirRuleOrFileRule(t *testing.T) {
 			`--- File filter rules ---
 + (^|/)a/b/c/d$
 --- Directory filter rules ---
-+ (^|/)a/b/c/$
-+ (^|/)a/b/$
-+ (^|/)a/$`,
++ ^.*$`,
 		},
 	} {
 		f, err := NewFilter(nil)
@@ -1029,17 +1085,19 @@ func TestNewFilterUsesDirectoryFilters(t *testing.T) {
 			want: false,
 		},
 		{
+			// Unrooted multi-segment globs can match at any depth so no
+			// directory can be pruned, which means ListR can be used.
 			rules: []string{
 				"+ dir/*.jpg",
 				"- *",
 			},
-			want: true,
+			want: false,
 		},
 		{
 			rules: []string{
 				"+ dir/**",
 			},
-			want: true,
+			want: false,
 		},
 		{
 			rules: []string{

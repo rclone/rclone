@@ -104,6 +104,12 @@ file.jpg   - matches "file.jpg"
 
 The top level of the remote might not be the top level of the drive.
 
+A pattern which does not start with `/` and contains a `/` or `**` can
+match at any depth in the directory tree. When rclone walks a remote with
+directory filters it therefore cannot prune any directory for such a
+pattern, so all directories are traversed. Root the pattern with a leading
+`/` if you want directories to be pruned.
+
 E.g. for a Microsoft Windows local directory structure
 
 ```text
