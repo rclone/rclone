@@ -478,7 +478,11 @@ func walkRDirTree(ctx context.Context, f fs.Fs, startPath string, includeAll boo
 		mu.Lock()
 		defer mu.Unlock()
 		for _, entry := range entries {
-			slashes := strings.Count(entry.Remote(), "/")
+			remote := entry.Remote()
+			if strings.HasPrefix(remote, startPath+"/") {
+				remote = strings.TrimPrefix(remote, startPath+"/")
+			}
+			slashes := strings.Count(remote, "/")
 			excluded := true
 			switch x := entry.(type) {
 			case fs.Object:
