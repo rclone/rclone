@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -390,4 +391,85 @@ func TestBatcherShutdownLog(t *testing.T) {
 	b.Shutdown()
 
 	assert.Regexp(t, `(?s)Committing uploads - please wait\.\.\..*Committed async batch.*Committing uploads - done`, buf.String())
+}
+
+// testBackend is a backend whose batcher refers to it
+type testBackend struct {
+	batcher *Batcher[Item, Result]
+	items   atomic.Int32
+}
+
+func (f *testBackend) commitBatch(ctx context.Context, items []Item, results []Result, errors []error) error {
+	f.items.Add(int32(len(items)))
+	for i := range items {
+		results[i] = Result(items[i])
+	}
+	return nil
+}
+
+func newTestBackend(t *testing.T, mode string) *testBackend {
+	f := &testBackend{}
+	var err error
+	f.batcher, err = New(context.Background(), f, f.commitBatch, Options{
+		Mode:         mode,
+		Size:         3,
+		Timeout:      10 * time.Millisecond,
+		MaxBatchSize: 1000,
+	})
+	require.NoError(t, err)
+	return f
+}
+
+// The batcher only runs while it has work to do, and starts again
+// when more arrives.
+func TestBatcherIdle(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"sync", "async"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newTestBackend(t, mode)
+			b := f.batcher
+			running := func() bool {
+				b.admitMu.Lock()
+				defer b.admitMu.Unlock()
+				return b.running
+			}
+			assert.False(t, running(), "running before any commits")
+
+			for round := range 3 {
+				for i := range 5 {
+					_, err := b.Commit(ctx, "item", Item(fmt.Sprint(i)))
+					require.NoError(t, err)
+				}
+				assert.Eventually(t, func() bool { return !running() }, 5*time.Second, time.Millisecond, "still running when idle")
+				assert.Equal(t, int32(5*(round+1)), f.items.Load())
+			}
+
+			// Shutdown when idle doesn't wait, and refuses more commits
+			b.Shutdown()
+			_, err := b.Commit(ctx, "item", Item("late"))
+			assert.Error(t, err)
+		})
+	}
+}
+
+// A backend whose batcher refers to it can be garbage collected once
+// its batches have been committed.
+func TestBatcherIdleCanBeCollected(t *testing.T) {
+	ctx := context.Background()
+	collected := make(chan struct{})
+	func() {
+		f := newTestBackend(t, "async")
+		_, err := f.batcher.Commit(ctx, "item", Item("item"))
+		require.NoError(t, err)
+		runtime.AddCleanup(f, func(chan struct{}) { close(collected) }, collected)
+	}()
+	for range 200 {
+		runtime.GC()
+		select {
+		case <-collected:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("idle backend was not garbage collected")
 }

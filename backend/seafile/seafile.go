@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/coreos/go-semver/semver"
 	"github.com/rclone/rclone/backend/seafile/api"
@@ -291,10 +293,19 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 			// would download the file from the start
 			f.features.NoMultiThreading = true
 
-			// renew the library password every 45 minutes
+			// renew the library password every 45 minutes. The
+			// renewer only holds a weak pointer to f so it doesn't
+			// keep an idle f alive, and is stopped when f is
+			// garbage collected.
+			wf := weak.Make(f)
 			f.renew = NewRenew(45*time.Minute, func() error {
+				f := wf.Value()
+				if f == nil {
+					return nil
+				}
 				return f.authorizeLibrary(context.Background(), libraryID)
 			})
+			runtime.AddCleanup(f, (*Renew).Shutdown, f.renew)
 		}
 	} else {
 		// Deactivate the cleaner feature since there's no library selected

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"weak"
 
 	"github.com/coreos/go-semver/semver"
 	protonDriveAPI "github.com/rclone/Proton-API-Bridge"
@@ -458,11 +459,23 @@ func isDecimalString(value string) bool {
 // resty.Logger / common.Logger shape expected by Proton-API-Bridge and
 // go-proton-api so that library output participates in -v / -vv levels
 // and is captured by --log-file.
-type protonLogger struct{ f *Fs }
+// protonLogger sends the library's log output to the rclone log.
+//
+// The library keeps the most recent logger in a global, so it holds
+// the Fs weakly to let the Fs be garbage collected.
+type protonLogger struct{ f weak.Pointer[Fs] }
 
-func (l protonLogger) Errorf(format string, v ...any) { fs.Errorf(l.f, format, v...) }
-func (l protonLogger) Warnf(format string, v ...any)  { fs.Logf(l.f, format, v...) }
-func (l protonLogger) Debugf(format string, v ...any) { fs.Debugf(l.f, format, v...) }
+// obj returns the Fs to log against, or nil if it has gone
+func (l protonLogger) obj() any {
+	if f := l.f.Value(); f != nil {
+		return f
+	}
+	return nil
+}
+
+func (l protonLogger) Errorf(format string, v ...any) { fs.Errorf(l.obj(), format, v...) }
+func (l protonLogger) Warnf(format string, v ...any)  { fs.Logf(l.obj(), format, v...) }
+func (l protonLogger) Debugf(format string, v ...any) { fs.Debugf(l.obj(), format, v...) }
 
 func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper) (*protonDriveAPI.ProtonDrive, error) {
 	config := protonDriveAPI.NewDefaultConfig()
@@ -479,7 +492,7 @@ func newProtonDrive(ctx context.Context, f *Fs, opt *Options, m configmap.Mapper
 
 	// Route bridge and go-proton-api log output through rclone's
 	// logging system so it honours -v / -vv and --log-file.
-	config.Logger = protonLogger{f: f}
+	config.Logger = protonLogger{f: weak.Make(f)}
 
 	config.ReplaceExistingDraft = opt.ReplaceExistingDraft
 	config.EnableCaching = opt.EnableCaching

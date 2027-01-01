@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -68,10 +69,11 @@ type Fs struct {
 	fs.Fs
 	name     string
 	root     string
-	wrapper  fs.Fs
+	wrapper  fs.WeakFs
 	features *fs.Features
 	opt      *Options
 	db       *kv.DB
+	stopDB   func() error // stops db, only the first time it is called
 	// fingerprinting
 	fpTime bool      // true if using time in fingerprints
 	fpHash hash.Type // hash type to use in fingerprints or None
@@ -162,6 +164,15 @@ func NewFs(ctx context.Context, fsname, rpath string, cmap configmap.Mapper) (fs
 			return nil, err
 		}
 		f.db = db
+		f.stopDB = sync.OnceValue(func() error {
+			if db.IsStopped() {
+				return nil
+			}
+			return db.Stop(false)
+		})
+		// The database runs a goroutine, so stop it when f is
+		// garbage collected
+		runtime.AddCleanup(f, func(stop func() error) { _ = stop() }, f.stopDB)
 	}
 
 	stubFeatures := &fs.Features{
@@ -186,7 +197,6 @@ func NewFs(ctx context.Context, fsname, rpath string, cmap configmap.Mapper) (fs
 	// Enable ListP always
 	f.features.ListP = f.ListP
 
-	cache.PinUntilFinalized(f.Fs, f)
 	return f, err
 }
 
@@ -216,10 +226,10 @@ func (f *Fs) String() string {
 func (f *Fs) UnWrap() fs.Fs { return f.Fs }
 
 // WrapFs returns the Fs that is wrapping this Fs
-func (f *Fs) WrapFs() fs.Fs { return f.wrapper }
+func (f *Fs) WrapFs() fs.Fs { return f.wrapper.Value() }
 
 // SetWrapper sets the Fs that is wrapping this Fs
-func (f *Fs) SetWrapper(wrapper fs.Fs) { f.wrapper = wrapper }
+func (f *Fs) SetWrapper(wrapper fs.Fs) { f.wrapper = fs.NewWeakFs(wrapper) }
 
 // Wrap base entries into hasher entries.
 func (f *Fs) wrapEntries(baseEntries fs.DirEntries) (hashEntries fs.DirEntries, err error) {
@@ -470,17 +480,12 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	return err
 }
 
-// Shutdown the backend, closing any background tasks and any cached connections.
-func (f *Fs) Shutdown(ctx context.Context) (err error) {
-	if f.db != nil && !f.db.IsStopped() {
-		err = f.db.Stop(false)
+// Shutdown the backend, stopping its hash database.
+func (f *Fs) Shutdown(ctx context.Context) error {
+	if f.stopDB == nil {
+		return nil
 	}
-	if do := f.Fs.Features().Shutdown; do != nil {
-		if err2 := do(ctx); err2 != nil {
-			err = err2
-		}
-	}
-	return
+	return f.stopDB()
 }
 
 // NewObject finds the Object at remote.

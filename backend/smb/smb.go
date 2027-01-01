@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -183,8 +184,7 @@ type Fs struct {
 	pacer    *fs.Pacer    // pacer for operations
 
 	sessions atomic.Int32
-	poolMu   sync.Mutex
-	pool     []*conn
+	pool     *connPool
 	drain    *time.Timer // used to drain the pool when we stop using the connections
 
 	ctx context.Context
@@ -219,7 +219,11 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		opt:  *opt,
 		ctx:  ctx,
 		root: root,
+		pool: &connPool{},
 	}
+	// With no idle timeout nothing drains the pool, so close it
+	// when the Fs is garbage collected
+	runtime.AddCleanup(f, (*connPool).closeAll, f.pool)
 	f.features = (&fs.Features{
 		CaseInsensitive:         opt.CaseInsensitive,
 		CanHaveEmptyDirectories: true,

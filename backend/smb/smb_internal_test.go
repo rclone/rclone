@@ -89,9 +89,9 @@ func TestUploadConnectionReuse(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, o.Remove(ctx)) }()
 
-	f.poolMu.Lock()
-	pooled := len(f.pool)
-	f.poolMu.Unlock()
+	f.pool.mu.Lock()
+	pooled := len(f.pool.conns)
+	f.pool.mu.Unlock()
 	assert.Equal(t, 1, pooled, "upload should leave exactly one connection in the pool")
 }
 
@@ -239,16 +239,16 @@ func TestBrokenConnectionNotPooled(t *testing.T) {
 			c, err := f.getConnection(ctx, share)
 			require.NoError(t, err)
 			require.NoError(t, (*c.conn).Close())
-			f.poolMu.Lock()
-			f.pool = append(f.pool, c)
-			f.poolMu.Unlock()
+			f.pool.mu.Lock()
+			f.pool.conns = append(f.pool.conns, c)
+			f.pool.mu.Unlock()
 
 			require.Error(t, test.op())
 
-			f.poolMu.Lock()
-			defer f.poolMu.Unlock()
-			assert.NotContains(t, f.pool, c)
-			f.pool = nil
+			f.pool.mu.Lock()
+			defer f.pool.mu.Unlock()
+			assert.NotContains(t, f.pool.conns, c)
+			f.pool.conns = nil
 		})
 	}
 }

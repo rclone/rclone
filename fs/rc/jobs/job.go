@@ -18,16 +18,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
-	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/rc"
 	"golang.org/x/sync/errgroup"
 )
-
-// Fill in these to avoid circular dependencies
-func init() {
-	cache.JobOnFinish = OnFinish
-	cache.JobGetJobID = GetJobID
-}
 
 // Job describes an asynchronous task started via the rc package
 type Job struct {

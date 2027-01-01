@@ -1081,14 +1081,14 @@ func TestRunChecksConnectionOnError(t *testing.T) {
 			}
 
 			runErr := &ssh.ExitMissingError{}
-			f := &Fs{pool: []*conn{{
+			f := &Fs{pool: &connPool{conns: []*conn{{
 				sshClient:  &fakeSSHClient{runErr: runErr},
 				sftpClient: client,
 				err:        make(chan error, 1),
-			}}}
+			}}}}
 			_, err = f.run(context.Background(), "md5sum file")
 			require.ErrorIs(t, err, runErr)
-			assert.Len(t, f.pool, test.wantPooled)
+			assert.Len(t, f.pool.conns, test.wantPooled)
 		})
 	}
 }

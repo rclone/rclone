@@ -322,7 +322,7 @@ type Options struct {
 // Fs represents a wrapped fs.Fs
 type Fs struct {
 	fs.Fs
-	wrapper fs.Fs
+	wrapper fs.WeakFs
 
 	name     string
 	root     string
@@ -400,7 +400,6 @@ func NewFs(ctx context.Context, name, rootPath string, m configmap.Mapper) (fs.F
 		cleanupChan:      make(chan bool, 1),
 		notifiedRemotes:  make(map[string]bool),
 	}
-	cache.PinUntilFinalized(f.Fs, f)
 	rps := rate.Inf
 	if opt.Rps > 0 {
 		rps = rate.Limit(float64(opt.Rps))
@@ -1821,20 +1820,17 @@ func (f *Fs) UnWrap() fs.Fs {
 
 // WrapFs returns the Fs that is wrapping this Fs
 func (f *Fs) WrapFs() fs.Fs {
-	return f.wrapper
+	return f.wrapper.Value()
 }
 
 // SetWrapper sets the Fs that is wrapping this Fs
 func (f *Fs) SetWrapper(wrapper fs.Fs) {
-	f.wrapper = wrapper
+	f.wrapper = fs.NewWeakFs(wrapper)
 }
 
 // isWrappedByCrypt checks if this is wrapped by a crypt remote
 func (f *Fs) isWrappedByCrypt() (*crypt.Fs, bool) {
-	if f.wrapper == nil {
-		return nil, false
-	}
-	c, ok := f.wrapper.(*crypt.Fs)
+	c, ok := f.wrapper.Value().(*crypt.Fs)
 	return c, ok
 }
 
@@ -1929,16 +1925,6 @@ func (f *Fs) Disconnect(ctx context.Context) error {
 	return do(ctx)
 }
 
-// Shutdown the backend, closing any background tasks and any
-// cached connections.
-func (f *Fs) Shutdown(ctx context.Context) error {
-	do := f.Fs.Features().Shutdown
-	if do == nil {
-		return nil
-	}
-	return do(ctx)
-}
-
 var commandHelp = []fs.CommandHelp{
 	{
 		Name:  "stats",
@@ -1983,5 +1969,4 @@ var (
 	_ fs.Disconnecter   = (*Fs)(nil)
 	_ fs.Commander      = (*Fs)(nil)
 	_ fs.MergeDirser    = (*Fs)(nil)
-	_ fs.Shutdowner     = (*Fs)(nil)
 )

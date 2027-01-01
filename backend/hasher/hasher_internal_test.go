@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/obscure"
@@ -176,3 +178,40 @@ func (f *Fs) InternalTest(t *testing.T) {
 }
 
 var _ fstests.InternalTester = (*Fs)(nil)
+
+// Check the hash database is stopped once the backend is garbage
+// collected
+func TestDatabaseStoppedWhenCollected(t *testing.T) {
+	if !kv.Supported() {
+		t.Skip("hasher is not supported on this OS")
+	}
+	ctx := context.Background()
+	// A remote name of its own gives the backend a database of its own
+	t.Setenv("RCLONE_CONFIG_HASHERGCBASE_TYPE", "local")
+	dir := t.TempDir()
+	base, err := fs.NewFs(ctx, "HasherGCBase:"+dir)
+	require.NoError(t, err)
+	running := func() bool {
+		db := kv.Get("hasher", base)
+		if db == nil {
+			return false
+		}
+		// Get took a reference, so give it back
+		_ = db.Stop(false)
+		return true
+	}
+	func() {
+		f, err := fs.NewFs(ctx, fmt.Sprintf(":hasher,remote=%q,max_age=1h:", "HasherGCBase:"+dir))
+		require.NoError(t, err)
+		require.NotNil(t, f.(*Fs).db)
+		require.True(t, running())
+	}()
+	for range 100 {
+		runtime.GC()
+		if !running() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("hash database still running after the backend was garbage collected")
+}

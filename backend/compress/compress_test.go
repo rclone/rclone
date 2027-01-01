@@ -4,6 +4,7 @@ package compress
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -19,8 +20,10 @@ import (
 	_ "github.com/rclone/rclone/backend/drive"
 	_ "github.com/rclone/rclone/backend/local"
 	_ "github.com/rclone/rclone/backend/s3"
+	_ "github.com/rclone/rclone/backend/sftp"
 	_ "github.com/rclone/rclone/backend/swift"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fstest"
@@ -274,4 +277,27 @@ func TestZstdLevelOff(t *testing.T) {
 	assert.Equal(t, Uncompressed, o.meta.Mode)
 	assert.Equal(t, int64(len(content)), o.Object.Size())
 	assert.True(t, strings.HasSuffix(o.Object.Remote(), uncompressedFileExt), o.Object.Remote())
+}
+
+// Check the remote being wrapped comes from the fs cache, so it is
+// shared with anything else using it
+func TestWrappedRemoteFromCache(t *testing.T) {
+	ctx := context.Background()
+	t.Cleanup(cache.Clear)
+	dir := t.TempDir()
+	f, err := fs.NewFs(ctx, fmt.Sprintf(":compress,remote=%q:", dir))
+	require.NoError(t, err)
+	wrapped, err := cache.Get(ctx, dir)
+	require.NoError(t, err)
+	assert.True(t, f.(*Fs).Fs == wrapped, "wrapped remote not taken from the fs cache")
+}
+
+// Check an option which runs a program can't be set over the rc in
+// the connection string of the remote being wrapped
+func TestNewFsRCRefusesWrappedExec(t *testing.T) {
+	ctx := fs.WithRCRequest(context.Background())
+	t.Cleanup(cache.Clear)
+	_, err := fs.NewFs(ctx, `:compress,remote=":sftp,host=127.0.0.1,ssh=false:":`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "runs a program")
 }

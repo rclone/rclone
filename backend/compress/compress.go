@@ -22,6 +22,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/chunkedreader"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
@@ -182,7 +183,7 @@ type Options struct {
 // Fs represents a wrapped fs.Fs
 type Fs struct {
 	fs.Fs
-	wrapper     fs.Fs
+	wrapper     fs.WeakFs
 	name        string
 	root        string
 	opt         Options
@@ -205,24 +206,19 @@ func NewFs(ctx context.Context, name, rpath string, m configmap.Mapper) (fs.Fs, 
 		return nil, errors.New("can't point press remote at itself - check the value of the remote setting")
 	}
 
-	wInfo, wName, wPath, wConfig, err := fs.ConfigFs(remote)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse remote %q to wrap: %w", remote, err)
-	}
-
 	// Strip trailing slashes if they exist in rpath
 	rpath = strings.TrimRight(rpath, "\\/")
 
 	// First, check for a file
 	// If a metadata file was found, return an error. Otherwise, check for a directory
-	remotePath := fspath.JoinRootPath(wPath, makeMetadataName(rpath))
-	wrappedFs, err := wInfo.NewFs(ctx, wName, remotePath, wConfig)
+	remotePath := fspath.JoinRootPath(remote, makeMetadataName(rpath))
+	wrappedFs, err := cache.Get(ctx, remotePath)
 	if err != fs.ErrorIsFile {
-		remotePath = fspath.JoinRootPath(wPath, rpath)
-		wrappedFs, err = wInfo.NewFs(ctx, wName, remotePath, wConfig)
+		remotePath = fspath.JoinRootPath(remote, rpath)
+		wrappedFs, err = cache.Get(ctx, remotePath)
 	}
 	if err != nil && err != fs.ErrorIsFile {
-		return nil, fmt.Errorf("failed to make remote %s:%q to wrap: %w", wName, remotePath, err)
+		return nil, fmt.Errorf("failed to make remote %q to wrap: %w", remotePath, err)
 	}
 
 	compressionMode := compressionModeFromName(opt.CompressionMode)
@@ -1008,12 +1004,12 @@ func (f *Fs) UnWrap() fs.Fs {
 
 // WrapFs returns the Fs that is wrapping this Fs
 func (f *Fs) WrapFs() fs.Fs {
-	return f.wrapper
+	return f.wrapper.Value()
 }
 
 // SetWrapper sets the Fs that is wrapping this Fs
 func (f *Fs) SetWrapper(wrapper fs.Fs) {
-	f.wrapper = wrapper
+	f.wrapper = fs.NewWeakFs(wrapper)
 }
 
 // MergeDirs merges the contents of all the directories passed
@@ -1262,16 +1258,6 @@ func (f *Fs) newObjectSizeAndNameOnly(o fs.Object, moName string, size int64) *O
 		size:   size,
 		meta:   nil,
 	}
-}
-
-// Shutdown the backend, closing any background tasks and any
-// cached connections.
-func (f *Fs) Shutdown(ctx context.Context) error {
-	do := f.Fs.Features().Shutdown
-	if do == nil {
-		return nil
-	}
-	return do(ctx)
 }
 
 // This loads the metadata of a press Object if it's not loaded yet
@@ -1584,7 +1570,6 @@ var (
 	_ fs.DirCacheFlusher = (*Fs)(nil)
 	_ fs.ChangeNotifier  = (*Fs)(nil)
 	_ fs.PublicLinker    = (*Fs)(nil)
-	_ fs.Shutdowner      = (*Fs)(nil)
 	_ fs.FullObjectInfo  = (*ObjectInfo)(nil)
 	_ fs.FullObject      = (*Object)(nil)
 )
