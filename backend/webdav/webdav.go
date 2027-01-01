@@ -957,7 +957,7 @@ func (f *Fs) listAll(ctx context.Context, dir string, directoriesOnly bool, file
 		// sync deletes the copy at the destination (ownCloud sends 425
 		// TOO EARLY while a file is in post-processing).
 		if !item.Props.StatusOK() {
-			return found, fmt.Errorf("%s: server returned error status %q for this item", remote, strings.Join(item.Props.Status, ", "))
+			return false, fmt.Errorf("%s: server returned error status %q for this item", remote, strings.Join(item.Props.Status, ", "))
 		}
 
 		if isDir {
