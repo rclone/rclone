@@ -952,9 +952,12 @@ func (f *Fs) listAll(ctx context.Context, dir string, directoriesOnly bool, file
 		}
 
 		// Check OK
+		//
+		// An item with an error status must not be treated as missing or
+		// sync deletes the copy at the destination (ownCloud sends 425
+		// TOO EARLY while a file is in post-processing).
 		if !item.Props.StatusOK() {
-			fs.Debugf(remote, "Ignoring item with bad status %q", item.Props.Status)
-			continue
+			return false, fmt.Errorf("%s: server returned error status %q for this item", remote, strings.Join(item.Props.Status, ", "))
 		}
 
 		if isDir {
