@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	smb2 "github.com/cloudsoda/go-smb2"
@@ -87,6 +88,25 @@ type conn struct {
 	shareName  string
 }
 
+// connPool holds the idle connections. It doesn't refer to the Fs, so
+// it can be closed once the Fs is garbage collected.
+type connPool struct {
+	mu    sync.Mutex
+	conns []*conn
+}
+
+// closeAll closes every connection in the pool
+func (p *connPool) closeAll() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range p.conns {
+		if !c.closed() {
+			_ = c.close()
+		}
+	}
+	p.conns = nil
+}
+
 // Closes the connection
 func (c *conn) close() (err error) {
 	if c.smbShare != nil {
@@ -165,10 +185,10 @@ func (c *conn) mountShare(share string) (err error) {
 // Get a SMB connection from the pool, or open a new one
 func (f *Fs) getConnection(ctx context.Context, share string) (c *conn, err error) {
 	accounting.LimitTPS(ctx)
-	f.poolMu.Lock()
-	for len(f.pool) > 0 {
-		c = f.pool[0]
-		f.pool = f.pool[1:]
+	f.pool.mu.Lock()
+	for len(f.pool.conns) > 0 {
+		c = f.pool.conns[0]
+		f.pool.conns = f.pool.conns[1:]
 		err = c.mountShare(share)
 		if err == nil {
 			break
@@ -176,7 +196,7 @@ func (f *Fs) getConnection(ctx context.Context, share string) (c *conn, err erro
 		fs.Debugf(f, "Discarding unusable SMB connection: %v", err)
 		c = nil
 	}
-	f.poolMu.Unlock()
+	f.pool.mu.Unlock()
 	if c != nil {
 		return c, nil
 	}
@@ -207,7 +227,8 @@ func (f *Fs) putConnection(pc **conn, err error) {
 	*pc = nil
 	if err != nil {
 		// If not a regular SMB error then check the connection
-		if !(errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrPermission)) {
+		if !(errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrPermission) ||
+			errors.Is(err, fs.ErrorDirNotFound) || errors.Is(err, fs.ErrorObjectNotFound) || errors.Is(err, fs.ErrorDirExists)) {
 			echoErr := c.smbSession.Echo()
 			if echoErr != nil {
 				fs.Debugf(f, "Connection failed, closing: %v", echoErr)
@@ -218,20 +239,20 @@ func (f *Fs) putConnection(pc **conn, err error) {
 		}
 	}
 
-	f.poolMu.Lock()
-	f.pool = append(f.pool, c)
+	f.pool.mu.Lock()
+	f.pool.conns = append(f.pool.conns, c)
 	if f.opt.IdleTimeout > 0 {
 		f.drain.Reset(time.Duration(f.opt.IdleTimeout)) // nudge on the pool emptying timer
 	}
-	f.poolMu.Unlock()
+	f.pool.mu.Unlock()
 }
 
 // Drain the pool of any connections
 func (f *Fs) drainPool(ctx context.Context) (err error) {
-	f.poolMu.Lock()
-	defer f.poolMu.Unlock()
+	f.pool.mu.Lock()
+	defer f.pool.mu.Unlock()
 	if sessions := f.getSessions(); sessions != 0 {
-		fs.Debugf(f, "Not closing %d unused connections as %d sessions active", len(f.pool), sessions)
+		fs.Debugf(f, "Not closing %d unused connections as %d sessions active", len(f.pool.conns), sessions)
 		if f.opt.IdleTimeout > 0 {
 			f.drain.Reset(time.Duration(f.opt.IdleTimeout)) // nudge on the pool emptying timer
 		}
@@ -240,21 +261,21 @@ func (f *Fs) drainPool(ctx context.Context) (err error) {
 	if f.opt.IdleTimeout > 0 {
 		f.drain.Stop()
 	}
-	if len(f.pool) != 0 {
-		fs.Debugf(f, "Closing %d unused connections", len(f.pool))
+	if len(f.pool.conns) != 0 {
+		fs.Debugf(f, "Closing %d unused connections", len(f.pool.conns))
 	}
 
 	g, _ := errgroup.WithContext(ctx)
-	for i, c := range f.pool {
+	for i, c := range f.pool.conns {
 		g.Go(func() (err error) {
 			if !c.closed() {
 				err = c.close()
 			}
-			f.pool[i] = nil
+			f.pool.conns[i] = nil
 			return err
 		})
 	}
 	err = g.Wait()
-	f.pool = nil
+	f.pool.conns = nil
 	return err
 }

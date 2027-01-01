@@ -913,7 +913,11 @@ func (f *Fs) CleanUp(ctx context.Context) error {
 	}
 	opts.Parameters.Set("folderid", dirIDtoNumber(rootID))
 	opts.Parameters.Set("username", f.opt.Username)
-	opts.Parameters.Set("password", obscure.MustReveal(f.opt.Password))
+	password, err := obscure.Reveal(f.opt.Password)
+	if err != nil {
+		return fmt.Errorf("couldn't decrypt password: %w", err)
+	}
+	opts.Parameters.Set("password", password)
 	var resp *http.Response
 	var result api.Error
 	return f.pacer.Call(func() (bool, error) {

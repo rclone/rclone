@@ -634,6 +634,27 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (_ fs.Objec
 		"x-archive-filemeta-rclone-update-track": updateTracker,
 	}
 
+	mdata, err := fs.GetMetadataOptions(ctx, f, src, fs.MetadataAsOpenOptions(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if mdata != nil {
+		// IA ignores file metadata headers with the COPY directive.
+		headers["x-amz-metadata-directive"] = "REPLACE"
+	}
+	for key, value := range mdata {
+		key = strings.ToLower(key)
+		if key == "mtime" {
+			key = "rclone-mtime"
+		} else if strings.HasPrefix(key, "rclone-") {
+			// Keep the new copy tracker and mapped mtime, not the source internals.
+			continue
+		} else if _, readOnly := roMetadataKey[key]; readOnly {
+			continue
+		}
+		headers["x-archive-filemeta-"+key] = value
+	}
+
 	// make a PUT request at (IAS3)/:item/:path without body
 	var resp *http.Response
 	opts := rest.Opts{
@@ -1109,6 +1130,10 @@ func (f *Fs) waitFileUpload(ctx context.Context, reqPath, tracker string, newSiz
 		return ret, nil
 	}
 
+	// Stop the poller when we stop waiting for it
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	retC := make(chan struct {
 		*Object
 		error
@@ -1119,7 +1144,11 @@ func (f *Fs) waitFileUpload(ctx context.Context, reqPath, tracker string, newSiz
 		for {
 			if !isFirstTime {
 				// depending on the queue, it takes time
-				time.Sleep(10 * time.Second)
+				select {
+				case <-time.After(10 * time.Second):
+				case <-ctx.Done():
+					return
+				}
 			}
 			metadata, err := f.requestMetadata(ctx, bucket)
 			if err != nil {
@@ -1185,6 +1214,10 @@ func (f *Fs) waitDelete(ctx context.Context, bucket, bucketPath string) (err err
 		return nil
 	}
 
+	// Stop the poller when we stop waiting for it
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	retC := make(chan error, 1)
 	go func() {
 		for {
@@ -1208,7 +1241,11 @@ func (f *Fs) waitDelete(ctx context.Context, bucket, bucketPath string) (err err
 			}
 
 			// depending on the queue, it takes time
-			time.Sleep(10 * time.Second)
+			select {
+			case <-time.After(10 * time.Second):
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 

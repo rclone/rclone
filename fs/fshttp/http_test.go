@@ -14,13 +14,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/obscure"
+	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/lib/rest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/youmark/pkcs8"
 	"moul.io/http2curl/v2"
 )
 
@@ -205,6 +211,241 @@ func TestCertificates(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+// Requests in parallel can reload an expired client certificate
+// without a data race
+func TestCertificatesParallel(t *testing.T) {
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	ts.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
+	ts.StartTLS()
+	defer ts.Close()
+
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.InsecureSkipVerify = true
+	dir := t.TempDir()
+	ci.ClientCert = filepath.Join(dir, "client.cert")
+	ci.ClientKey = filepath.Join(dir, "client.key")
+	// Inside the expiry window so every request reloads it
+	keyPEM, certPEM, err := createTestCert(-time.Second)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(ci.ClientCert, certPEM, 0666))
+	require.NoError(t, os.WriteFile(ci.ClientKey, keyPEM, 0666))
+
+	var wg sync.WaitGroup
+	for range 4 {
+		client := NewClient(ctx)
+		wg.Go(func() {
+			for range 5 {
+				resp, err := client.Get(ts.URL)
+				if assert.NoError(t, err) {
+					_ = resp.Body.Close()
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// Bad TLS options give a fatal error from each request rather than
+// ending the process
+func TestTransportTLSErrors(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer ts.Close()
+	ts.TLS.ClientAuth = tls.RequestClientCert
+	dir := t.TempDir()
+	keyPEM, certPEM, err := createTestCert(time.Hour)
+	require.NoError(t, err)
+	otherKeyPEM, _, err := createTestCert(time.Hour)
+	require.NoError(t, err)
+	write := func(name string, data []byte) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+		return path
+	}
+	certFile := write("cert.pem", certPEM)
+	otherKeyFile := write("other.key", otherKeyPEM)
+	notPEM := write("not.pem", []byte("not a certificate"))
+
+	for _, test := range []struct {
+		name string
+		set  func(ci *fs.ConfigInfo)
+		want string
+	}{
+		{"CertOnly", func(ci *fs.ConfigInfo) { ci.ClientCert = certFile }, "both --client-cert and --client-key"},
+		{"MissingCert", func(ci *fs.ConfigInfo) {
+			ci.ClientCert, ci.ClientKey = filepath.Join(dir, "missing"), otherKeyFile
+		}, "--client-cert/--client-key"},
+		{"Mismatched", func(ci *fs.ConfigInfo) { ci.ClientCert, ci.ClientKey = certFile, otherKeyFile }, "does not match"},
+		{"MissingCA", func(ci *fs.ConfigInfo) { ci.CaCert = []string{filepath.Join(dir, "missing")} }, "--ca-cert"},
+		{"BadCA", func(ci *fs.ConfigInfo) { ci.CaCert = []string{notPEM} }, "--ca-cert"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.InsecureSkipVerify = true
+			test.set(ci)
+			assert.ErrorContains(t, CheckTLS(ctx), test.want)
+			resp, err := NewClient(ctx).Get(ts.URL)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			require.Error(t, err)
+			assert.ErrorContains(t, err, test.want)
+			assert.True(t, fserrors.IsFatalError(err), "error should be fatal: %v", err)
+		})
+	}
+
+	t.Run("OK", func(t *testing.T) {
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.ClientCert, ci.ClientKey = certFile, write("key.pem", keyPEM)
+		assert.NoError(t, CheckTLS(ctx))
+	})
+
+	// A transport with a TLS error isn't kept, so fixing the file fixes it
+	t.Run("Fixed", func(t *testing.T) {
+		ctx, ci := fs.AddConfig(context.Background())
+		ci.CaCert = []string{filepath.Join(dir, "later.pem")}
+		assert.Error(t, NewTransport(ctx).err)
+		write("later.pem", certPEM)
+		assert.NoError(t, NewTransport(ctx).err)
+	})
+}
+
+// A client certificate which can't be reloaded when it expires gives
+// a fatal error from the request rather than ending the process
+func TestTransportReloadError(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer ts.Close()
+	ts.TLS.ClientAuth = tls.RequestClientCert
+	ctx, ci := fs.AddConfig(context.Background())
+	ci.InsecureSkipVerify = true
+	dir := t.TempDir()
+	ci.ClientCert = filepath.Join(dir, "client.cert")
+	ci.ClientKey = filepath.Join(dir, "client.key")
+	writeTestCert(t, ci, time.Second)
+	client := NewClient(ctx)
+
+	// Wait for it to expire, then break the key file
+	time.Sleep(2 * time.Second)
+	require.NoError(t, os.WriteFile(ci.ClientKey, []byte("broken"), 0o600))
+
+	resp, err := client.Get(ts.URL)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "--client-cert/--client-key")
+	assert.True(t, fserrors.IsFatalError(err), "error should be fatal: %v", err)
+}
+
+// NewTransport must use the options in the context it is given, not
+// those of an earlier caller.
+func TestNewTransportUsesContext(t *testing.T) {
+	ctx := context.Background()
+	ctx1, ci1 := fs.AddConfig(ctx)
+	ci1.InsecureSkipVerify = true
+	ctx2, ci2 := fs.AddConfig(ctx)
+	ci2.InsecureSkipVerify = false
+
+	t1 := NewTransport(ctx1)
+	t2 := NewTransport(ctx2)
+	assert.True(t, t1.TLSClientConfig.InsecureSkipVerify)
+	assert.False(t, t2.TLSClientConfig.InsecureSkipVerify)
+}
+
+// Transports made from the same config share their connections, but
+// not their request filters
+func TestNewTransportShared(t *testing.T) {
+	ctx := context.Background()
+	ctx1, ci1 := fs.AddConfig(ctx)
+	ci1.UserAgent = "TestNewTransportShared"
+	ctx2, ci2 := fs.AddConfig(ctx1)
+	ci2.Timeout = fs.Duration(123 * time.Second)
+
+	t1 := NewTransport(ctx1)
+	t1again := NewClient(ctx1).Transport.(*Transport)
+	t2 := NewTransport(ctx2)
+	custom := NewTransportCustom(ctx1, func(*http.Transport) {})
+
+	assert.Same(t, t1.Transport, t1again.Transport)
+	assert.NotSame(t, t1.Transport, t2.Transport)
+	assert.NotSame(t, t1.Transport, custom.Transport)
+
+	t1.SetRequestFilter(func(req *http.Request) {})
+	assert.NotNil(t, t1.filterRequest)
+	assert.Nil(t, t1again.filterRequest)
+
+	// Changing the config gives a new transport
+	ci1.ConnectTimeout = fs.Duration(7 * time.Second)
+	assert.NotSame(t, t1.Transport, NewTransport(ctx1).Transport)
+}
+
+func TestLoadKeyPair(t *testing.T) {
+	keyPEM, certPEM, err := createTestCert(time.Hour)
+	require.NoError(t, err)
+	otherKeyPEM, _, err := createTestCert(time.Hour)
+	require.NoError(t, err)
+
+	const password = "potato"
+	// encrypt returns keyPEM, a PKCS#1 key, re-encoded encrypted
+	encrypt := func(keyPEM []byte, legacy bool) []byte {
+		block, _ := pem.Decode(keyPEM)
+		require.NotNil(t, block)
+		if legacy {
+			block, err := x509.EncryptPEMBlock(rand.Reader, block.Type, block.Bytes, []byte(password), x509.PEMCipherAES256) //nolint:staticcheck // testing legacy support
+			require.NoError(t, err)
+			return pem.EncodeToMemory(block)
+		}
+		key, err := x509.ParsePKCS1PrivateKey(block.Bytes)
+		require.NoError(t, err)
+		der, err := pkcs8.MarshalPrivateKey(key, []byte(password), nil)
+		require.NoError(t, err)
+		return pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: der})
+	}
+
+	for _, test := range []struct {
+		name     string
+		keyPEM   []byte
+		password string
+		wantErr  string
+	}{
+		{"Plain", keyPEM, "", ""},
+		{"PlainMismatch", otherKeyPEM, "", "does not match"},
+		{"PKCS8Encrypted", encrypt(keyPEM, false), password, ""},
+		{"PKCS8EncryptedMismatch", encrypt(otherKeyPEM, false), password, "does not match"},
+		{"LegacyEncrypted", encrypt(keyPEM, true), password, ""},
+		{"LegacyEncryptedMismatch", encrypt(otherKeyPEM, true), password, "does not match"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			certFile := filepath.Join(dir, "client.cert")
+			keyFile := filepath.Join(dir, "client.key")
+			require.NoError(t, os.WriteFile(certFile, certPEM, 0600))
+			require.NoError(t, os.WriteFile(keyFile, test.keyPEM, 0600))
+			password := test.password
+			if password != "" {
+				password = obscure.MustObscure(password)
+			}
+
+			cert, err := LoadKeyPair(certFile, keyFile, password)
+			if test.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, cert.Leaf)
+			// Check the pair loaded is usable
+			_, err = tls.X509KeyPair(certPEM, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: mustMarshalPKCS8(t, cert.PrivateKey)}))
+			require.NoError(t, err)
+		})
+	}
+}
+
+func mustMarshalPKCS8(t *testing.T, key any) []byte {
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	return der
+}
+
 // TestRedirectStripsGlobalHeaders checks the headers set with --header
 // are sent to the requested host and any redirect on it but not to
 // another host the request is redirected to
@@ -301,7 +542,7 @@ func TestRedirectLeavesHost(t *testing.T) {
 // TestRedirectStripsGlobalHeadersOnDowngrade checks the headers set
 // with --header are not sent over plaintext HTTP when an HTTPS
 // request is redirected to an http:// URL with the same host and
-// port.
+// port and --allow-https-downgrade permits the redirect.
 //
 // The https:// request is made to the plain server's host and port
 // with a TLS dialer which ignores the address and connects to the
@@ -322,6 +563,7 @@ func TestRedirectStripsGlobalHeadersOnDowngrade(t *testing.T) {
 
 	ctx, ci := fs.AddConfig(context.Background())
 	ci.Headers = []*fs.HTTPOption{{Key: "X-Potato", Value: "sausage"}}
+	ci.AllowHTTPSDowngrade = true
 	client := NewClientCustom(ctx, func(tr *http.Transport) {
 		tr.DialTLSContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&tls.Dialer{Config: tlsConfig}).DialContext(ctx, network, secure.Listener.Addr().String())
@@ -335,4 +577,89 @@ func TestRedirectStripsGlobalHeadersOnDowngrade(t *testing.T) {
 	require.NotNil(t, gotPlain)
 	assert.Equal(t, "sausage", gotTLS.Get("X-Potato"))
 	assert.Equal(t, "", gotPlain.Get("X-Potato"))
+}
+
+// TestRefuseHTTPSDowngrade checks the transport refuses to follow a
+// redirect from HTTPS to HTTP unless --allow-https-downgrade is set,
+// whatever CheckRedirect policy the client uses.
+func TestRefuseHTTPSDowngrade(t *testing.T) {
+	var plainHits int
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plainHits++
+	}))
+	defer plain.Close()
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downgrade":
+			http.Redirect(w, r, plain.URL+"/final", http.StatusFound)
+		case "/secure":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		}
+	}))
+	defer secure.Close()
+	tlsConfig := secure.Client().Transport.(*http.Transport).TLSClientConfig
+
+	for _, test := range []struct {
+		name          string
+		allow         bool
+		checkRedirect func(req *http.Request, via []*http.Request) error
+		path          string
+		wantErr       bool
+		wantPlainHits int
+	}{
+		{name: "Default", path: "/downgrade", wantErr: true},
+		{name: "CustomCheckRedirect", checkRedirect: func(*http.Request, []*http.Request) error { return nil }, path: "/downgrade", wantErr: true},
+		{name: "Allowed", allow: true, path: "/downgrade", wantPlainHits: 1},
+		{name: "HTTPSToHTTPS", path: "/secure"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			plainHits = 0
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.AllowHTTPSDowngrade = test.allow
+			client := NewClientCustom(ctx, func(tr *http.Transport) {
+				tr.TLSClientConfig = tlsConfig
+			})
+			if test.checkRedirect != nil {
+				client.CheckRedirect = test.checkRedirect
+			}
+			resp, err := client.Get(secure.URL + test.path)
+			if test.wantErr {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, rest.ErrHTTPSDowngrade)
+				assert.Contains(t, err.Error(), "--allow-https-downgrade")
+			} else {
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+			}
+			assert.Equal(t, test.wantPlainHits, plainHits)
+		})
+	}
+}
+
+// TestRefuseHTTPSDowngradeClosesBody checks the transport closes the
+// request body when it refuses a redirect, as RoundTrip must.
+func TestRefuseHTTPSDowngradeClosesBody(t *testing.T) {
+	body := &closeRecorder{Reader: strings.NewReader("potato")}
+	req, err := http.NewRequest(http.MethodPost, "http://a.test/x", body)
+	require.NoError(t, err)
+	origin, err := http.NewRequest(http.MethodPost, "https://a.test/", nil)
+	require.NoError(t, err)
+	req.Response = &http.Response{Request: origin}
+
+	ctx, _ := fs.AddConfig(context.Background())
+	_, err = NewTransport(ctx).RoundTrip(req)
+	assert.ErrorIs(t, err, rest.ErrHTTPSDowngrade)
+	assert.True(t, body.closed)
+}
+
+// closeRecorder is an io.ReadCloser which records whether it was closed
+type closeRecorder struct {
+	*strings.Reader
+	closed bool
+}
+
+// Close records the close
+func (c *closeRecorder) Close() error {
+	c.closed = true
+	return nil
 }

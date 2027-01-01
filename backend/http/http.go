@@ -63,9 +63,11 @@ The headers are only sent to the host in the configured URL. If the
 server redirects to another host (including a subdomain or a different
 port) the headers are not sent to it, or to any further hop in that
 redirect chain. When headers are set, a redirect from https to http is
-refused as it would send them in cleartext.`,
-			Default:  fs.CommaSepList{},
-			Advanced: true,
+refused as it would send them in cleartext, even with
+--allow-https-downgrade.`,
+			Default:   fs.CommaSepList{},
+			Advanced:  true,
+			Sensitive: true,
 		}, {
 			Name: "no_slash",
 			Help: `Set this if the site doesn't end directories with /.
@@ -315,8 +317,9 @@ func (f *Fs) httpConnection(ctx context.Context, opt *Options) (isFile bool, err
 	}
 
 	client := fshttp.NewClient(ctx)
-	// Without configured headers keep the default policy which
-	// public mirrors that redirect from https to http rely on.
+	// Without configured headers keep the default policy so
+	// --allow-https-downgrade can follow public mirrors that
+	// redirect from https to http.
 	if len(opt.Headers) > 0 {
 		client.CheckRedirect = checkRedirect(opt)
 	}

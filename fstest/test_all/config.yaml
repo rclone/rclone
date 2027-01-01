@@ -236,7 +236,6 @@ backends:
      - backend
    ignore:
      - TestIntegration/FsMkdir/FsEncoding
-     - TestIntegration/FsMkdir/FsPutFiles/FsCopy/Metadata
    extratime: 2.0
  - backend:  "jottacloud"
    remote:   "TestJottacloud:"
@@ -764,6 +763,8 @@ backends:
    listretries: 5
  - backend: "kdrive"
    remote: "TestKdrive:"
+   # Deleted files go to the trash which counts against the quota
+   cleanup: true
    ignore:
      # The bisync normalization test fails as the kDrive server normalizes file names to NFC
      - TestBisyncRemoteRemote/normalization

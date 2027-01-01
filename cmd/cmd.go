@@ -28,6 +28,7 @@ import (
 	"github.com/rclone/rclone/fs/config/flags"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/fspath"
 	fslog "github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/rc"
@@ -92,10 +93,8 @@ func NewFsFile(remote string) (fs.Fs, string) {
 	f, err := cache.Get(ctx, remote)
 	switch err {
 	case fs.ErrorIsFile:
-		cache.Pin(f) // pin indefinitely since it was on the CLI
 		return f, path.Base(fsPath)
 	case nil:
-		cache.Pin(f) // pin indefinitely since it was on the CLI
 		return f, ""
 	default:
 		err = fs.CountError(ctx, err)
@@ -147,7 +146,6 @@ func newFsDir(remote string) fs.Fs {
 		err = fs.CountError(ctx, err)
 		fs.Fatalf(nil, "Failed to create file system for %q: %v", remote, err)
 	}
-	cache.Pin(f) // pin indefinitely since it was on the CLI
 	return f
 }
 
@@ -207,7 +205,6 @@ func NewFsSrcDstFiles(args []string) (fsrc fs.Fs, srcFileName string, fdst fs.Fs
 		_ = fs.CountError(ctx, err)
 		fs.Fatalf(nil, "Failed to create file system for destination %q: %v", dstRemote, err)
 	}
-	cache.Pin(fdst) // pin indefinitely since it was on the CLI
 	return
 }
 
@@ -268,6 +265,10 @@ func Run(Retry bool, showStats bool, cmd *cobra.Command, f func() error) {
 			fs.Errorf(nil, "Fatal error received - not attempting retries")
 			break
 		}
+		if maxErrorsReached(ci) {
+			fs.Errorf(nil, "Not retrying as --max-errors limit reached")
+			break
+		}
 		if accounting.GlobalStats().Errored() && !accounting.GlobalStats().HadRetryError() {
 			fs.Errorf(nil, "Can't retry any of the errors - not attempting retries")
 			break
@@ -321,8 +322,9 @@ func Run(Retry bool, showStats bool, cmd *cobra.Command, f func() error) {
 		}
 	}
 
-	// clear cache and shutdown backends
+	// clear cache and shutdown backends, including any not in the cache
 	cache.Clear()
+	fs.ShutdownAll(context.Background())
 	if lastErr := accounting.GlobalStats().GetLastError(); cmdErr == nil {
 		cmdErr = lastErr
 	}
@@ -420,6 +422,11 @@ func initConfig() {
 	// Load the config
 	configfile.Install()
 
+	// Requests fail if the TLS options are bad, so fail now instead
+	if err := fshttp.CheckTLS(ctx); err != nil {
+		fs.Fatalf(nil, "%v", err)
+	}
+
 	// Start accounting
 	accounting.Start(ctx)
 
@@ -502,6 +509,11 @@ func initConfig() {
 	}
 }
 
+// maxErrorsReached returns true if the --max-errors limit has been reached
+func maxErrorsReached(ci *fs.ConfigInfo) bool {
+	return ci.MaxErrors > 0 && accounting.GlobalStats().GetTotalErrors() >= int64(ci.MaxErrors)
+}
+
 func resolveExitCode(err error) {
 	ctx := context.Background()
 	ci := fs.GetConfig(ctx)
@@ -524,6 +536,8 @@ func resolveExitCode(err error) {
 		os.Exit(exitcode.TransferExceeded)
 	case errors.Is(err, fssync.ErrorMaxDurationReached):
 		os.Exit(exitcode.DurationExceeded)
+	case errors.Is(err, accounting.ErrorMaxErrorsReached), maxErrorsReached(ci):
+		os.Exit(exitcode.ErrorsExceeded)
 	case fserrors.ShouldRetry(err):
 		os.Exit(exitcode.RetryError)
 	case fserrors.IsNoRetryError(err), fserrors.IsNoLowLevelRetryError(err):

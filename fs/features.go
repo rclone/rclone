@@ -209,7 +209,8 @@ type Features struct {
 	Command func(ctx context.Context, name string, arg []string, opt map[string]string) (any, error)
 
 	// Shutdown the backend, closing any background tasks and any
-	// cached connections.
+	// cached connections. A wrapping backend doesn't shut down the
+	// backends it wraps, as they are shut down themselves.
 	Shutdown func(ctx context.Context) error
 }
 
@@ -364,7 +365,9 @@ func (ft *Features) Fill(ctx context.Context, f Fs) *Features {
 		ft.Command = do.Command
 	}
 	if do, ok := f.(Shutdowner); ok {
-		ft.Shutdown = do.Shutdown
+		ft.Shutdown = func(ctx context.Context) error {
+			return shutdownOnce(ctx, f, do.Shutdown)
+		}
 	}
 	return ft.DisableList(GetConfig(ctx).DisableFeatures)
 }
@@ -396,11 +399,11 @@ func (ft *Features) Mask(ctx context.Context, f Fs) *Features {
 	ft.GetTier = ft.GetTier && mask.GetTier
 	ft.ServerSideAcrossConfigs = ft.ServerSideAcrossConfigs && mask.ServerSideAcrossConfigs
 	// ft.IsLocal = ft.IsLocal && mask.IsLocal Don't propagate IsLocal
-	ft.SlowModTime = ft.SlowModTime && mask.SlowModTime
+	ft.SlowModTime = ft.SlowModTime || mask.SlowModTime // a restriction, so either Fs having it applies
 	ft.SlowHash = ft.SlowHash && mask.SlowHash
 	ft.FilterAware = ft.FilterAware && mask.FilterAware
 	ft.PartialUploads = ft.PartialUploads && mask.PartialUploads
-	ft.NoMultiThreading = ft.NoMultiThreading && mask.NoMultiThreading
+	ft.NoMultiThreading = ft.NoMultiThreading || mask.NoMultiThreading // a restriction, so either Fs having it applies
 	// ft.Overlay = ft.Overlay && mask.Overlay don't propagate Overlay
 	ft.ChunkWriterDoesntSeek = ft.ChunkWriterDoesntSeek && mask.ChunkWriterDoesntSeek
 	ft.DoubleSlash = ft.DoubleSlash && mask.DoubleSlash
@@ -471,10 +474,7 @@ func (ft *Features) Mask(ctx context.Context, f Fs) *Features {
 	if mask.Disconnect == nil {
 		ft.Disconnect = nil
 	}
-	// Command is always local so we don't mask it
-	if mask.Shutdown == nil {
-		ft.Shutdown = nil
-	}
+	// Command and Shutdown are always local so we don't mask them
 	return ft.DisableList(GetConfig(ctx).DisableFeatures)
 }
 
@@ -806,7 +806,8 @@ type Commander interface {
 // Shutdowner is an interface to wrap the Shutdown function
 type Shutdowner interface {
 	// Shutdown the backend, closing any background tasks and any
-	// cached connections.
+	// cached connections. A wrapping backend doesn't shut down the
+	// backends it wraps, as they are shut down themselves.
 	Shutdown(ctx context.Context) error
 }
 

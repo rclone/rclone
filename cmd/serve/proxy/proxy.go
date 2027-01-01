@@ -74,6 +74,16 @@ process (on STDIN) would look similar to this:
 }
 |||
 
+If the user was authenticated by a client certificate (|--client-ca|)
+or by a trusted header (|--user-from-header|) with |rclone serve http|
+or |rclone serve webdav|, |user| is that user and |pass| is empty
+unless the client also used password authentication. Password
+authentication as any other user is refused, so a reverse proxy using
+|--user-from-header| should not pass on an |Authorization: Basic| header
+unless its user is exactly the one in the trusted header. Setting
+|--user| or |--htpasswd| makes no difference to this as they are not
+used with |--auth-proxy|.
+
 If public-key authentication was used by the client, input to the
 proxy process (on STDIN) would look similar to this:
 
@@ -143,12 +153,20 @@ to make proxy to many different sftp backends, you could make the
 in the output and the user to |user|. For security you'd probably want
 to restrict the |host| to a limited list.
 
-An internal cache of backends is keyed on the |user|, a hash of the
-|pass| or |public_key|, and the |client_ip|.  This means that if a
-user's password or public-key changes, the client connects from a new IP
-address, or the proxy returns different config parameters (eg a rotated
-|api_key|), a fresh backend will be created on the next request rather
-than the cached one being reused.
+An internal cache of backends is keyed on the |user|, the kind of
+credential presented, a hash of the |pass| or |public_key|, and the
+|client_ip|.  This means that if a user's password or public-key
+changes, the client connects from a new IP address, or the proxy
+returns different config parameters (eg a rotated |api_key|), a fresh
+backend will be created on the next request rather than the cached one
+being reused.  A backend created for a public key login is never
+reused for a password login, so a public key cannot be sent as a
+password to skip the program.
+
+A cached answer is checked with the program again after 5 minutes even
+if the user is in constant use, so revoking a user in the program
+takes effect within 5 minutes. For |serve sftp| this applies to new
+logins - an existing connection is not closed.
 
 This can be used to build general purpose proxies to any kind of
 backend that rclone supports.
@@ -160,6 +178,7 @@ var OptionsInfo = fs.Options{{
 	Name:    "auth_proxy",
 	Default: "",
 	Help:    "A program to use to create the backend from the auth",
+	Exec:    true,
 }}
 
 // Options is options for creating the proxy
@@ -188,6 +207,7 @@ type Proxy struct {
 // cacheEntry is what is stored in the vfsCache
 type cacheEntry struct {
 	vfs       *vfs.VFS          // stored VFS
+	kind      authKind          // kind of credential the entry was created for
 	pwHash    [sha256.Size]byte // sha256 hash of the password/publicKey
 	secret    string            // secret access key returned by the proxy for access key auth
 	refreshed *atomic.Int64     // unix nanoseconds when the proxy last confirmed this entry
@@ -201,14 +221,13 @@ type cacheEntry struct {
 // A variable so tests can adjust it.
 var accessKeyRefreshInterval = 10 * time.Second
 
-// accessKeyRevalidateInterval is how long a cached access key ID is
-// trusted before the proxy is asked about it again even though its
-// signatures are still verifying, so a revoked access key ID stops
-// working within this time rather than for as long as it stays in
-// use.
+// revalidateInterval is how long a cached answer from the proxy is
+// trusted before the proxy is asked again even though the credential
+// is still in use, so a revoked user or access key ID stops working
+// within this time rather than for as long as it stays in use.
 //
 // A variable so tests can adjust it.
-var accessKeyRevalidateInterval = 5 * time.Minute
+var revalidateInterval = 5 * time.Minute
 
 // authKind is the kind of credential the client presented
 type authKind int
@@ -248,6 +267,9 @@ func New(ctx context.Context, opt *Options, vfsOpt *vfscommon.Options) *Proxy {
 // run the proxy command returning a config map
 func (p *Proxy) run(in map[string]string) (config configmap.Simple, err error) {
 	cmd := exec.Command(p.cmdLine[0], p.cmdLine[1:]...)
+	if err := fs.CheckExec(cmd); err != nil {
+		return nil, fmt.Errorf("proxy: %w", err)
+	}
 	inBytes, err := json.MarshalIndent(in, "", "\t")
 	if err != nil {
 		return nil, fmt.Errorf("proxy: failed to marshal input: %w", err)
@@ -308,9 +330,14 @@ func ipFromAddr(addr string) string {
 }
 
 // generateCacheKey creates a composite cache key from the user, the auth
-// credentials and the client's IP address.
-func generateCacheKey(user, auth, clientIP string) string {
+// credentials, the kind of credential and the client's IP address.
+//
+// The kind is part of the key so that a public key, which is not a
+// secret, presented as a password can't hit the entry created when its
+// owner logged in with it.
+func generateCacheKey(user, auth string, kind authKind, clientIP string) string {
 	mac := hmac.New(sha256.New, cacheKeyHMACKey)
+	mac.Write([]byte{byte(kind)})
 	mac.Write([]byte(auth))
 	// Separate the two so ("ab", "c") can't collide with ("a", "bc")
 	mac.Write([]byte{0})
@@ -370,7 +397,7 @@ func (p *Proxy) call(user, auth string, kind authKind, clientIP string) (value a
 	// Make the cache key include the auth and the client IP so that
 	// changes to either (eg the proxy returning new config) create a
 	// fresh backend rather than reusing the cached one.
-	cacheKey := generateCacheKey(user, auth, clientIP)
+	cacheKey := generateCacheKey(user, auth, kind, clientIP)
 
 	// For access key auth the secret isn't part of the cache key as
 	// it isn't known until the proxy has been run, so retire any
@@ -389,7 +416,7 @@ func (p *Proxy) call(user, auth string, kind authKind, clientIP string) (value a
 		defer p.accessKeyMu.Unlock()
 		if old, ok := p.vfsCache.GetMaybe(cacheKey); ok {
 			if entry, ok := old.(cacheEntry); ok && entry.secret != secret {
-				p.vfsCache.Rename(cacheKey, generateCacheKey(user, entry.secret, clientIP))
+				p.vfsCache.Rename(cacheKey, generateCacheKey(user, entry.secret, kind, clientIP))
 			}
 		}
 	}
@@ -420,6 +447,7 @@ func (p *Proxy) call(user, auth string, kind authKind, clientIP string) (value a
 		// after the unencrypted password in memory most likely.
 		entry := cacheEntry{
 			vfs:       vfs.New(p.ctx, f, &p.vfsOpt),
+			kind:      kind,
 			pwHash:    sha256.Sum256([]byte(auth)),
 			secret:    secret,
 			refreshed: new(atomic.Int64),
@@ -440,25 +468,37 @@ func (p *Proxy) call(user, auth string, kind authKind, clientIP string) (value a
 // Call runs the auth proxy with the username and password/public key provided
 // returning a *vfs.VFS and the key used in the VFS cache.
 //
+// A cached answer older than revalidateInterval is checked with the
+// proxy again so a revoked user is refused even if it is in constant
+// use.
+//
 // remoteAddr is the address of the client as returned by net.Addr.String().
 // It may be empty if the client has no IP address, for example when
 // connecting over a unix socket.
 func (p *Proxy) Call(user, auth string, isPublicKey bool, remoteAddr string) (VFS *vfs.VFS, vfsKey string, err error) {
 	clientIP := ipFromAddr(remoteAddr)
+	kind := authPassword
+	if isPublicKey {
+		kind = authPublicKey
+	}
 
-	// Cache key includes the auth and the client IP so credential or
-	// address changes don't hit a stale entry
-	cacheKey := generateCacheKey(user, auth, clientIP)
+	// Cache key includes the auth, its kind and the client IP so
+	// credential, method or address changes don't hit a stale entry
+	cacheKey := generateCacheKey(user, auth, kind, clientIP)
 
 	// Look in the cache first with the credential-aware key
 	value, ok := p.vfsCache.GetMaybe(cacheKey)
 
+	// Ask the proxy again once the cached answer is old enough, so
+	// a revoked user is refused even if the entry is in constant use
+	if entry, isEntry := value.(cacheEntry); ok && isEntry {
+		if time.Since(time.Unix(0, entry.refreshed.Load())) >= revalidateInterval {
+			ok = false
+		}
+	}
+
 	// If not found then call the proxy for a fresh answer
 	if !ok {
-		kind := authPassword
-		if isPublicKey {
-			kind = authPublicKey
-		}
 		// Logins with the same credentials which arrive together
 		// share one call, as each call which made its own cache
 		// entry would take a reference to the VFS but only the
@@ -477,13 +517,14 @@ func (p *Proxy) Call(user, auth string, isPublicKey bool, remoteAddr string) (VF
 		return nil, "", fmt.Errorf("proxy: value is not cache entry: %#v", value)
 	}
 
-	// Check the password / public key matches the cached entry. The
-	// cache key already includes a hash of the auth, so a changed
-	// credential lands on a fresh key rather than this entry; this
-	// check is a final guard against a hash collision on the key
-	// returning a backend created with different auth.
+	// Check the password / public key and its kind match the cached
+	// entry. The cache key already includes a hash of the auth and its
+	// kind, so a changed credential or method lands on a fresh key
+	// rather than this entry; this check is a final guard against a
+	// hash collision on the key returning a backend created with
+	// different auth.
 	authHash := sha256.Sum256([]byte(auth))
-	if subtle.ConstantTimeCompare(authHash[:], entry.pwHash[:]) != 1 {
+	if entry.kind != kind || subtle.ConstantTimeCompare(authHash[:], entry.pwHash[:]) != 1 {
 		if isPublicKey {
 			return nil, "", errors.New("proxy: incorrect public key")
 		}
@@ -507,20 +548,20 @@ func (p *Proxy) Call(user, auth string, isPublicKey bool, remoteAddr string) (VF
 // safe to do when a signature fails to verify in case the secret has
 // been rotated.
 //
-// A cached answer older than accessKeyRevalidateInterval is always
+// A cached answer older than revalidateInterval is always
 // checked with the proxy so a revoked access key ID is refused even
 // if it is in constant use.
 //
 // remoteAddr is the address of the client as returned by net.Addr.String().
 func (p *Proxy) CallAccessKey(accessKeyID, remoteAddr string, refresh bool) (VFS *vfs.VFS, secret string, err error) {
 	clientIP := ipFromAddr(remoteAddr)
-	cacheKey := generateCacheKey(accessKeyID, "", clientIP)
+	cacheKey := generateCacheKey(accessKeyID, "", authAccessKey, clientIP)
 	value, ok := p.vfsCache.GetMaybe(cacheKey)
 	if ok {
 		if entry, isEntry := value.(cacheEntry); isEntry {
 			age := time.Since(time.Unix(0, entry.refreshed.Load()))
 			switch {
-			case age >= accessKeyRevalidateInterval:
+			case age >= revalidateInterval:
 				refresh = true
 			case age < accessKeyRefreshInterval:
 				refresh = false

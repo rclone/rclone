@@ -87,6 +87,7 @@ type syncCopyMove struct {
 	backupDir              fs.Fs                  // place to store overwrites/deletes
 	checkFirst             bool                   // if set run all the checkers before starting transfers
 	maxDurationEndTime     time.Time              // end time if --max-duration is set
+	notDeleting            sync.Once              // for logging once that files aren't being deleted because of errors
 	logger                 operations.LoggerFn    // LoggerFn used to report the results of a sync (or bisync) to an io.Writer
 	usingLogger            bool                   // whether we are using logger
 	setDirMetadata         bool                   // if set we set the directory metadata
@@ -295,7 +296,7 @@ func (s *syncCopyMove) processError(err error) {
 	}
 	if err == context.DeadlineExceeded {
 		err = fserrors.NoRetryError(err)
-	} else if err == accounting.ErrorMaxTransferLimitReachedGraceful {
+	} else if err == accounting.ErrorMaxTransferLimitReachedGraceful || err == accounting.ErrorMaxErrorsReachedGraceful {
 		if s.inCtx.Err() == nil {
 			fs.LogfCtx(s.ctx, nil, "%v - stopping transfers", err)
 			// Cancel the march and stop the pipes
@@ -923,6 +924,16 @@ func (s *syncCopyMove) DstOnly(dst fs.DirEntry) (recurse bool) {
 			s.dstFiles[x.Remote()] = x
 			s.dstFilesMu.Unlock()
 		case fs.DeleteModeDuring, fs.DeleteModeOnly:
+			if accounting.Stats(s.ctx).Errored() && !s.ci.IgnoreErrors {
+				// As when deleting after, the file may only be missing
+				// from the source because the source couldn't be read
+				s.notDeleting.Do(func() {
+					fs.ErrorfCtx(s.ctx, s.fdst, "%v", fs.ErrorNotDeleting)
+					s.processError(fs.ErrorNotDeleting)
+				})
+				s.logger(s.ctx, operations.TransferError, nil, x, fs.ErrorNotDeleting)
+				return false
+			}
 			select {
 			case <-s.ctx.Done():
 				return
@@ -1278,8 +1289,8 @@ func MoveDir(ctx context.Context, fdst, fsrc fs.Fs, deleteEmptySrcDirs bool, cop
 		return nil
 	}
 
-	// First attempt to use DirMover if exists, same Fs and no filters are active
-	if fdstDirMove := fdst.Features().DirMove; fdstDirMove != nil && operations.SameConfig(fsrc, fdst) && fi.InActive() {
+	// First attempt to use DirMover if exists, same Fs and no filters or name transforms are active
+	if fdstDirMove := fdst.Features().DirMove; fdstDirMove != nil && operations.SameConfig(fsrc, fdst) && fi.InActive() && !transform.Transforming(ctx) {
 		if operations.SkipDestructive(ctx, fdst, "server-side directory move") {
 			return nil
 		}

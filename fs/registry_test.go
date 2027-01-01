@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/rclone/rclone/backend/overview"
@@ -147,6 +148,24 @@ func TestOptionMarshalJSON(t *testing.T) {
 "ValueStr": "true",
 "Type": "bool"
 }`, string(out))
+}
+
+func TestOptionMarshalJSONMetadata(t *testing.T) {
+	opt := Option{
+		Name:    "potato",
+		Default: "",
+		Global:  true,
+		Exec:    true,
+		IsPath:  true,
+		Written: true,
+	}
+	out, err := json.Marshal(&opt)
+	require.NoError(t, err)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(out, &got))
+	for _, field := range []string{"Global", "Exec", "IsPath", "Written"} {
+		assert.Equal(t, true, got[field], field)
+	}
 }
 
 func TestOptionGetValue(t *testing.T) {
@@ -354,4 +373,63 @@ func TestRegisterOverview(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, expected, info.Overview)
 	})
+}
+
+func TestOptionCheckSource(t *testing.T) {
+	normal := &Option{Name: "normal"}
+	global := &Option{Name: "global", Global: true}
+	exec := &Option{Name: "exec", Exec: true}
+	for _, test := range []struct {
+		opt    *Option
+		source OptionSource
+		want   string
+	}{
+		{normal, OptionSourceRCConfig, ""},
+		{normal, OptionSourceRCOptionsSet, ""},
+		{normal, OptionSourceRCRemote, ""},
+		{global, OptionSourceRCConfig, "use options/set"},
+		{global, OptionSourceRCOptionsSet, ""},
+		{global, OptionSourceRCRemote, ""},
+		{exec, OptionSourceRCConfig, `"exec" runs a program so can't be set per call over the rc`},
+		{exec, OptionSourceRCOptionsSet, "with options/set"},
+		{exec, OptionSourceRCRemote, "in a remote name used over the rc"},
+	} {
+		err := test.opt.CheckSource(test.source, "sh")
+		if test.want == "" {
+			assert.NoError(t, err, test.opt.Name, test.source)
+		} else {
+			assert.ErrorContains(t, err, test.want, test.opt.Name, test.source)
+		}
+	}
+}
+
+func TestOptionCheckSourceExecAllow(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	prog := makeProgram(t, dir, "prog")
+	other := makeProgram(t, dir, "other")
+	exec := &Option{Name: "exec", Exec: true}
+	startup := &Option{Name: "startup", Exec: true, Global: true}
+	quoted := (SpaceSepList{prog, "--flag"}).String()
+
+	setExecPolicy(t, false, prog)
+	for _, source := range []OptionSource{OptionSourceRCConfig, OptionSourceRCOptionsSet, OptionSourceRCRemote, OptionSourceRCConfigFile} {
+		assert.NoError(t, exec.CheckSource(source, prog), source)
+		assert.NoError(t, exec.CheckSource(source, quoted), source)
+		assert.NoError(t, exec.CheckSource(source, ""), source)
+		assert.ErrorContains(t, exec.CheckSource(source, other), "doesn't match --exec-allow", source)
+		assert.ErrorContains(t, startup.CheckSource(source, prog), "set it on the command line", source)
+	}
+
+	// A name transform which runs an allowed program
+	ci := &ConfigInfo{NameTransform: []string{"file,command=" + prog}}
+	assert.NoError(t, ci.CheckRC(&ConfigInfo{}))
+	ci.NameTransform = []string{"command=" + other}
+	assert.ErrorContains(t, ci.CheckRC(&ConfigInfo{}), "doesn't match --exec-allow")
+
+	// --exec-disable wins
+	setExecPolicy(t, true, prog)
+	assert.ErrorContains(t, exec.CheckSource(OptionSourceRCConfig, prog), "--exec-allow")
+	ci.NameTransform = []string{"command=" + prog}
+	assert.ErrorContains(t, ci.CheckRC(&ConfigInfo{}), "runs a program")
 }

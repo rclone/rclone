@@ -15,6 +15,7 @@ import (
 	"math/rand"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -327,7 +328,6 @@ func NewFs(ctx context.Context, name, rpath string, m configmap.Mapper) (fs.Fs, 
 			err = testErr
 		}
 	}
-	cache.PinUntilFinalized(f.base, f)
 
 	// Correct root if definitely pointing to a file
 	if err == fs.ErrorIsFile {
@@ -379,7 +379,7 @@ type Fs struct {
 	name         string
 	root         string
 	base         fs.Fs          // remote wrapped by chunker overlay
-	wrapper      fs.Fs          // wrapper is used by SetWrapper
+	wrapper      fs.WeakFs      // wrapper is used by SetWrapper
 	useMeta      bool           // false if metadata format is 'none'
 	useMD5       bool           // mutually exclusive with useSHA1
 	useSHA1      bool           // mutually exclusive with useMD5
@@ -1511,8 +1511,14 @@ func removeStaleChunks(ctx context.Context, oldObject *Object, currentChunks []f
 	for _, chunk := range currentChunks {
 		currentRemotes[chunk.Remote()] = struct{}{}
 	}
+	caseInsensitive := oldObject.f.features.CaseInsensitive
 	for _, chunk := range oldObject.chunks {
 		if _, found := currentRemotes[chunk.Remote()]; found {
+			continue
+		}
+		if caseInsensitive && slices.ContainsFunc(currentChunks, func(current fs.Object) bool {
+			return strings.EqualFold(current.Remote(), chunk.Remote())
+		}) {
 			continue
 		}
 		if err := chunk.Remove(ctx); err != nil {
@@ -1966,12 +1972,12 @@ func (f *Fs) UnWrap() fs.Fs {
 
 // WrapFs returns the Fs that is wrapping this Fs
 func (f *Fs) WrapFs() fs.Fs {
-	return f.wrapper
+	return f.wrapper.Value()
 }
 
 // SetWrapper sets the Fs that is wrapping this Fs
 func (f *Fs) SetWrapper(wrapper fs.Fs) {
-	f.wrapper = wrapper
+	f.wrapper = fs.NewWeakFs(wrapper)
 }
 
 // ChangeNotify calls the passed function with a path
@@ -2002,16 +2008,6 @@ func (f *Fs) ChangeNotify(ctx context.Context, notifyFunc func(string, fs.EntryT
 		notifyFunc(path, entryType)
 	}
 	do(ctx, wrappedNotifyFunc, pollIntervalChan)
-}
-
-// Shutdown the backend, closing any background tasks and any
-// cached connections.
-func (f *Fs) Shutdown(ctx context.Context) error {
-	do := f.base.Features().Shutdown
-	if do == nil {
-		return nil
-	}
-	return do(ctx)
 }
 
 // Object represents a composite file wrapping one or more data chunks
@@ -2608,7 +2604,6 @@ var (
 	_ fs.Abouter         = (*Fs)(nil)
 	_ fs.Wrapper         = (*Fs)(nil)
 	_ fs.ChangeNotifier  = (*Fs)(nil)
-	_ fs.Shutdowner      = (*Fs)(nil)
 	_ fs.ObjectInfo      = (*ObjectInfo)(nil)
 	_ fs.Object          = (*Object)(nil)
 	_ fs.ObjectUnWrapper = (*Object)(nil)

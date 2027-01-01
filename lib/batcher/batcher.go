@@ -12,8 +12,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
@@ -46,8 +48,8 @@ type Batcher[Item, Result any] struct {
 	async    bool                        // whether we are using async batching
 	in       chan request[Item, Result]  // incoming items to batch
 	closed   chan struct{}               // close to indicate batcher shut down
-	atexit   atexit.FnHandle             // atexit handle
-	admitMu  sync.Mutex                  // serializes Commit admission with shutdown
+	admitMu  sync.Mutex                  // serializes Commit admission with shutdown and the commit loop starting and stopping
+	running  bool                        // set while commitLoop is running
 	shutOnce sync.Once                   // make sure we shutdown once only
 	wg       sync.WaitGroup              // wait for shutdown
 }
@@ -108,9 +110,17 @@ func New[Item, Result any](ctx context.Context, f any, commit CommitBatchFn[Item
 		closed: make(chan struct{}),
 	}
 	if b.Batching() {
-		b.atexit = atexit.Register(b.Shutdown)
-		b.wg.Add(1)
-		go b.commitLoop(context.Background())
+		// Shut down at exit to commit anything pending. The handler
+		// only holds a weak pointer so it doesn't keep an idle
+		// batcher, and the backend which owns it, alive, and it is
+		// removed when the batcher is garbage collected.
+		wb := weak.Make(b)
+		handle := atexit.Register(func() {
+			if b := wb.Value(); b != nil {
+				b.Shutdown()
+			}
+		})
+		runtime.AddCleanup(b, atexit.Unregister, handle)
 	}
 	return b, nil
 
@@ -185,7 +195,37 @@ func (b *Batcher[Item, Result]) commitBatch(ctx context.Context, requests []requ
 	return nil
 }
 
-// commitLoop runs the commit engine in the background
+// _start starts the commit loop if it isn't running - call with
+// admitMu held.
+//
+// The loop only runs while there is work to do, so an idle batcher
+// doesn't keep the backend which owns it alive.
+func (b *Batcher[Item, Result]) _start() {
+	if b.running {
+		return
+	}
+	b.running = true
+	b.wg.Add(1)
+	go b.commitLoop(context.Background())
+}
+
+// tryStop stops the commit loop if nothing is waiting to be batched,
+// returning true if it did.
+func (b *Batcher[Item, Result]) tryStop() bool {
+	// Commit holds admitMu while it waits to send to b.in, so don't
+	// block on it here or we could deadlock with a full b.in.
+	if !b.admitMu.TryLock() {
+		return false
+	}
+	defer b.admitMu.Unlock()
+	if len(b.in) > 0 {
+		return false
+	}
+	b.running = false
+	return true
+}
+
+// commitLoop runs the commit engine in the background until it is idle
 func (b *Batcher[Item, Result]) commitLoop(ctx context.Context) {
 	var (
 		requests  []request[Item, Result] // current batch of uncommitted Items
@@ -210,17 +250,19 @@ outer:
 				break outer
 			}
 			requests = append(requests, req)
-			idleTimer.Stop()
 			if len(requests) >= b.opt.Size {
 				commit()
-			} else {
-				idleTimer.Reset(b.opt.Timeout)
 			}
+			idleTimer.Reset(b.opt.Timeout)
 		case <-idleTimer.C:
 			if len(requests) > 0 {
 				fs.Debugf(b.f, "Batch idle for %v so committing", b.opt.Timeout)
 				commit()
 			}
+			if b.tryStop() {
+				return
+			}
+			idleTimer.Reset(b.opt.Timeout)
 		}
 
 	}
@@ -232,17 +274,21 @@ outer:
 
 // Shutdown finishes any pending batches then shuts everything down.
 //
-// This is registered as an atexit handler by New.
+// It is called at exit for every batcher which is still alive.
 func (b *Batcher[Item, Result]) Shutdown() {
 	if !b.Batching() {
 		return
 	}
 	b.shutOnce.Do(func() {
-		atexit.Unregister(b.atexit)
-		fs.Infof(b.f, "Committing uploads - please wait...")
 		b.admitMu.Lock()
 		// show that batcher is shutting down
 		close(b.closed)
+		if !b.running {
+			// nothing to commit
+			b.admitMu.Unlock()
+			return
+		}
+		fs.Infof(b.f, "Committing uploads - please wait...")
 		// quit the commitLoop by sending a quitRequest message
 		//
 		// Note that we don't close b.in because that will
@@ -273,6 +319,7 @@ func (b *Batcher[Item, Result]) Commit(ctx context.Context, name string, item It
 	default:
 	}
 	fs.Debugf(b.f, "Adding %q to batch", name)
+	b._start()
 	resp := make(chan response[Result], 1)
 	b.in <- request[Item, Result]{
 		item:   item,

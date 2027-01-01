@@ -37,7 +37,6 @@ import (
 
 	"github.com/go-git/go-billy/v5"
 	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/filter"
 	"github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/rc"
@@ -267,11 +266,6 @@ func New(ctx context.Context, f fs.Fs, opt *vfscommon.Options) *VFS {
 	if vfs.Opt.Links {
 		fs.Logf(f, "Symlinks support enabled")
 	}
-
-	// Pin the Fs into the cache so that when we use cache.NewFs
-	// with the same remote string we get this one. The Pin is
-	// removed when the vfs is finalized
-	cache.PinUntilFinalized(f, vfs)
 
 	// Refresh the dircache if required
 	if vfs.Opt.Refresh {
@@ -687,6 +681,9 @@ func fillInMissingSizes(total, used, free, unknownFree int64) (newTotal, newUsed
 	// used is now defined
 	if free < 0 {
 		free = total - used
+		if free < 0 {
+			free = 0
+		}
 	}
 	return total, used, free
 }
@@ -980,14 +977,14 @@ func (vfs *VFS) Readlink(name string) (s string, err error) {
 // On Windows, a symlink to a non-existent oldname creates a file symlink;
 // if oldname is later created as a directory the symlink will not work.
 // It returns the node created
-func (vfs *VFS) CreateSymlink(oldname, newname string) (Node, error) {
+func (vfs *VFS) CreateSymlink(oldname, newname string) (node Node, err error) {
 	if !vfs.Opt.Links {
 		fs.Errorf(newname, "symlinks not supported without the --links flag")
 		return nil, ENOSYS
 	}
 
 	// Destination can't exist
-	_, err := vfs.Stat(newname)
+	_, err = vfs.Stat(newname)
 	if err == nil {
 		return nil, EEXIST
 	} else if err != ENOENT {
@@ -1019,6 +1016,9 @@ func (vfs *VFS) CreateSymlink(oldname, newname string) (Node, error) {
 
 	// Write the symlink data
 	_, err = fh.Write([]byte(strings.ReplaceAll(oldname, "\\", "/")))
+	if err != nil {
+		return nil, err
+	}
 
 	return file, nil
 }

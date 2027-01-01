@@ -19,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -342,6 +343,7 @@ type Opt struct {
 	SkipDirectoryCheckWrap          bool     // if set skip DirectoryCheckWrap
 	SkipInvalidUTF8                 bool     // if set skip invalid UTF-8 checks
 	SkipLeadingDot                  bool     // if set skip leading dot checks
+	SkipGarbageCollected            bool     // if set skip FsIsGarbageCollected
 	QuickTestOK                     bool     // if set, run this test with make quicktest
 }
 
@@ -370,6 +372,49 @@ func removeConfigID(s string) string {
 		s = s[:bra] + s[ket+1:]
 	}
 	return s
+}
+
+// checkGarbageCollected checks the backend made from name is garbage
+// collected once dropped and leaves no goroutines running.
+func checkGarbageCollected(ctx context.Context, t *testing.T, name string) {
+	before := rcloneGoroutines()
+	collected := make(chan struct{})
+	func() {
+		f, err := fs.NewFs(ctx, name)
+		require.NoError(t, err)
+		ptr := reflect.ValueOf(f)
+		if ptr.Kind() != reflect.Pointer {
+			t.Skipf("can't check a backend of non pointer type %T", f)
+		}
+		// Use the backend, including an upload, so it starts
+		// whatever it runs in the background
+		file := fstest.Item{ModTime: fstest.Time("2001-02-03T04:05:06.499999999Z"), Path: "collected.txt"}
+		obj := PutTestContents(ctx, t, f, &file, random.String(100), true)
+		require.NoError(t, obj.Remove(ctx))
+		runtime.AddCleanup((*byte)(ptr.UnsafePointer()), func(c chan struct{}) { close(c) }, collected)
+	}()
+	timeout := time.After(60 * time.Second)
+wait:
+	for {
+		runtime.GC()
+		select {
+		case <-collected:
+			break wait
+		case <-timeout:
+			t.Fatalf("backend not garbage collected 60s after use: something it started still refers to it. Goroutines started:\n%s", strings.Join(newGoroutines(before, rcloneGoroutines()), "\n\n"))
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	// Give any goroutines stopped by cleanups time to exit
+	var leaked []string
+	for range 50 {
+		leaked = newGoroutines(before, rcloneGoroutines())
+		if len(leaked) == 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	assert.Empty(t, leaked, "goroutines left running after the backend was garbage collected")
 }
 
 // InternalTestFiles is the state of the remote at the moment the internal tests are called
@@ -403,7 +448,7 @@ func Run(t *testing.T, opt *Opt) {
 		purged               bool // whether the dir has been purged or not
 		ctx                  = context.Background()
 		ci                   = fs.GetConfig(ctx)
-		unwrappableFsMethods = []string{"Command"} // these Fs methods don't need to be wrapped ever
+		unwrappableFsMethods = []string{"Command", "Shutdown"} // these Fs methods don't need to be wrapped ever
 	)
 
 	if strings.HasSuffix(os.Getenv("RCLONE_CONFIG"), "/notfound") && *fstest.RemoteName == "" && !opt.QuickTestOK {
@@ -662,6 +707,33 @@ func Run(t *testing.T, opt *Opt) {
 		err = f.Mkdir(ctx, "")
 		require.NoError(t, err)
 
+		// Check a backend which has been used and dropped can be garbage
+		// collected, and leaves no goroutines behind. Anything a backend
+		// starts which still refers to it when it is idle, such as a
+		// goroutine, timer or global registration, keeps it alive.
+		t.Run("FsIsGarbageCollected", func(t *testing.T) {
+			skipIfNotOk(t)
+			if opt.SkipGarbageCollected {
+				t.Skip("skipping as SkipGarbageCollected is set")
+			}
+			// Connection pools refer to the backend until their idle
+			// timeout, so shorten it. Check with an idle timeout of 0
+			// too, as then nothing drains the pool.
+			if fsInfo.Options.Get("idle_timeout") != nil {
+				parsed, err := fspath.Parse(subRemoteName)
+				require.NoError(t, err)
+				if parsed.ConfigString != "" {
+					for _, idle := range []string{"1s", "0"} {
+						t.Run("idle_timeout="+idle, func(t *testing.T) {
+							checkGarbageCollected(ctx, t, parsed.ConfigString+",idle_timeout="+idle+":"+parsed.Path)
+						})
+					}
+					return
+				}
+			}
+			checkGarbageCollected(ctx, t, subRemoteName)
+		})
+
 		// TestFsMkdirRmdirSubdir tests making and removing a sub directory
 		t.Run("FsMkdirRmdirSubdir", func(t *testing.T) {
 			skipIfNotOk(t)
@@ -882,7 +954,8 @@ func Run(t *testing.T, opt *Opt) {
 		})
 
 		// TestFsOpenChunkWriter tests writing in chunks to fs
-		// then reads back the contents and check if they match
+		// then reads back the contents and check if they match,
+		// then overwrites the file and checks again
 		//
 		// The chunks are the size the chunk writer asks for, the
 		// last one short, as a multi-thread copy writes them
@@ -920,6 +993,12 @@ func Run(t *testing.T, opt *Opt) {
 				})
 			}
 			info, out, err := open(totalSize)
+			// Grow the file to the backend's multipart minimum, unless
+			// that is too big to hold in memory
+			if tooSmall, ok := errors.AsType[*fs.FileTooSmallError](err); ok && tooSmall.MinSize <= int64(128*fs.Mebi) {
+				totalSize = tooSmall.MinSize + int64(size1MB)
+				info, out, err = open(totalSize)
+			}
 			if errors.Is(err, fs.ErrorFileTooSmall) {
 				t.Skipf("file too small for multipart upload: %v", err)
 			}
@@ -938,27 +1017,38 @@ func Run(t *testing.T, opt *Opt) {
 				require.NoError(t, err)
 			}
 
-			// Cut the file into chunks of the size the writer asked for
-			var contents []string
-			for offset := int64(0); offset < totalSize; offset += info.ChunkSize {
-				contents = append(contents, random.String(int(min(info.ChunkSize, totalSize-offset))))
+			write := func(out fs.ChunkWriter) string {
+				// Cut the file into chunks of the size the writer asked for
+				var contents []string
+				for offset := int64(0); offset < totalSize; offset += info.ChunkSize {
+					contents = append(contents, random.String(int(min(info.ChunkSize, totalSize-offset))))
+				}
+
+				// Write the chunks out of order, chunk 0 last
+				for i := 1; i <= len(contents); i++ {
+					chunkNumber := i % len(contents)
+					n, err := out.WriteChunk(ctx, chunkNumber, strings.NewReader(contents[chunkNumber]))
+					assert.NoError(t, err)
+					assert.Equal(t, int64(len(contents[chunkNumber])), n)
+				}
+
+				assert.NoError(t, out.Close(ctx))
+				return strings.Join(contents, "")
 			}
 
-			// Write the chunks out of order, chunk 0 last
-			for i := 1; i <= len(contents); i++ {
-				chunkNumber := i % len(contents)
-				n, err := out.WriteChunk(ctx, chunkNumber, strings.NewReader(contents[chunkNumber]))
-				assert.NoError(t, err)
-				assert.Equal(t, int64(len(contents[chunkNumber])), n)
-			}
-
-			assert.NoError(t, out.Close(ctx))
-
+			contents := write(out)
 			obj := fstest.NewObject(ctx, t, f, path)
-			originalContents := strings.Join(contents, "")
-			fileContents := ReadObject(ctx, t, obj, -1)
-			isEqual := originalContents == fileContents
-			assert.True(t, isEqual, "contents of file differ")
+			assert.True(t, contents == ReadObject(ctx, t, obj, -1), "contents of file differ")
+
+			// Overwrite it, as a multi-thread copy does
+			_, out, err = open(totalSize)
+			require.NoError(t, err)
+			contents = write(out)
+			obj = fstest.NewObject(ctx, t, f, path)
+			assert.True(t, contents == ReadObject(ctx, t, obj, -1), "contents of overwritten file differ")
+			entries, err := f.List(ctx, "writer-at-subdir")
+			require.NoError(t, err)
+			assert.Len(t, entries, 1)
 
 			assert.NoError(t, obj.Remove(ctx))
 			assert.NoError(t, f.Rmdir(ctx, "writer-at-subdir"))
@@ -3318,4 +3408,46 @@ func Run(t *testing.T, opt *Opt) {
 		err := os.Remove(remoteName)
 		require.NoError(t, err)
 	}
+}
+
+// rcloneGoroutines returns the stacks of the running goroutines with
+// rclone code in them, keyed by goroutine ID. It leaves out the tests,
+// connections kept alive by the http transports, which fshttp shares
+// between backends, and the atexit signal handler, which runs once for
+// the whole process.
+func rcloneGoroutines() map[string]string {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	goroutines := map[string]string{}
+	for stack := range strings.SplitSeq(string(buf), "\n\n") {
+		if !strings.Contains(stack, "github.com/rclone/rclone/") ||
+			strings.Contains(stack, "github.com/rclone/rclone/fstest") ||
+			strings.Contains(stack, "net/http.(*persistConn)") ||
+			strings.Contains(stack, "net/http/internal/http2.") ||
+			strings.Contains(stack, "golang.org/x/net/http2.") ||
+			strings.Contains(stack, "github.com/rclone/rclone/lib/atexit.Register") {
+			continue
+		}
+		id, _, _ := strings.Cut(stack, " [")
+		goroutines[id] = stack
+	}
+	return goroutines
+}
+
+// newGoroutines returns the stacks of the goroutines in after which
+// aren't in before
+func newGoroutines(before, after map[string]string) (stacks []string) {
+	for id, stack := range after {
+		if _, found := before[id]; !found {
+			stacks = append(stacks, stack)
+		}
+	}
+	return stacks
 }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/cache"
 	"github.com/rclone/rclone/fs/chunkedreader"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
@@ -43,6 +44,8 @@ const (
 	bufferSize          = 8388608
 	heuristicBytes      = 1048576
 	minCompressionRatio = 1.1
+
+	defaultCompressionLevel = sgzip.DefaultCompression
 
 	gzFileExt           = ".gz"
 	zstdFileExt         = ".zst"
@@ -107,8 +110,11 @@ ZSTD (levels 0 to 4):
  
 Notes:
 - Choose GZIP for wide compatibility; ZSTD for better speed/ratio tradeoffs.
-- Negative gzip levels: -2 = Huffman-only, -1 = default (≈ level 5).`,
-			Required: true,
+- Negative gzip levels: -2 = Huffman-only, -1 = default (≈ level 5).
+- The default level is -1 which selects the default level of the
+  compression mode, equivalent to level 5 for gzip and level 2 for zstd.`,
+			Default:  defaultCompressionLevel,
+			Advanced: true,
 		}, {
 			Name: "ram_cache_limit",
 			Help: `Some remotes don't allow the upload of files with unknown size.
@@ -177,7 +183,7 @@ type Options struct {
 // Fs represents a wrapped fs.Fs
 type Fs struct {
 	fs.Fs
-	wrapper     fs.Fs
+	wrapper     fs.WeakFs
 	name        string
 	root        string
 	opt         Options
@@ -200,24 +206,19 @@ func NewFs(ctx context.Context, name, rpath string, m configmap.Mapper) (fs.Fs, 
 		return nil, errors.New("can't point press remote at itself - check the value of the remote setting")
 	}
 
-	wInfo, wName, wPath, wConfig, err := fs.ConfigFs(remote)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse remote %q to wrap: %w", remote, err)
-	}
-
 	// Strip trailing slashes if they exist in rpath
 	rpath = strings.TrimRight(rpath, "\\/")
 
 	// First, check for a file
 	// If a metadata file was found, return an error. Otherwise, check for a directory
-	remotePath := fspath.JoinRootPath(wPath, makeMetadataName(rpath))
-	wrappedFs, err := wInfo.NewFs(ctx, wName, remotePath, wConfig)
+	remotePath := fspath.JoinRootPath(remote, makeMetadataName(rpath))
+	wrappedFs, err := cache.Get(ctx, remotePath)
 	if err != fs.ErrorIsFile {
-		remotePath = fspath.JoinRootPath(wPath, rpath)
-		wrappedFs, err = wInfo.NewFs(ctx, wName, remotePath, wConfig)
+		remotePath = fspath.JoinRootPath(remote, rpath)
+		wrappedFs, err = cache.Get(ctx, remotePath)
 	}
 	if err != nil && err != fs.ErrorIsFile {
-		return nil, fmt.Errorf("failed to make remote %s:%q to wrap: %w", wName, remotePath, err)
+		return nil, fmt.Errorf("failed to make remote %q to wrap: %w", remotePath, err)
 	}
 
 	compressionMode := compressionModeFromName(opt.CompressionMode)
@@ -225,9 +226,17 @@ func NewFs(ctx context.Context, name, rpath string, m configmap.Mapper) (fs.Fs, 
 
 	switch compressionMode {
 	case Gzip:
+		if err := validateGzipLevel(opt.CompressionLevel); err != nil {
+			return nil, err
+		}
 		modeHandler = &gzipModeHandler{}
 	case Zstd:
-		modeHandler = &zstdModeHandler{}
+		level, err := resolveZstdLevel(opt.CompressionLevel)
+		if err != nil {
+			return nil, err
+		}
+		opt.CompressionLevel = level
+		modeHandler = &zstdModeHandler{level: level}
 	case Uncompressed:
 		modeHandler = &uncompressedModeHandler{}
 	default:
@@ -995,12 +1004,12 @@ func (f *Fs) UnWrap() fs.Fs {
 
 // WrapFs returns the Fs that is wrapping this Fs
 func (f *Fs) WrapFs() fs.Fs {
-	return f.wrapper
+	return f.wrapper.Value()
 }
 
 // SetWrapper sets the Fs that is wrapping this Fs
 func (f *Fs) SetWrapper(wrapper fs.Fs) {
-	f.wrapper = wrapper
+	f.wrapper = fs.NewWeakFs(wrapper)
 }
 
 // MergeDirs merges the contents of all the directories passed
@@ -1249,16 +1258,6 @@ func (f *Fs) newObjectSizeAndNameOnly(o fs.Object, moName string, size int64) *O
 		size:   size,
 		meta:   nil,
 	}
-}
-
-// Shutdown the backend, closing any background tasks and any
-// cached connections.
-func (f *Fs) Shutdown(ctx context.Context) error {
-	do := f.Fs.Features().Shutdown
-	if do == nil {
-		return nil
-	}
-	return do(ctx)
 }
 
 // This loads the metadata of a press Object if it's not loaded yet
@@ -1571,7 +1570,6 @@ var (
 	_ fs.DirCacheFlusher = (*Fs)(nil)
 	_ fs.ChangeNotifier  = (*Fs)(nil)
 	_ fs.PublicLinker    = (*Fs)(nil)
-	_ fs.Shutdowner      = (*Fs)(nil)
 	_ fs.FullObjectInfo  = (*ObjectInfo)(nil)
 	_ fs.FullObject      = (*Object)(nil)
 )

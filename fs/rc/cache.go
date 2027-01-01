@@ -142,7 +142,8 @@ are cached for a short while to make repeated rc calls more efficient.
 
 If you change the parameters of a backend then you may want to call
 this to clear an existing remote out of the cache before re-creating
-it.
+it. Anything already using a remote, such as a running transfer or a
+mount, carries on with it undisturbed.
 `,
 	})
 }

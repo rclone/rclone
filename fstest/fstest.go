@@ -83,7 +83,7 @@ func Initialise() {
 	ci.LowLevelRetries = *LowLevelRetries
 	ci.UseListR = *UseListR
 	log.InitLogging()
-	_ = fs.LogReload(ci)
+	_ = ci.Reload(context.Background())
 }
 
 // Item represents an item for checking
