@@ -11,6 +11,7 @@ import (
 	"github.com/rclone/rclone/backend/iclouddrive/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/lib/dircache"
+	"github.com/rclone/rclone/lib/encoder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -513,4 +514,81 @@ func TestNotifyZoneChange(t *testing.T) {
 			assert.Equal(t, want, got)
 		})
 	}
+}
+
+func TestFindLeaf_SlashInAlbumName(t *testing.T) {
+	f := newTestPhotosFs()
+	f.opt.Enc = encoder.Display | encoder.EncodeBackSlash | encoder.EncodeSlash | encoder.EncodeInvalidUtf8
+	f.photos = api.NewTestPhotosService(map[string]map[string]*api.Album{
+		"PrimarySync": {
+			"Trip 2004/2005": {Name: "Trip 2004/2005", ObjectType: "CPLContainerRelationNotDeletedByAssetDate:rec4", RecordName: "rec4"},
+			"Slash/Folder": {
+				Name: "Slash/Folder", RecordName: "folder3", IsFolder: true,
+				Children: map[string]*api.Album{
+					"En/Fr 2005": {Name: "En/Fr 2005", ObjectType: "CPLContainerRelationNotDeletedByAssetDate:rec5", RecordName: "rec5"},
+					"100% Real":  {Name: "100% Real", ObjectType: "CPLContainerRelationNotDeletedByAssetDate:rec6", RecordName: "rec6"},
+				},
+			},
+		},
+	})
+	ctx := context.Background()
+
+	resolve := func(t *testing.T, id string) *api.Album {
+		t.Helper()
+		lib, albumPath, ok := parseAlbumDirID(id)
+		require.True(t, ok)
+		album, err := f.resolveAlbum(ctx, f.photos, lib, albumPath)
+		require.NoError(t, err)
+		return album
+	}
+
+	t.Run("top-level album", func(t *testing.T) {
+		id, found, err := f.FindLeaf(ctx, "lib:PrimarySync", "Trip 2004／2005")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, "Trip 2004/2005", resolve(t, id).Name)
+	})
+
+	t.Run("folder and child album", func(t *testing.T) {
+		folderID, found, err := f.FindLeaf(ctx, "lib:PrimarySync", "Slash／Folder")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.True(t, resolve(t, folderID).IsFolder)
+
+		for leaf, name := range map[string]string{
+			"En／Fr 2005": "En/Fr 2005",
+			"100% Real":  "100% Real",
+		} {
+			childID, found, err := f.FindLeaf(ctx, folderID, leaf)
+			require.NoError(t, err)
+			require.True(t, found, leaf)
+			assert.Equal(t, name, resolve(t, childID).Name)
+		}
+	})
+}
+
+func TestNewObject_SlashInFilename(t *testing.T) {
+	f := newTestPhotosFs()
+	f.opt.Enc = encoder.Display | encoder.EncodeBackSlash | encoder.EncodeSlash | encoder.EncodeInvalidUtf8
+	f.photos = newTestPhotosService()
+	f.dirCache = dircache.New("", rootID, f)
+	ctx := context.Background()
+
+	libs, _ := f.photos.GetLibraries(ctx)
+	albums, _ := libs["PrimarySync"].GetAlbums(ctx)
+	albums["Videos"].SetTestPhotoCache(map[string]*api.Photo{
+		"a/b.mp4": {ID: "m1", Filename: "a/b.mp4", Size: 1024, ResourceKey: "resOriginalRes"},
+		"c.mp4":   {ID: "m2", Filename: "c.mp4", Size: 2048, ResourceKey: "resOriginalRes"},
+	})
+
+	o, err := f.NewObject(ctx, "PrimarySync/Videos/a／b.mp4")
+	require.NoError(t, err)
+	assert.Equal(t, int64(1024), o.Size())
+
+	o, err = f.NewObject(ctx, "PrimarySync/Videos/c.mp4")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2048), o.Size())
+
+	_, err = f.NewObject(ctx, "PrimarySync/Videos/missing.mp4")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/list"
 	"github.com/rclone/rclone/lib/dircache"
+	"github.com/rclone/rclone/lib/encoder"
 	"github.com/rclone/rclone/lib/pacer"
 )
 
@@ -315,11 +316,29 @@ func (f *PhotosFs) NewObject(ctx context.Context, remote string) (fs.Object, err
 
 	photo, err := album.GetPhotoByName(ctx, filename)
 	if err != nil {
+		// FromStandardName can't recover a "/" in the raw name
+		photo, err = findPhotoByStandardName(ctx, f.opt.Enc, album, leaf)
+	}
+	if err != nil {
 		fs.Debugf(f, "NewObject(%s): %v", remote, err)
 		return nil, fs.ErrorObjectNotFound
 	}
 
 	return f.newPhotosObject(remote, photo, libraryName), nil
+}
+
+// findPhotoByStandardName finds the photo in album whose listed name is leaf
+func findPhotoByStandardName(ctx context.Context, enc encoder.MultiEncoder, album *api.Album, leaf string) (*api.Photo, error) {
+	photos, err := album.GetPhotos(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, photo := range photos {
+		if enc.ToStandardName(photo.Filename) == leaf {
+			return photo, nil
+		}
+	}
+	return nil, fmt.Errorf("photo %q not found in album %q", leaf, album.Name)
 }
 
 // newPhotosObject creates a PhotosObject from a Photo and zone
@@ -357,8 +376,6 @@ func (f *PhotosFs) Rmdir(ctx context.Context, dir string) error {
 
 // FindLeaf finds a directory of name leaf in the folder with ID pathID
 func (f *PhotosFs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut string, found bool, err error) {
-	decodedLeaf := f.opt.Enc.FromStandardName(leaf)
-
 	photosService, err := f.photosService(ctx)
 	if err != nil {
 		return "", false, fmt.Errorf("failed to get photos service: %w", err)
@@ -370,8 +387,8 @@ func (f *PhotosFs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut
 			return "", false, err
 		}
 
-		if _, exists := libraries[decodedLeaf]; exists {
-			return "lib:" + decodedLeaf, true, nil
+		if name, exists := lookupName(f.opt.Enc, libraries, leaf); exists {
+			return "lib:" + name, true, nil
 		}
 		return "", false, nil
 	}
@@ -392,9 +409,8 @@ func (f *PhotosFs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut
 			return "", false, err
 		}
 
-		if _, exists := albums[decodedLeaf]; exists {
-			albumID := "album:" + libraryName + ":" + decodedLeaf
-			return albumID, true, nil
+		if name, exists := lookupName(f.opt.Enc, albums, leaf); exists {
+			return "album:" + libraryName + ":" + joinAlbumPath("", name), true, nil
 		}
 		return "", false, nil
 	}
@@ -412,9 +428,8 @@ func (f *PhotosFs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut
 		}
 
 		if album.IsFolder {
-			if _, exists := album.Children[decodedLeaf]; exists {
-				childID := "album:" + libraryName + ":" + albumPath + "/" + decodedLeaf
-				return childID, true, nil
+			if name, exists := lookupName(f.opt.Enc, album.Children, leaf); exists {
+				return "album:" + libraryName + ":" + joinAlbumPath(albumPath, name), true, nil
 			}
 		}
 		return "", false, nil
@@ -560,12 +575,62 @@ func (f *PhotosFs) resolveAlbum(ctx context.Context, ps *api.PhotosService, libr
 	return resolveAlbumPath(albums, albumPath)
 }
 
-// resolveAlbumPath finds an album inside an album tree by slash-separated path
+// Album names may contain "/" so album path segments are escaped
+var (
+	albumPathEscaper   = strings.NewReplacer("%", "%25", "/", "%2F")
+	albumPathUnescaper = strings.NewReplacer("%2F", "/", "%25", "%")
+)
+
+// joinAlbumPath appends the raw album name to an escaped album path
+func joinAlbumPath(base, name string) string {
+	name = albumPathEscaper.Replace(name)
+	if base == "" {
+		return name
+	}
+	return base + "/" + name
+}
+
+// albumPathFromStandard converts a path relative to a library into an
+// album path, returning false if it isn't found
+func albumPathFromStandard(enc encoder.MultiEncoder, albums map[string]*api.Album, remote string) (string, bool) {
+	albumPath := ""
+	current := albums
+	for _, leaf := range strings.Split(remote, "/") {
+		name, exists := lookupName(enc, current, leaf)
+		if !exists {
+			return "", false
+		}
+		albumPath = joinAlbumPath(albumPath, name)
+		current = current[name].Children
+	}
+	return albumPath, true
+}
+
+// lookupName finds the raw name in m that is listed as leaf
+//
+// FromStandardName can't recover a "/" in the raw name as the encoding
+// has EncodeSlash set, so the listed names are compared as a fallback.
+func lookupName[V any](enc encoder.MultiEncoder, m map[string]V, leaf string) (string, bool) {
+	if name := enc.FromStandardName(leaf); name != "" {
+		if _, exists := m[name]; exists {
+			return name, true
+		}
+	}
+	for name := range m {
+		if enc.ToStandardName(name) == leaf {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// resolveAlbumPath finds an album inside an album tree by an album path made
+// with joinAlbumPath
 func resolveAlbumPath(albums map[string]*api.Album, albumPath string) (*api.Album, error) {
 	parts := strings.Split(albumPath, "/")
 	current := albums
 	for i, part := range parts {
-		album, exists := current[part]
+		album, exists := current[albumPathUnescaper.Replace(part)]
 		if !exists {
 			return nil, fs.ErrorDirNotFound
 		}
@@ -820,7 +885,11 @@ func (f *PhotosFs) notifyZoneChange(ctx context.Context, ps *api.PhotosService, 
 		return
 	}
 
-	album, err := resolveAlbumPath(albums, albumPath)
+	escapedPath, ok := albumPathFromStandard(f.opt.Enc, albums, albumPath)
+	if !ok {
+		return
+	}
+	album, err := resolveAlbumPath(albums, escapedPath)
 	if err != nil {
 		return
 	}
