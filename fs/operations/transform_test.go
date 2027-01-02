@@ -55,4 +55,65 @@ func TestCopyMoveFileWithNameTransform(t *testing.T) {
 	r.WriteFile("kept.txt", "CHANGED", t2)
 	require.NoError(t, operations.CopyFile(ctx, r.Fremote, r.Flocal, "kept.txt", "kept.txt"))
 	assert.Equal(t, "KEPT", readRemote(t, "p-kept.txt"), "--ignore-existing skips the existing transformed destination")
+	ci.IgnoreExisting = false
+
+	// --immutable checks the transformed destination. A file at p-locked.txt
+	// must stop both copyto and moveto with ErrorImmutableModified.
+	ci.Immutable = true
+	defer func() { ci.Immutable = false }()
+	r.WriteObject(ctx, "p-locked.txt", "LOCKED", t1)
+	r.WriteFile("locked.txt", "NEW", t2)
+	err = operations.CopyFile(ctx, r.Fremote, r.Flocal, "locked.txt", "locked.txt")
+	assert.ErrorIs(t, err, fs.ErrorImmutableModified, "--immutable must see the existing transformed destination")
+	assert.Equal(t, "LOCKED", readRemote(t, "p-locked.txt"), "the immutable destination is untouched")
+	_, err = r.Fremote.NewObject(ctx, "locked.txt")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound, "copyto must not write the untransformed name")
+	err = operations.MoveFile(ctx, r.Fremote, r.Flocal, "locked.txt", "locked.txt")
+	assert.ErrorIs(t, err, fs.ErrorImmutableModified, "--immutable must block moveto over the transformed destination")
+	assert.Equal(t, "LOCKED", readRemote(t, "p-locked.txt"), "the immutable destination is untouched by moveto")
+	_, err = r.Flocal.NewObject(ctx, "locked.txt")
+	require.NoError(t, err, "the refused move leaves the source in place")
+
+	// A file only at the untransformed name is not the destination: it must
+	// not block copyto or moveto and must be left alone.
+	r.WriteObject(ctx, "immutable.txt", "OLD UNTRANSFORMED", t1)
+	r.WriteFile("immutable.txt", "NEW COPY", t2)
+	require.NoError(t, operations.CopyFile(ctx, r.Fremote, r.Flocal, "immutable.txt", "immutable.txt"))
+	assert.Equal(t, "NEW COPY", readRemote(t, "p-immutable.txt"), "copyto writes the transformed destination")
+	assert.Equal(t, "OLD UNTRANSFORMED", readRemote(t, "immutable.txt"), "the untransformed file does not block the copy")
+
+	r.WriteObject(ctx, "free.txt", "OLD UNTRANSFORMED", t1)
+	r.WriteFile("free.txt", "NEW MOVE", t2)
+	require.NoError(t, operations.MoveFile(ctx, r.Fremote, r.Flocal, "free.txt", "free.txt"))
+	assert.Equal(t, "NEW MOVE", readRemote(t, "p-free.txt"), "moveto writes the transformed destination")
+	assert.Equal(t, "OLD UNTRANSFORMED", readRemote(t, "free.txt"), "the untransformed file does not block the move")
+	_, err = r.Flocal.NewObject(ctx, "free.txt")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound, "the source was moved")
+	ci.Immutable = false
+
+	// --backup-dir moves the existing transformed destination into the backup
+	// directory, not a file that happens to sit at the untransformed name.
+	ci.BackupDir = r.FremoteName + "/backup"
+	defer func() { ci.BackupDir = "" }()
+	r.WriteObject(ctx, "p-report.txt", "OLD TRANSFORMED", t1)
+	r.WriteObject(ctx, "report.txt", "UNTRANSFORMED", t1)
+	r.WriteFile("report.txt", "NEW REPORT", t2)
+	require.NoError(t, operations.CopyFile(ctx, r.Fremote, r.Flocal, "report.txt", "report.txt"))
+	assert.Equal(t, "NEW REPORT", readRemote(t, "p-report.txt"), "copyto writes the transformed destination")
+	assert.Equal(t, "OLD TRANSFORMED", readRemote(t, "backup/p-report.txt"), "copyto backs up the transformed destination")
+	assert.Equal(t, "UNTRANSFORMED", readRemote(t, "report.txt"), "copyto leaves the untransformed file untouched")
+	_, err = r.Fremote.NewObject(ctx, "backup/report.txt")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound, "the untransformed file was not backed up")
+
+	r.WriteObject(ctx, "p-moved.txt", "OLD TRANSFORMED", t1)
+	r.WriteObject(ctx, "moved.txt", "UNTRANSFORMED", t1)
+	r.WriteFile("moved.txt", "NEW MOVED", t2)
+	require.NoError(t, operations.MoveFile(ctx, r.Fremote, r.Flocal, "moved.txt", "moved.txt"))
+	assert.Equal(t, "NEW MOVED", readRemote(t, "p-moved.txt"), "moveto writes the transformed destination")
+	assert.Equal(t, "OLD TRANSFORMED", readRemote(t, "backup/p-moved.txt"), "moveto backs up the transformed destination")
+	assert.Equal(t, "UNTRANSFORMED", readRemote(t, "moved.txt"), "moveto leaves the untransformed file untouched")
+	_, err = r.Fremote.NewObject(ctx, "backup/moved.txt")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound, "the untransformed file was not backed up")
+	_, err = r.Flocal.NewObject(ctx, "moved.txt")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound, "the source was moved")
 }
