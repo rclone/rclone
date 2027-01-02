@@ -1229,10 +1229,39 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 	}
 	// oldName may only match oldNode with case or unicode normalization
 	oldLeaf := oldNode.Name()
+	var overwritten *File
+	if _, ok := oldNode.(*File); ok {
+		for {
+			node, statErr := destDir.stat(newName)
+			if statErr == ENOENT || node == oldNode {
+				break
+			}
+			if statErr != nil {
+				return statErr
+			}
+			overwritten, _ = node.(*File)
+			if overwritten == nil {
+				break
+			}
+			// Keep deferred opens and closes on the old destination
+			// serialized until its replacement is visible in the directory.
+			overwritten.muRW.Lock()
+			if !overwritten.isRemoved() {
+				break
+			}
+			// A concurrent unlink or rename may replace the destination
+			// while we wait. Its cache belongs to the newly published File.
+			overwritten.muRW.Unlock()
+			overwritten = nil
+		}
+	}
+	if overwritten != nil {
+		defer overwritten.muRW.Unlock()
+	}
 	switch x := oldNode.DirEntry().(type) {
 	case nil:
 		if oldFile, ok := oldNode.(*File); ok {
-			if err = oldFile.rename(d.vfs.ctx, destDir, newName); err != nil {
+			if err = oldFile.rename(d.vfs.ctx, destDir, newName, overwritten); err != nil {
 				fs.Errorf(oldPath, "Dir.Rename error: %v", err)
 				return err
 			}
@@ -1242,7 +1271,7 @@ func (d *Dir) Rename(oldName, newName string, destDir *Dir) error {
 		}
 	case fs.Object:
 		if oldFile, ok := oldNode.(*File); ok {
-			if err = oldFile.rename(d.vfs.ctx, destDir, newName); err != nil {
+			if err = oldFile.rename(d.vfs.ctx, destDir, newName, overwritten); err != nil {
 				fs.Errorf(oldPath, "Dir.Rename error: %v", err)
 				return err
 			}
