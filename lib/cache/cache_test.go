@@ -385,6 +385,37 @@ func TestCacheFinalize(t *testing.T) {
 	assert.Equal(t, 6, numCalled)
 }
 
+func TestCacheFinalizeOnOverwrite(t *testing.T) {
+	c := New()
+	finalized := []any{}
+	c.SetFinalizer(func(v any) {
+		finalized = append(finalized, v)
+	})
+
+	// Overwriting a key with Put finalizes the displaced value.
+	c.Put("k", "v1")
+	c.Put("k", "v2")
+	assert.Equal(t, []any{"v1"}, finalized)
+
+	// Overwriting with the same value does not finalize it.
+	c.Put("k", "v2")
+	assert.Equal(t, []any{"v1"}, finalized)
+
+	// A Get whose create function Puts the same key in flight
+	// finalizes the Put value when it stores its own entry.
+	create := func(key string) (any, bool, error) {
+		c.Put(key, "inflight")
+		return "created", true, nil
+	}
+	value, err := c.Get("g", create)
+	require.NoError(t, err)
+	assert.Equal(t, "created", value)
+	assert.Equal(t, []any{"v1", "inflight"}, finalized)
+
+	c.Clear()
+	assert.ElementsMatch(t, []any{"v1", "inflight", "v2", "created"}, finalized)
+}
+
 func TestCacheCanExpire(t *testing.T) {
 	c := New()
 	finalized := 0
