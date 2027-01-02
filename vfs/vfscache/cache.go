@@ -480,22 +480,27 @@ func (c *Cache) DirRename(oldDirName string, newDirName string) (err error) {
 	return err
 }
 
-// Remove should be called if name is deleted
-//
-// This returns true if the file was in the transfer queue so may not
-// have completely uploaded yet.
-func (c *Cache) Remove(name string) (wasWriting bool) {
+// Remove calls removeFn to delete the remote file, then removes its cached data.
+// Pending uploads and cached data are retained when remote deletion fails.
+func (c *Cache) Remove(name string, removeFn func() error) error {
 	name = clean(name)
 	c.mu.Lock()
 	item := c.item[name]
-	if item != nil {
+	c.mu.Unlock()
+	if item == nil {
+		return removeFn()
+	}
+	if err := item.removeDeleted(removeFn); err != nil {
+		return err
+	}
+	// Keep the old item discoverable until its files have been removed,
+	// so a replacement cannot create cache files which unlink would delete.
+	c.mu.Lock()
+	if c.item[name] == item {
 		delete(c.item, name)
 	}
 	c.mu.Unlock()
-	if item == nil {
-		return false
-	}
-	return item.remove("file deleted")
+	return nil
 }
 
 // SetModTime should be called to set the modification time of the cache file
