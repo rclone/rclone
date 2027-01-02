@@ -19,6 +19,7 @@ import (
 
 	"github.com/oracle/oci-go-sdk/v65/objectstorage"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fstest"
@@ -171,6 +172,10 @@ func (f *Fs) InternalTestPurgeBatches(t *testing.T) {
 	}
 	require.NoError(t, f.Purge(ctx, dir))
 	entries, err := f.List(ctx, dir)
+	if f.opt.DirectoryMarkers {
+		require.ErrorIs(t, err, fs.ErrorDirNotFound)
+		return
+	}
 	require.NoError(t, err)
 	assert.Empty(t, entries)
 }
@@ -224,11 +229,129 @@ func (f *Fs) InternalTestPurgeDirectoryMarkers(t *testing.T) {
 	assert.Empty(t, listObjectNames())
 }
 
-// InternalTest is called by fstests.Run to extra tests
+// InternalTestDirectoryMarkersConcurrentCreation tests concurrent uploads to a new directory.
+func (f *Fs) InternalTestDirectoryMarkersConcurrentCreation(t *testing.T) {
+	if !f.opt.DirectoryMarkers {
+		return
+	}
+	ctx := context.Background()
+	const (
+		dir       = "concurrent-directory-markers"
+		fileCount = 16
+	)
+	defer func() { _ = f.Purge(ctx, dir) }()
+	start := make(chan struct{})
+	errs := make(chan error, fileCount)
+	var wg sync.WaitGroup
+	for i := range fileCount {
+		wg.Go(func() {
+			<-start
+			remote := fmt.Sprintf("%s/%02d", dir, i)
+			src := object.NewStaticObjectInfo(remote, time.Time{}, 0, true, nil, f)
+			_, err := f.Put(ctx, bytes.NewReader(nil), src)
+			errs <- err
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	for i := range fileCount {
+		_, err := f.NewObject(ctx, fmt.Sprintf("%s/%02d", dir, i))
+		require.NoError(t, err)
+	}
+}
+
+// InternalTestDirectoryMarkerLifecycle checks removal and multipart marker creation.
+func (f *Fs) InternalTestDirectoryMarkerLifecycle(t *testing.T) {
+	if !f.opt.DirectoryMarkers {
+		t.Skip("Directory markers are disabled")
+	}
+	ctx := context.Background()
+	const dir = "marker-lifecycle"
+	const remote = dir + "/file"
+	defer func() { _ = f.Purge(ctx, dir) }()
+
+	src := object.NewStaticObjectInfo(remote, time.Now(), 1, true, nil, f)
+	_, writer, err := f.OpenChunkWriter(ctx, remote, src)
+	require.NoError(t, err)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = writer.Abort(ctx)
+		}
+	}()
+	_, err = writer.WriteChunk(ctx, 0, strings.NewReader("x"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close(ctx))
+	committed = true
+
+	require.ErrorIs(t, f.Rmdir(ctx, dir), fs.ErrorDirectoryNotEmpty)
+	o, err := f.NewObject(ctx, remote)
+	require.NoError(t, err)
+	require.NoError(t, o.Remove(ctx))
+	entries, err := f.List(ctx, dir)
+	require.NoError(t, err, "the marker keeps the directory after its last file is removed")
+	require.Empty(t, entries)
+
+	rooted, err := fs.NewFs(ctx, fspath.JoinRootPath(fs.ConfigStringFull(f), dir))
+	require.NoError(t, err)
+	require.NoError(t, rooted.Rmdir(ctx, ""))
+	_, err = f.List(ctx, dir)
+	require.ErrorIs(t, err, fs.ErrorDirNotFound)
+	require.NoError(t, f.Rmdir(ctx, dir))
+
+	src = object.NewStaticObjectInfo(dir+"/", time.Now(), 1, true, nil, f)
+	payload, err := f.Put(ctx, strings.NewReader("x"), src)
+	require.NoError(t, err)
+	require.ErrorIs(t, f.Rmdir(ctx, dir), fs.ErrorDirectoryNotEmpty)
+	require.NoError(t, payload.Remove(ctx))
+}
+
+// InternalTestImplicitDirectoryListing compares normal and recursive listing for older objects.
+func (f *Fs) InternalTestImplicitDirectoryListing(t *testing.T) {
+	if !f.opt.DirectoryMarkers {
+		t.Skip("Directory markers are disabled")
+	}
+	ctx := context.Background()
+	const dir = "implicit-directory"
+	defer func() { _ = f.Purge(ctx, dir) }()
+	bucketName, markerPath := f.split(dir + "/")
+	req := objectstorage.PutObjectRequest{
+		NamespaceName: new(f.opt.Namespace),
+		BucketName:    new(bucketName),
+		ObjectName:    new(markerPath + "nested/file"),
+		ContentLength: new(int64(1)),
+	}
+	require.NoError(t, f.pacer.Call(func() (bool, error) {
+		req.PutObjectBody = io.NopCloser(strings.NewReader("x"))
+		resp, err := f.srv.PutObject(ctx, req)
+		return shouldRetry(ctx, resp.HTTPResponse(), err)
+	}))
+	want := fstest.NewDirectory(ctx, t, f, dir+"/nested").ModTime(ctx)
+	var seen []string
+	require.NoError(t, f.ListR(ctx, dir, func(entries fs.DirEntries) error {
+		for _, entry := range entries {
+			if d, ok := entry.(fs.Directory); ok {
+				seen = append(seen, d.Remote())
+				assert.True(t, want.Equal(d.ModTime(ctx)))
+			}
+		}
+		return nil
+	}))
+	assert.Equal(t, []string{dir + "/nested"}, seen)
+}
+
+// InternalTest runs backend-specific integration tests.
 func (f *Fs) InternalTest(t *testing.T) {
 	t.Run("GzipEncoding", f.InternalTestGzipEncoding)
 	t.Run("PurgeBatches", f.InternalTestPurgeBatches)
 	t.Run("PurgeDirectoryMarkers", f.InternalTestPurgeDirectoryMarkers)
+	t.Run("DirectoryMarkersConcurrentCreation", f.InternalTestDirectoryMarkersConcurrentCreation)
+	t.Run("DirectoryMarkerLifecycle", f.InternalTestDirectoryMarkerLifecycle)
+	t.Run("ImplicitDirectoryListing", f.InternalTestImplicitDirectoryListing)
 }
 
 func (f *Fs) SetUploadChunkSize(cs fs.SizeSuffix) (fs.SizeSuffix, error) {

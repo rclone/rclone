@@ -691,8 +691,22 @@ backends:
    fastlist: true
    ignore:
    ignoretests:
+    # - cmd/bisync
+    # - cmd/gitannex
+ - backend: "oracleobjectstorage"
+   remote: "TestOracleObjectStorage_dir_marks:"
+   fastlist: true
+   ignore:
+   ignoretests:
+    # - cmd/bisync
+    # - cmd/gitannex
+ - backend: "oracleobjectstorage"
+   remote: "TestOracleObjectStorage_SSE-C:"
+   fastlist: true
+   ignore:
+   ignoretests:
      - cmd/bisync
-     - cmd/gitannex
+    # - cmd/gitannex
  - backend:  "quatrix"
    remote:   "TestQuatrix:"
    fastlist: false
