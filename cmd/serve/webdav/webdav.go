@@ -393,12 +393,24 @@ func (w *WebDAV) auth(r *http.Request, user, pass string) (value any, err error)
 
 type webdavRW struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (rw *webdavRW) WriteHeader(statusCode int) {
+	if rw.wroteHeader {
+		return
+	}
+	rw.wroteHeader = true
 	rw.status = statusCode
 	rw.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (rw *webdavRW) Write(data []byte) (int, error) {
+	if !rw.wroteHeader {
+		rw.WriteHeader(http.StatusOK)
+	}
+	return rw.ResponseWriter.Write(data)
 }
 
 func (rw *webdavRW) isSuccessfull() bool {

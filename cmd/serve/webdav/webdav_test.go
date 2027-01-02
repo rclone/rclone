@@ -782,3 +782,23 @@ func testPathTraversal(t *testing.T, baseURL string) {
 		fstest.NewItem("served-root/dir/inside-dir.txt", "INSIDE DIR", modTime),
 	}, []string{"served-root", "served-root/dir"}, fs.GetModifyWindow(ctx, outside))
 }
+
+func TestWebdavRWWriteHeader(t *testing.T) {
+	rec := httptest.NewRecorder()
+	rw := &webdavRW{ResponseWriter: rec}
+	rw.WriteHeader(http.StatusMultiStatus)
+	rw.WriteHeader(http.StatusInternalServerError)
+	assert.Equal(t, http.StatusMultiStatus, rec.Code)
+	assert.Equal(t, http.StatusMultiStatus, rw.status)
+}
+
+func TestWebdavRWWriteBeforeWriteHeader(t *testing.T) {
+	rec := httptest.NewRecorder()
+	rw := &webdavRW{ResponseWriter: rec}
+	_, err := rw.Write([]byte("ok"))
+	require.NoError(t, err)
+	rw.WriteHeader(http.StatusMultiStatus)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, http.StatusOK, rw.status)
+	assert.Equal(t, "ok", rec.Body.String())
+}
