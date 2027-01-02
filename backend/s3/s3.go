@@ -1207,6 +1207,8 @@ type Fs struct {
 
 // Object describes a s3 object
 type Object struct {
+	metadataMu sync.RWMutex // protects metadata fields that can be refreshed after the object is shared
+
 	// Will definitely have everything but meta which may be nil
 	//
 	// List will read everything but meta & mimeType - to fill
@@ -3134,7 +3136,7 @@ func (f *Fs) copy(ctx context.Context, req *s3.CopyObjectInput, dstBucket, dstPa
 		}
 	}
 
-	if src.bytes >= int64(f.opt.CopyCutoff) {
+	if src.Size() >= int64(f.opt.CopyCutoff) {
 		return f.copyMultipart(ctx, req, dstBucket, dstPath, srcBucket, srcPath, src)
 	}
 	return f.pacer.Call(func() (bool, error) {
@@ -3209,7 +3211,7 @@ func (f *Fs) copyMultipart(ctx context.Context, copyReq *s3.CopyObjectInput, dst
 		})
 	})()
 
-	srcSize := src.bytes
+	srcSize := src.Size()
 	partSize := int64(f.opt.CopyCutoff)
 	numParts := (srcSize-1)/partSize + 1
 
@@ -3311,9 +3313,11 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	req := s3.CopyObjectInput{
 		MetadataDirective: types.MetadataDirectiveCopy,
 	}
+	srcObj.metadataMu.RLock()
 	if srcObj.storageClass != nil {
 		req.StorageClass = types.StorageClass(*srcObj.storageClass)
 	}
+	srcObj.metadataMu.RUnlock()
 	// Build upload options including headers and metadata
 	ci := fs.GetConfig(ctx)
 	uploadOptions := fs.MetadataAsOpenOptions(ctx)
@@ -3353,8 +3357,13 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	// an object with identical content.
 	if f.opt.NoHeadObject {
 		if dstObject, ok := dstObj.(*Object); ok {
-			dstObject.bytes = srcObj.bytes
-			dstObject.md5 = srcObj.md5
+			srcObj.metadataMu.RLock()
+			srcBytes, srcMD5 := srcObj.bytes, srcObj.md5
+			srcObj.metadataMu.RUnlock()
+			dstObject.metadataMu.Lock()
+			dstObject.bytes = srcBytes
+			dstObject.md5 = srcMD5
+			dstObject.metadataMu.Unlock()
 		}
 	}
 
@@ -3750,13 +3759,16 @@ func (f *Fs) Command(ctx context.Context, name string, arg []string, opt map[str
 				st.Status = "Not an S3 object"
 				return
 			}
-			if o.storageClass == nil || (*o.storageClass != "GLACIER" && *o.storageClass != "DEEP_ARCHIVE" && *o.storageClass != "INTELLIGENT_TIERING") {
+			o.metadataMu.RLock()
+			storageClass := deref(o.storageClass)
+			o.metadataMu.RUnlock()
+			if storageClass != "GLACIER" && storageClass != "DEEP_ARCHIVE" && storageClass != "INTELLIGENT_TIERING" {
 				st.Status = "Not GLACIER or DEEP_ARCHIVE or INTELLIGENT_TIERING storage class"
 				return
 			}
 			bucket, bucketPath := o.split()
 			reqCopy := req
-			if *o.storageClass == "INTELLIGENT_TIERING" {
+			if storageClass == "INTELLIGENT_TIERING" {
 				reqCopy.RestoreRequest.Days = nil
 			}
 			reqCopy.Bucket = &bucket
@@ -4213,43 +4225,62 @@ func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
 	if t != hash.MD5 && t != hash.CRC32C {
 		return "", hash.ErrUnsupported
 	}
+	o.metadataMu.RLock()
+	decompressed := o.bytes < 0
+	md5Empty := o.md5 == ""
+	o.metadataMu.RUnlock()
 	// If decompressing, erase the hash
-	if o.bytes < 0 {
+	if decompressed {
 		return "", nil
 	}
 	if t == hash.CRC32C {
 		return o.getCRC32C(ctx)
 	}
 	// If we haven't got an MD5, then check the metadata
-	if o.md5 == "" {
+	if md5Empty {
 		err := o.readMetaData(ctx)
 		if err != nil {
 			return "", err
 		}
 	}
-	return o.md5, nil
+	o.metadataMu.RLock()
+	md5 := o.md5
+	o.metadataMu.RUnlock()
+	return md5, nil
 }
 
 // getCRC32C returns the CRC32C of the object, reading it with a HEAD
 // request if it isn't known
 func (o *Object) getCRC32C(ctx context.Context) (string, error) {
-	if o.crc32c == nil {
+	o.metadataMu.RLock()
+	crc32cKnown := o.crc32c != nil
+	o.metadataMu.RUnlock()
+	if !crc32cKnown {
 		resp, err := o.headObjectChecksum(ctx, true)
 		if err != nil {
 			return "", err
 		}
 		o.setMetaData(resp)
 		// If decompressing, erase the hash
-		if o.bytes < 0 {
+		o.metadataMu.RLock()
+		decompressed := o.bytes < 0
+		o.metadataMu.RUnlock()
+		if decompressed {
 			return "", nil
 		}
 	}
-	return *o.crc32c, nil
+	o.metadataMu.RLock()
+	crc32c := deref(o.crc32c)
+	o.metadataMu.RUnlock()
+	return crc32c, nil
 }
 
 // Size returns the size of an object in bytes
 func (o *Object) Size() int64 {
-	return o.bytes
+	o.metadataMu.RLock()
+	bytes := o.bytes
+	o.metadataMu.RUnlock()
+	return bytes
 }
 
 func (o *Object) headObject(ctx context.Context) (resp *s3.HeadObjectOutput, err error) {
@@ -4312,7 +4343,10 @@ func (f *Fs) headObject(ctx context.Context, req *s3.HeadObjectInput) (resp *s3.
 //
 // it also sets the info
 func (o *Object) readMetaData(ctx context.Context) (err error) {
-	if o.meta != nil {
+	o.metadataMu.RLock()
+	metaKnown := o.meta != nil
+	o.metadataMu.RUnlock()
+	if metaKnown {
 		return nil
 	}
 	resp, err := o.headObject(ctx)
@@ -4340,6 +4374,9 @@ func mapToS3Metadata(meta map[string]string) map[string]string {
 }
 
 func (o *Object) setMetaData(resp *s3.HeadObjectOutput) {
+	o.metadataMu.Lock()
+	defer o.metadataMu.Unlock()
+
 	// Ignore missing Content-Length assuming it is 0
 	// Some versions of ceph do this due their apache proxies
 	if resp.ContentLength != nil {
@@ -4408,7 +4445,10 @@ func (o *Object) setMetaData(resp *s3.HeadObjectOutput) {
 // LastModified returned in the http headers
 func (o *Object) ModTime(ctx context.Context) time.Time {
 	if o.fs.ci.UseServerModTime {
-		return o.lastModified
+		o.metadataMu.RLock()
+		lastModified := o.lastModified
+		o.metadataMu.RUnlock()
+		return lastModified
 	}
 	err := o.readMetaData(ctx)
 	if err != nil {
@@ -4416,16 +4456,22 @@ func (o *Object) ModTime(ctx context.Context) time.Time {
 		return time.Now()
 	}
 	// read mtime out of metadata if available
+	o.metadataMu.RLock()
 	d, ok := o.meta[metaMtime]
 	if !ok {
 		// fs.Debugf(o, "No metadata")
-		return o.lastModified
+		lastModified := o.lastModified
+		o.metadataMu.RUnlock()
+		return lastModified
 	}
 	modTime, err := swift.FloatStringToTime(d)
 	if err != nil {
+		lastModified := o.lastModified
+		o.metadataMu.RUnlock()
 		fs.Logf(o, "Failed to read mtime from object: %v", err)
-		return o.lastModified
+		return lastModified
 	}
+	o.metadataMu.RUnlock()
 	return modTime
 }
 
@@ -4439,10 +4485,17 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 	if err != nil {
 		return err
 	}
+	o.metadataMu.Lock()
 	o.meta[metaMtime] = swift.TimeToFloatString(modTime)
+	storageClass := deref(o.storageClass)
+	metadata := make(map[string]string, len(o.meta))
+	for k, v := range o.meta {
+		metadata[k] = v
+	}
+	o.metadataMu.Unlock()
 
 	// Can't update metadata here, so return this error to force a recopy
-	if o.storageClass != nil && (*o.storageClass == "GLACIER" || *o.storageClass == "DEEP_ARCHIVE") {
+	if storageClass == "GLACIER" || storageClass == "DEEP_ARCHIVE" {
 		return fs.ErrorCantSetModTime
 	}
 
@@ -4450,7 +4503,7 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 	bucket, bucketPath := o.split()
 	req := s3.CopyObjectInput{
 		ContentType:       aws.String(fs.MimeType(ctx, o)), // Guess the content type
-		Metadata:          mapToS3Metadata(o.meta),
+		Metadata:          mapToS3Metadata(metadata),
 		MetadataDirective: types.MetadataDirectiveReplace, // replace metadata with that passed in
 	}
 	if o.fs.opt.RequesterPays {
@@ -4458,7 +4511,9 @@ func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
 	}
 	err = o.fs.copy(ctx, &req, bucket, bucketPath, bucket, bucketPath, o)
 	// A multipart copy doesn't keep the CRC32C, so read it again if needed
+	o.metadataMu.Lock()
 	o.crc32c = nil
+	o.metadataMu.Unlock()
 	return err
 }
 
@@ -4604,7 +4659,7 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 	// if err != nil {
 	// 	return nil, err
 	// }
-	fs.FixRangeOption(options, o.bytes)
+	fs.FixRangeOption(options, o.Size())
 
 	var APIOptions []func(*middleware.Stack) error
 
@@ -4640,8 +4695,8 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 				if stateErr.AccessTier != "" {
 					storageClass += " (" + string(stateErr.AccessTier) + " tier)"
 				}
-			} else if o.storageClass != nil && *o.storageClass != "" {
-				storageClass = *o.storageClass
+			} else if objectStorageClass := o.GetTier(); objectStorageClass != "STANDARD" {
+				storageClass = objectStorageClass
 			}
 			return nil, fmt.Errorf("Object in %s, restore first: bucket=%q, key=%q", storageClass, bucket, bucketPath)
 		}
@@ -5394,7 +5449,9 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		head.VersionId = versionID
 	} else {
 		// Read the metadata from the newly created object
+		o.metadataMu.Lock()
 		o.meta = nil // wipe old metadata
+		o.metadataMu.Unlock()
 		head, err = o.headObject(ctx)
 		if err != nil {
 			return err
@@ -5510,8 +5567,12 @@ func (o *Object) setObjectLockAfterUpload(ctx context.Context, src fs.ObjectInfo
 	var mode types.ObjectLockRetentionMode
 	modeOpt := o.fs.opt.ObjectLockMode
 	if strings.EqualFold(modeOpt, "copy") {
-		if srcObj, ok := src.(*Object); ok && srcObj.objectLockMode != nil {
-			mode = types.ObjectLockRetentionMode(*srcObj.objectLockMode)
+		if srcObj, ok := src.(*Object); ok {
+			srcObj.metadataMu.RLock()
+			if srcObj.objectLockMode != nil {
+				mode = types.ObjectLockRetentionMode(*srcObj.objectLockMode)
+			}
+			srcObj.metadataMu.RUnlock()
 		}
 	} else if modeOpt != "" {
 		mode = types.ObjectLockRetentionMode(strings.ToUpper(modeOpt))
@@ -5521,8 +5582,12 @@ func (o *Object) setObjectLockAfterUpload(ctx context.Context, src fs.ObjectInfo
 	var retainUntilDate time.Time
 	dateOpt := o.fs.opt.ObjectLockRetainUntilDate
 	if strings.EqualFold(dateOpt, "copy") {
-		if srcObj, ok := src.(*Object); ok && srcObj.objectLockRetainUntilDate != nil {
-			retainUntilDate = *srcObj.objectLockRetainUntilDate
+		if srcObj, ok := src.(*Object); ok {
+			srcObj.metadataMu.RLock()
+			if srcObj.objectLockRetainUntilDate != nil {
+				retainUntilDate = *srcObj.objectLockRetainUntilDate
+			}
+			srcObj.metadataMu.RUnlock()
 		}
 	} else if dateOpt != "" {
 		var err error
@@ -5543,8 +5608,12 @@ func (o *Object) setObjectLockAfterUpload(ctx context.Context, src fs.ObjectInfo
 	var legalHold types.ObjectLockLegalHoldStatus
 	legalHoldOpt := o.fs.opt.ObjectLockLegalHoldStatus
 	if strings.EqualFold(legalHoldOpt, "copy") {
-		if srcObj, ok := src.(*Object); ok && srcObj.objectLockLegalHoldStatus != nil {
-			legalHold = types.ObjectLockLegalHoldStatus(*srcObj.objectLockLegalHoldStatus)
+		if srcObj, ok := src.(*Object); ok {
+			srcObj.metadataMu.RLock()
+			if srcObj.objectLockLegalHoldStatus != nil {
+				legalHold = types.ObjectLockLegalHoldStatus(*srcObj.objectLockLegalHoldStatus)
+			}
+			srcObj.metadataMu.RUnlock()
 		}
 	} else if legalHoldOpt != "" {
 		legalHold = types.ObjectLockLegalHoldStatus(strings.ToUpper(legalHoldOpt))
@@ -5566,7 +5635,10 @@ func (o *Object) MimeType(ctx context.Context) string {
 		fs.Logf(o, "Failed to read metadata: %v", err)
 		return ""
 	}
-	return o.mimeType
+	o.metadataMu.RLock()
+	mimeType := o.mimeType
+	o.metadataMu.RUnlock()
+	return mimeType
 }
 
 // SetTier performs changing storage class
@@ -5582,12 +5654,21 @@ func (o *Object) SetTier(tier string) (err error) {
 	if err != nil {
 		return err
 	}
+	o.metadataMu.Lock()
 	o.storageClass = &tier
+	o.metadataMu.Unlock()
 	return err
 }
 
 // GetTier returns storage class as string
 func (o *Object) GetTier() string {
+	o.metadataMu.RLock()
+	tier := o.getTierLocked()
+	o.metadataMu.RUnlock()
+	return tier
+}
+
+func (o *Object) getTierLocked() string {
 	if o.storageClass == nil || *o.storageClass == "" {
 		return "STANDARD"
 	}
@@ -5602,6 +5683,8 @@ func (o *Object) Metadata(ctx context.Context) (metadata fs.Metadata, err error)
 	if err != nil {
 		return nil, err
 	}
+	o.metadataMu.RLock()
+	defer o.metadataMu.RUnlock()
 	metadata = make(fs.Metadata, len(o.meta)+10)
 	for k, v := range o.meta {
 		switch k {
@@ -5646,7 +5729,7 @@ func (o *Object) Metadata(ctx context.Context) (metadata fs.Metadata, err error)
 	}
 	setMetadata("object-lock-legal-hold-status", o.objectLockLegalHoldStatus)
 
-	metadata["tier"] = o.GetTier()
+	metadata["tier"] = o.getTierLocked()
 
 	return metadata, nil
 }
