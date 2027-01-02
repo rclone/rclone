@@ -353,7 +353,7 @@ func (item *Item) Truncate(size int64) (err error) {
 		// Truncate extends the file in which case all new bytes are
 		// read as zeros. In this case we must show we have written to
 		// the new parts of the file.
-		item._written(oldSize, size)
+		item._written(oldSize, size-oldSize)
 	} else if size < oldSize {
 		// Truncate shrinks the file so clip the downloaded ranges
 		item.info.Rs = item.info.Rs.Intersection(ranges.Range{Pos: 0, Size: size})

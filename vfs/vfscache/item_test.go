@@ -181,6 +181,23 @@ func TestItemTruncateExisting(t *testing.T) {
 	checkObject(t, r, "existing", contents[:40]+zeroes[:20])
 }
 
+func TestItemTruncateExtendRanges(t *testing.T) {
+	r, c := newItemTestCache(t)
+
+	_, obj, item := newFile(t, r, c, "extend")
+
+	require.NoError(t, item.Open(obj))
+	require.NoError(t, item.Truncate(40))
+	require.NoError(t, item.Truncate(60))
+
+	assert.Equal(t, int64(20), item.getDiskSize())
+	assert.True(t, item.HasRange(ranges.Range{Pos: 40, Size: 20}))
+	assert.False(t, item.HasRange(ranges.Range{Pos: 60, Size: 1}))
+
+	require.NoError(t, item.Close(nil))
+	assert.Equal(t, int64(60), item.getDiskSize())
+}
+
 func TestItemTruncateShrinkUncached(t *testing.T) {
 	r, c := newItemTestCache(t)
 
