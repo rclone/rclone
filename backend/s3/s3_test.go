@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
@@ -670,4 +672,64 @@ func TestHashCRC32C(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestObjectMetadataAccessorsConcurrentSetMetadata(t *testing.T) {
+	ctx := context.Background()
+	f := &Fs{opt: Options{}, ci: &fs.ConfigInfo{}}
+	o := &Object{
+		fs:           f,
+		remote:       "test",
+		md5:          "acbd18db4cc2f85cedef654fccc4a4d8",
+		crc32c:       aws.String("cfc4ae1d"),
+		meta:         map[string]string{},
+		storageClass: aws.String("STANDARD"),
+	}
+	size := int64(123)
+	lastModified := time.Date(2024, time.January, 2, 3, 4, 5, 0, time.UTC)
+	checksum := "z8SuHQ=="
+	checksumType := types.ChecksumTypeFullObject
+	resp := &awss3.HeadObjectOutput{
+		ContentLength:             &size,
+		ETag:                      aws.String("acbd18db4cc2f85cedef654fccc4a4d8"),
+		ChecksumCRC32C:            &checksum,
+		ChecksumType:              checksumType,
+		LastModified:              &lastModified,
+		Metadata:                  map[string]string{metaMtime: "1704164645.000000000"},
+		ContentType:               aws.String("text/plain"),
+		StorageClass:              types.StorageClassStandard,
+		CacheControl:              aws.String("max-age=60"),
+		ContentDisposition:        aws.String("attachment"),
+		ContentEncoding:           aws.String("gzip"),
+		ContentLanguage:           aws.String("en"),
+		ObjectLockMode:            types.ObjectLockModeCompliance,
+		ObjectLockRetainUntilDate: &lastModified,
+		ObjectLockLegalHoldStatus: types.ObjectLockLegalHoldStatusOn,
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 1000 {
+			o.setMetaData(resp)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 1000 {
+			_ = o.Size()
+			_, _ = o.Hash(ctx, hash.MD5)
+			_, _ = o.Hash(ctx, hash.CRC32C)
+			_ = o.ModTime(ctx)
+			_ = o.MimeType(ctx)
+			_ = o.GetTier()
+			_, _ = o.Metadata(ctx)
+		}
+	}()
+	close(start)
+	wg.Wait()
 }
