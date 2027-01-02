@@ -80,7 +80,7 @@ func NewReOpen(ctx context.Context, src fs.Object, maxTries int, options ...fs.O
 		case *fs.HashesOption:
 			// leave hash option out when ranging
 		case *fs.RangeOption:
-			h.start, limit = x.Decode(h.end)
+			h.start, limit = x.Decode(h.size)
 		case *fs.SeekOption:
 			h.start, limit = x.Offset, -1
 		default:
