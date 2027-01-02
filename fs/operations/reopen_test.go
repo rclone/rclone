@@ -545,3 +545,28 @@ func TestReOpenWriteToPool(t *testing.T) {
 		})
 	}
 }
+
+func TestReOpenSuffixRange(t *testing.T) {
+	contents := []byte("0123456789")
+	want := []byte("6789")
+
+	srcOrig := mockobject.New("potato").WithContent(contents, mockobject.SeekModeNone)
+	src := &reOpenTestObject{
+		Object:    srcOrig,
+		t:         t,
+		wantStart: 6,
+		breaks:    []int64{2},
+	}
+
+	h, err := NewReOpen(context.Background(), src, 10, &fs.RangeOption{Start: -1, End: 4})
+	require.NoError(t, err)
+	defer func() { _ = h.Close() }()
+
+	got, err := io.ReadAll(h)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	endPos, err := h.Seek(0, io.SeekEnd)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(want)), endPos)
+}
