@@ -58,9 +58,10 @@ Embedded spaces can be added using quotes
 			Help: `Upstream directory names to include in quota reports.
 
 By default, rclone sums upstream usage, counting automatically recognized
-shared volumes only once. If several directories share a quota that cannot
-be identified automatically (for example folders on the same cloud account),
-list one directory per quota, separated by spaces. Use the
+shared volumes only once. If automatic grouping is not appropriate (for
+example folders on the same cloud account or independent project quotas on
+one local volume), list one directory per independent quota. The explicit
+list overrides automatic grouping. Use the
 names to the left of the equals signs in upstreams. For example:
 
     upstreams = photos=drive:Photos videos=drive:Videos docs=other:Docs
@@ -800,14 +801,18 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 		Objects: new(int64),
 	}
 	seenVolumes := make(map[string]struct{})
+	autoGroup := len(f.opt.AboutUpstreams) == 0
 	for _, u := range f.quotaDirs {
 		doAbout := u.f.Features().About
 		if doAbout == nil {
 			continue
 		}
-		volumeGroup := fs.AboutVolumeGroup(u.f)
-		if _, found := seenVolumes[volumeGroup]; found {
-			continue
+		var volumeGroup string
+		if autoGroup {
+			volumeGroup = fs.AboutVolumeGroup(u.f)
+			if _, found := seenVolumes[volumeGroup]; found {
+				continue
+			}
 		}
 		usg, err := doAbout(ctx)
 		if errors.Is(err, fs.ErrorDirNotFound) {
@@ -816,7 +821,9 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 		if err != nil {
 			return nil, err
 		}
-		seenVolumes[volumeGroup] = struct{}{}
+		if autoGroup {
+			seenVolumes[volumeGroup] = struct{}{}
+		}
 		addAboutUsage(usage, usg)
 	}
 	return usage, nil

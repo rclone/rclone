@@ -129,7 +129,7 @@ func TestAboutHybridExplicitSelection(t *testing.T) {
 	}
 	u, err := local.Features().About(ctx)
 	require.NoError(t, err)
-	f, err := NewFs(ctx, "test", "", configmap.Simple{"upstreams": fmt.Sprintf("a=%s b=%s m=:memory:dir", a, b), "about_upstreams": "a b a"})
+	f, err := NewFs(ctx, "test", "", configmap.Simple{"upstreams": fmt.Sprintf("a=%s b=%s m=:memory:dir", a, b), "about_upstreams": "a a"})
 	require.NoError(t, err)
 	require.NotNil(t, f.Features().About)
 	got, err := f.Features().About(ctx)
@@ -276,4 +276,25 @@ func TestAboutHybridDistinctGroupSameCapacity(t *testing.T) {
 	usage, err := f.Features().About(ctx)
 	require.NoError(t, err)
 	require.Equal(t, int64(200), *usage.Total)
+}
+
+func TestAboutHybridExplicitGroupOverrides(t *testing.T) {
+	ctx := t.Context()
+	a, b := t.TempDir(), t.TempDir()
+	remote, err := NewFs(ctx, "test", "", configmap.Simple{"upstreams": fmt.Sprintf("a=%s b=%s", a, b), "about_upstreams": "a b a"})
+	require.NoError(t, err)
+	f := remote.(*Fs)
+	for name, u := range f.upstreams {
+		features := *u.f.Features()
+		features.UnWrap = nil
+		total := int64(100)
+		if name == "b" {
+			total = 200
+		}
+		features.About = func(context.Context) (*fs.Usage, error) { return &fs.Usage{Total: fs.NewUsageValue(total)}, nil }
+		u.f = &fixtureGroupedQuotaFs{fixtureQuotaFs: &fixtureQuotaFs{Fs: u.f, features: &features}, group: "fixture:shared-device"}
+	}
+	usage, err := f.Features().About(ctx)
+	require.NoError(t, err)
+	require.Equal(t, int64(300), *usage.Total)
 }
