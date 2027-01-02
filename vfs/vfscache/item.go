@@ -71,6 +71,7 @@ type Item struct {
 	beingReset      bool                     // cache cleaner is resetting the cache file, access not allowed
 	graceTimer      *time.Timer              // timer for delayed close after grace period
 	closing         chan struct{}            // non-nil while a grace-period close is tearing the handle down, closed when done
+	deleted         bool                     // file was deleted so its cache files may belong to a new item now
 }
 
 // Info is persisted to backing store
@@ -211,6 +212,9 @@ func (item *Item) load() (exists bool, err error) {
 //
 // call with the lock held
 func (item *Item) _save() (err error) {
+	if item.deleted {
+		return nil
+	}
 	osPathMeta := item.c.toOSPathMeta(item.name) // No locking in Cache
 	out, err := os.Create(osPathMeta)
 	if err != nil {
@@ -534,6 +538,11 @@ func (item *Item) open(o fs.Object) (err error) {
 		item.mu.Lock()
 	}
 
+	// A deleted item's cache files are gone or belong to a newer item.
+	if item.deleted {
+		return errors.New("vfs cache item: file has been deleted")
+	}
+
 	item.info.ATime = time.Now()
 
 	osPath, err := item.c.createItemDir(item.name) // No locking in Cache
@@ -642,6 +651,10 @@ func unlockMutexForCall(mu *sync.Mutex, f func()) {
 func (item *Item) _store(ctx context.Context, storeFn StoreFn) (err error) {
 	// defer log.Trace(item.name, "item=%p", item)("err=%v", &err)
 
+	if item.deleted {
+		return nil
+	}
+
 	// Transfer the temp file to the remote
 	cacheObj, err := item.c.fcache.NewObject(ctx, item.name)
 	if err != nil && err != fs.ErrorObjectNotFound {
@@ -716,7 +729,7 @@ func (item *Item) Close(storeFn StoreFn) (err error) {
 	// opens == 0: check for grace period (only for non-dirty files,
 	// dirty files need immediate close so writeback can proceed)
 	gracePeriod := time.Duration(item.c.opt.HandleCaching)
-	if gracePeriod > 0 && !item.info.Dirty {
+	if gracePeriod > 0 && !item.info.Dirty && !item.deleted {
 		item.graceTimer = time.AfterFunc(gracePeriod, item.closeAfterGrace)
 		return nil
 	}
@@ -773,7 +786,7 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	// FIXME It would be nice to do this asynchronously however it
 	// would require keeping the downloaders alive after the item
 	// has been closed
-	if item.info.Dirty && item.o != nil {
+	if item.info.Dirty && item.o != nil && !item.deleted {
 		err = item._ensure(0, item.info.Size)
 		if err != nil {
 			return fmt.Errorf("vfs cache: failed to download missing parts of cache file: %w", err)
@@ -828,7 +841,7 @@ func (item *Item) _actualClose(storeFn StoreFn, syncWriteBack bool) (err error) 
 	}
 
 	// upload the file to backing store if changed
-	if item.info.Dirty {
+	if item.info.Dirty && !item.deleted {
 		fs.Infof(item.name, "vfs cache: queuing for upload in %v", item.c.opt.WriteBack)
 		if syncWriteBack {
 			// do synchronous writeback
@@ -990,10 +1003,72 @@ func (item *Item) _remove(reason string) (wasWriting bool) {
 	item.mu.Unlock()
 	wasWriting = item.c.writeback.Remove(item.writeBackID)
 	item.mu.Lock()
-	item.info.clean()
+	if !item.deleted {
+		item.info.clean()
+	}
 	item._removeFile(reason)
 	item._removeMeta(reason)
 	return wasWriting
+}
+
+// removeDeleted removes the cached file after removeFn deletes the remote file.
+// Open handles retain their cached data until their last close.
+func (item *Item) removeDeleted(removeFn func() error) error {
+	// Keep the cache cleaner from removing or resetting the item while
+	// remote deletion can still fail and leave its handles usable.
+	item.preAccess()
+	defer item.postAccess()
+	item.mu.Lock()
+	defer item.mu.Unlock()
+
+	// A grace-period close can queue writeback without File.muRW. Wait for
+	// it before cancelling uploads, and prevent a new timer from closing
+	// the item while the remote deletion is in progress.
+	for item.closing != nil {
+		closing := item.closing
+		item.mu.Unlock()
+		<-closing
+		item.mu.Lock()
+	}
+	hadGrace := item.graceTimer != nil
+	if hadGrace {
+		item.graceTimer.Stop()
+		item.graceTimer = nil
+	}
+
+	// The uploader calls back into File.setObject and needs item.mu too.
+	// Keep both available while cancellation waits for that upload.
+	var err error
+	unlockMutexForCall(&item.mu, func() {
+		err = item.c.writeback.RemoveIf(item.writeBackID, removeFn)
+	})
+	if err != nil {
+		if hadGrace {
+			item.graceTimer = time.AfterFunc(time.Duration(item.c.opt.HandleCaching), item.closeAfterGrace)
+		}
+		return err
+	}
+
+	item.deleted = true
+	// _ensure uses the downloader with item.mu released. Let accesses
+	// already in progress finish before tearing it down; new accesses
+	// observe deleted and use only the ranges already cached.
+	for item.pendingAccesses > 1 {
+		item.cond.Wait()
+	}
+	if item.downloaders != nil {
+		dls := item.downloaders
+		item.downloaders = nil
+		unlockMutexForCall(&item.mu, func() { _ = dls.Close(os.ErrNotExist) })
+	}
+	item._remove("file deleted")
+	if item.opens == 0 && item.fd != nil {
+		// An unlinked file has no future opens to reuse a cached handle.
+		if closeErr := item._actualClose(nil, false); closeErr != nil {
+			fs.Errorf(item.name, "vfs cache: close deleted file failed: %v", closeErr)
+		}
+	}
+	return nil
 }
 
 // remove the cached file and empty the metadata
@@ -1015,7 +1090,7 @@ func (item *Item) RemoveNotInUse(maxAge time.Duration, emptyOnly bool) (removed 
 	spaceFreed = 0
 	removed = false
 
-	if item.opens != 0 || item.info.Dirty || item.graceTimer != nil {
+	if item.opens != 0 || item.info.Dirty || item.graceTimer != nil || item.pendingAccesses != 0 {
 		return
 	}
 
@@ -1050,6 +1125,17 @@ func (item *Item) Reset() (rr ResetResult, spaceFreed int64, err error) {
 	item.mu.Lock()
 	defer item.mu.Unlock()
 
+	// Check pending accesses before the idle-file removal path: remote
+	// deletion can fail and leave a stopped grace-period handle reusable.
+	/* A wait on pendingAccessCnt to become 0 can lead to deadlock when an item.Open bumps
+	   up the pendingAccesses count, calls item.open, which calls cache.put. The cache.put
+	   operation needs the cache mutex, which is held here.  We skip this file now. The
+	   caller (the cache cleaner thread) may retry resetting this item if the cache size does
+	   not reduce below quota. */
+	if item.pendingAccesses > 0 {
+		return SkippedPendingAccess, 0, nil
+	}
+
 	// The item is not being used now.  Just remove it instead of resetting it.
 	// Items in their grace period are treated as in-use; the cache
 	// cleaner will pick them up on the next pass.
@@ -1070,15 +1156,6 @@ func (item *Item) Reset() (rr ResetResult, spaceFreed int64, err error) {
 	// cleaner will pick them up on the next pass.
 	if item.graceTimer != nil {
 		return SkippedGrace, 0, nil
-	}
-
-	/* A wait on pendingAccessCnt to become 0 can lead to deadlock when an item.Open bumps
-	   up the pendingAccesses count, calls item.open, which calls cache.put. The cache.put
-	   operation needs the cache mutex, which is held here.  We skip this file now. The
-	   caller (the cache cleaner thread) may retry resetting this item if the cache size does
-	   not reduce below quota. */
-	if item.pendingAccesses > 0 {
-		return SkippedPendingAccess, 0, nil
 	}
 
 	/* Do not need to reset an empty cache file unless it was being reset and the reset failed.
@@ -1264,6 +1341,14 @@ func (item *Item) _ensure(offset, size int64) (err error) {
 	}
 	r := ranges.Range{Pos: offset, Size: size}
 	present := item.info.Rs.Present(r)
+	if item.deleted {
+		if present {
+			return nil
+		}
+		// The pathname may already belong to a replacement file, so an
+		// unlinked handle must read only data cached before removal.
+		return os.ErrNotExist
+	}
 	/* This statement simulates a cache space error for test purpose */
 	/* if present != true && item.info.Rs.Size() > 32*1024*1024 {
 		return errors.New("no space left on device")
@@ -1332,6 +1417,9 @@ func (item *Item) _updateFingerprint() {
 //
 // call with lock held
 func (item *Item) _setModTime(modTime time.Time) {
+	if item.deleted {
+		return
+	}
 	fs.Debugf(item.name, "vfs cache: setting modification time to %v", modTime)
 	osPath := item.c.toOSPath(item.name) // No locking in Cache
 	err := os.Chtimes(osPath, modTime, modTime)
