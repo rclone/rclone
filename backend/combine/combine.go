@@ -53,6 +53,24 @@ Embedded spaces can be added using quotes
 `,
 			Required: true,
 			Default:  fs.SpaceSepList(nil),
+		}, {
+			Name: "about_upstreams",
+			Help: `Upstream directory names to include in quota reports.
+
+By default, rclone sums upstream usage, counting automatically recognized
+shared volumes only once. If automatic grouping is not appropriate (for
+example folders on the same cloud account or independent project quotas on
+one local volume), list one directory per independent quota. The explicit
+list overrides automatic grouping. Use the
+names to the left of the equals signs in upstreams. For example:
+
+    upstreams = photos=drive:Photos videos=drive:Videos docs=other:Docs
+    about_upstreams = photos docs
+
+All three directories remain accessible, but only photos and docs are
+queried for disk usage. Quote directory names containing spaces.`,
+			Default:  fs.SpaceSepList(nil),
+			Advanced: true,
 		}},
 	}
 	fs.Register(fsi)
@@ -60,7 +78,8 @@ Embedded spaces can be added using quotes
 
 // Options defines the configuration for this backend
 type Options struct {
-	Upstreams fs.SpaceSepList `config:"upstreams"`
+	Upstreams      fs.SpaceSepList `config:"upstreams"`
+	AboutUpstreams fs.SpaceSepList `config:"about_upstreams"`
 }
 
 // Fs represents a combine of upstreams
@@ -72,6 +91,7 @@ type Fs struct {
 	hashSet   hash.Set             // common hashes
 	when      time.Time            // directory times
 	upstreams map[string]*upstream // map of upstreams
+	quotaDirs map[string]*upstream // upstreams contributing to quota reports
 }
 
 // adjustment stores the info to add a prefix to a path or chop characters off
@@ -239,6 +259,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (outFs fs
 		DirModTimeUpdatesOnWrite: true,
 		PartialUploads:           true,
 	}).Fill(ctx, f)
+	about := features.About
 	canMove, slowHash := true, false
 	for _, u := range f.upstreams {
 		features = features.Mask(ctx, u.f) // Mask all upstream fs
@@ -247,6 +268,24 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (outFs fs
 		}
 		slowHash = slowHash || u.f.Features().SlowHash
 	}
+
+	// Only the upstreams selected for quota reporting need to support About.
+	f.quotaDirs = f.upstreams
+	if len(opt.AboutUpstreams) != 0 {
+		f.quotaDirs = make(map[string]*upstream)
+		for _, dir := range opt.AboutUpstreams {
+			u, ok := f.upstreams[dir]
+			if !ok {
+				return nil, fmt.Errorf("unknown directory %q in about_upstreams", dir)
+			}
+			if u.f.Features().About == nil {
+				about = nil
+			}
+			f.quotaDirs[dir] = u
+		}
+		features.About = about
+	}
+
 	// We can move if all remotes support Move or Copy
 	if canMove {
 		features.Move = f.Move
@@ -717,6 +756,40 @@ func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 	}
 }
 
+// addAboutUsage adds src into dst, clearing dst fields that are unset in src.
+func addAboutUsage(dst, src *fs.Usage) {
+	if src.Total != nil && dst.Total != nil {
+		*dst.Total += *src.Total
+	} else {
+		dst.Total = nil
+	}
+	if src.Used != nil && dst.Used != nil {
+		*dst.Used += *src.Used
+	} else {
+		dst.Used = nil
+	}
+	if src.Trashed != nil && dst.Trashed != nil {
+		*dst.Trashed += *src.Trashed
+	} else {
+		dst.Trashed = nil
+	}
+	if src.Other != nil && dst.Other != nil {
+		*dst.Other += *src.Other
+	} else {
+		dst.Other = nil
+	}
+	if src.Free != nil && dst.Free != nil {
+		*dst.Free += *src.Free
+	} else {
+		dst.Free = nil
+	}
+	if src.Objects != nil && dst.Objects != nil {
+		*dst.Objects += *src.Objects
+	} else {
+		dst.Objects = nil
+	}
+}
+
 // About gets quota information from the Fs
 func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 	usage := &fs.Usage{
@@ -727,10 +800,19 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 		Free:    new(int64),
 		Objects: new(int64),
 	}
-	for _, u := range f.upstreams {
+	seenVolumes := make(map[string]struct{})
+	autoGroup := len(f.opt.AboutUpstreams) == 0
+	for _, u := range f.quotaDirs {
 		doAbout := u.f.Features().About
 		if doAbout == nil {
 			continue
+		}
+		var volumeGroup string
+		if autoGroup {
+			volumeGroup = fs.AboutVolumeGroup(u.f)
+			if _, found := seenVolumes[volumeGroup]; found {
+				continue
+			}
 		}
 		usg, err := doAbout(ctx)
 		if errors.Is(err, fs.ErrorDirNotFound) {
@@ -739,36 +821,10 @@ func (f *Fs) About(ctx context.Context) (*fs.Usage, error) {
 		if err != nil {
 			return nil, err
 		}
-		if usg.Total != nil && usage.Total != nil {
-			*usage.Total += *usg.Total
-		} else {
-			usage.Total = nil
+		if autoGroup {
+			seenVolumes[volumeGroup] = struct{}{}
 		}
-		if usg.Used != nil && usage.Used != nil {
-			*usage.Used += *usg.Used
-		} else {
-			usage.Used = nil
-		}
-		if usg.Trashed != nil && usage.Trashed != nil {
-			*usage.Trashed += *usg.Trashed
-		} else {
-			usage.Trashed = nil
-		}
-		if usg.Other != nil && usage.Other != nil {
-			*usage.Other += *usg.Other
-		} else {
-			usage.Other = nil
-		}
-		if usg.Free != nil && usage.Free != nil {
-			*usage.Free += *usg.Free
-		} else {
-			usage.Free = nil
-		}
-		if usg.Objects != nil && usage.Objects != nil {
-			*usage.Objects += *usg.Objects
-		} else {
-			usage.Objects = nil
-		}
+		addAboutUsage(usage, usg)
 	}
 	return usage, nil
 }
