@@ -110,6 +110,11 @@ func (c *Cache) Get(key string, create CreateFunc) (value any, err error) {
 		}
 		c.mu.Lock()
 		if !c.noCache() {
+			// Finalize any entry stored under this key while the
+			// create function was running, as it is displaced.
+			if oldEntry, ok := c.cache[key]; ok && oldEntry.value != entry.value {
+				c.finalize(oldEntry.value)
+			}
 			c.cache[key] = entry
 		}
 	}
@@ -151,6 +156,10 @@ func (c *Cache) PutErr(key string, value any, err error) {
 		err:   err,
 	}
 	c.used(entry)
+	// Finalize any existing entry under this key, as it is displaced.
+	if oldEntry, ok := c.cache[key]; ok && oldEntry.value != value {
+		c.finalize(oldEntry.value)
+	}
 	c.cache[key] = entry
 }
 
