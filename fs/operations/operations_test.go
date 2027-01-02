@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -40,6 +41,7 @@ import (
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/fs/fspath"
 	"github.com/rclone/rclone/fs/hash"
+	fslog "github.com/rclone/rclone/fs/log"
 	"github.com/rclone/rclone/fs/object"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fstest"
@@ -2499,6 +2501,180 @@ func TestHashSumDownloadError(t *testing.T) {
 			// Callers count the error too
 			_ = fs.CountError(ctx, err)
 			assert.Equal(t, int64(1), accounting.Stats(ctx).GetErrors())
+		})
+	}
+}
+
+func TestSkipDestructiveDryRunOutput(t *testing.T) {
+	oldSyncPrintf := operations.SyncPrintf
+	t.Cleanup(func() { operations.SyncPrintf = oldSyncPrintf })
+	t.Cleanup(func() { fs.SetLogger(slog.Default().Handler()) })
+
+	obj := object.NewStaticObjectInfo("dnsmasq.conf", time.Now(), 27289, true, nil, nil)
+	dir := fs.NewDir("some/dir", time.Now())
+
+	for _, test := range []struct {
+		name            string
+		dryRun          bool
+		mode            fs.DryRunOutput
+		human           bool
+		jsonLog         bool
+		logLevel        fs.LogLevel
+		subject         any
+		action          string
+		wantSkip        bool
+		wantStdout      string
+		wantLogContains []string
+	}{
+		{
+			name:     "default LOG mode unchanged",
+			dryRun:   true,
+			mode:     fs.DryRunOutputLog,
+			logLevel: fs.LogLevelNotice,
+			subject:  obj,
+			action:   "copy",
+			wantSkip: true,
+			wantLogContains: []string{
+				"NOTICE: dnsmasq.conf: Skipped copy as --dry-run is set (size 26.649Ki)",
+			},
+		},
+		{
+			name:       "LIST prints compact line instead of NOTICE",
+			dryRun:     true,
+			mode:       fs.DryRunOutputList,
+			logLevel:   fs.LogLevelNotice,
+			subject:    obj,
+			action:     "copy",
+			wantSkip:   true,
+			wantStdout: "    27289 copy dnsmasq.conf\n",
+		},
+		{
+			name:       "LIST with human readable sizes",
+			dryRun:     true,
+			mode:       fs.DryRunOutputList,
+			human:      true,
+			logLevel:   fs.LogLevelNotice,
+			subject:    obj,
+			action:     "copy",
+			wantSkip:   true,
+			wantStdout: " 26.649Ki copy dnsmasq.conf\n",
+		},
+		{
+			name:       "LIST keeps details in DEBUG log",
+			dryRun:     true,
+			mode:       fs.DryRunOutputList,
+			logLevel:   fs.LogLevelDebug,
+			subject:    obj,
+			action:     "copy",
+			wantSkip:   true,
+			wantStdout: "    27289 copy dnsmasq.conf\n",
+			wantLogContains: []string{
+				"DEBUG : dnsmasq.conf: Skipped copy as --dry-run is set (size 26.649Ki)",
+			},
+		},
+		{
+			name:       "LIST sizeless directory subject uses dash size",
+			dryRun:     true,
+			mode:       fs.DryRunOutputList,
+			logLevel:   fs.LogLevelNotice,
+			subject:    dir,
+			action:     "make directory",
+			wantSkip:   true,
+			wantStdout: "        - make directory some/dir\n",
+		},
+		{
+			name:     "NONE prints and logs nothing at NOTICE",
+			dryRun:   true,
+			mode:     fs.DryRunOutputNone,
+			logLevel: fs.LogLevelNotice,
+			subject:  obj,
+			action:   "copy",
+			wantSkip: true,
+		},
+		{
+			name:     "NONE keeps details in DEBUG log",
+			dryRun:   true,
+			mode:     fs.DryRunOutputNone,
+			logLevel: fs.LogLevelDebug,
+			subject:  obj,
+			action:   "delete",
+			wantSkip: true,
+			wantLogContains: []string{
+				"DEBUG : dnsmasq.conf: Skipped delete as --dry-run is set (size 26.649Ki)",
+			},
+		},
+		{
+			name:       "LIST DEBUG JSON log keeps structured fields",
+			dryRun:     true,
+			mode:       fs.DryRunOutputList,
+			jsonLog:    true,
+			logLevel:   fs.LogLevelDebug,
+			subject:    obj,
+			action:     "copy",
+			wantSkip:   true,
+			wantStdout: "    27289 copy dnsmasq.conf\n",
+			wantLogContains: []string{
+				`"level":"debug"`,
+				`"msg":"Skipped copy as --dry-run is set (size 26.649Ki)"`,
+				`"skipped":"copy"`,
+				`"size":27289`,
+				`"object":"dnsmasq.conf"`,
+			},
+		},
+		{
+			name:       "LIST non stringer subject prints type not fields",
+			dryRun:     true,
+			mode:       fs.DryRunOutputList,
+			logLevel:   fs.LogLevelNotice,
+			subject:    struct{ password string }{password: "secret"},
+			action:     "copy",
+			wantSkip:   true,
+			wantStdout: "        - copy struct { password string }\n",
+		},
+		{
+			name:     "LIST does nothing when not dry run",
+			dryRun:   false,
+			mode:     fs.DryRunOutputList,
+			logLevel: fs.LogLevelNotice,
+			subject:  obj,
+			action:   "copy",
+			wantSkip: false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, ci := fs.AddConfig(context.Background())
+			ci.DryRun = test.dryRun
+			ci.DryRunOutput = test.mode
+			ci.HumanReadable = test.human
+			ci.LogLevel = test.logLevel
+
+			var outBuf, logBuf bytes.Buffer
+			operations.SyncPrintf = func(format string, a ...any) {
+				fmt.Fprintf(&outBuf, format, a...)
+			}
+			defer func() { operations.SyncPrintf = oldSyncPrintf }()
+			if test.jsonLog {
+				// logFormatJSON is 1 << 8
+				fs.SetLogger(fslog.NewOutputHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}, 1<<8))
+			} else {
+				fs.SetLogger(fslog.NewOutputHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}, 0))
+			}
+
+			skip := operations.SkipDestructive(ctx, test.subject, test.action)
+			assert.Equal(t, test.wantSkip, skip)
+			assert.Equal(t, test.wantStdout, outBuf.String())
+
+			logs := logBuf.String()
+			if len(test.wantLogContains) == 0 {
+				assert.Empty(t, logs)
+			} else {
+				for _, want := range test.wantLogContains {
+					assert.Contains(t, logs, want)
+				}
+				if test.mode != fs.DryRunOutputLog {
+					assert.NotContains(t, logs, "NOTICE")
+				}
+			}
 		})
 	}
 }

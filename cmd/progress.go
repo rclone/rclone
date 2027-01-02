@@ -83,7 +83,8 @@ func printProgress(logMessage string) {
 	var buf bytes.Buffer
 	w, _ := terminal.GetSize()
 	stats := strings.TrimSpace(accounting.GlobalStats().String())
-	logMessage = strings.TrimSpace(logMessage)
+	// Keep leading spaces so indented/column-aligned output (e.g. --dry-run-output LIST) stays aligned
+	logMessage = strings.TrimRight(logMessage, " \t\r\n")
 
 	out := func(s string) {
 		buf.WriteString(s)
