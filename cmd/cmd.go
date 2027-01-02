@@ -538,6 +538,8 @@ func resolveExitCode(err error) {
 		os.Exit(exitcode.DurationExceeded)
 	case errors.Is(err, accounting.ErrorMaxErrorsReached), maxErrorsReached(ci):
 		os.Exit(exitcode.ErrorsExceeded)
+	case errors.Is(err, accounting.ErrorMaxTransfersReached):
+		os.Exit(exitcode.TransfersExceeded)
 	case fserrors.ShouldRetry(err):
 		os.Exit(exitcode.RetryError)
 	case fserrors.IsNoRetryError(err), fserrors.IsNoLowLevelRetryError(err):

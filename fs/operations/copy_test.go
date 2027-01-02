@@ -654,3 +654,40 @@ func TestCopyFileMaxErrors(t *testing.T) {
 	r.CheckLocalItems(t, file1, file2, file3)
 	r.CheckRemoteItems(t, file1)
 }
+
+func TestCopyFileMaxTransfers(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	r := fstest.NewRun(t)
+	defer accounting.Stats(ctx).ResetCounters()
+
+	file1 := r.WriteFile("TestCopyFileMaxTransfers/file1", "file1 contents", t1)
+	file2 := r.WriteFile("TestCopyFileMaxTransfers/file2", "file2 contents", t2)
+	file3 := r.WriteFile("TestCopyFileMaxTransfers/file3", "file3 contents", t2)
+
+	ci.MaxTransfers = 1
+	ci.CutoffMode = fs.CutoffModeHard
+
+	// file1: under the limit so the file gets transferred
+	accounting.Stats(ctx).ResetCounters()
+	err := operations.CopyFile(ctx, r.Fremote, r.Flocal, file1.Path, file1.Path)
+	require.NoError(t, err)
+	r.CheckRemoteItems(t, file1)
+
+	// file2: limit reached in hard mode gives a fatal error
+	err = operations.CopyFile(ctx, r.Fremote, r.Flocal, file2.Path, file2.Path)
+	require.Error(t, err)
+	require.ErrorIs(t, err, accounting.ErrorMaxTransfersReached)
+	assert.True(t, fserrors.IsFatalError(err))
+	r.CheckRemoteItems(t, file1)
+
+	// file3: limit reached in soft mode gives a no retry error
+	ci.CutoffMode = fs.CutoffModeSoft
+	err = operations.CopyFile(ctx, r.Fremote, r.Flocal, file3.Path, file3.Path)
+	require.Error(t, err)
+	require.ErrorIs(t, err, accounting.ErrorMaxTransfersReached)
+	assert.True(t, fserrors.IsNoRetryError(err))
+	assert.False(t, fserrors.IsFatalError(err))
+	r.CheckLocalItems(t, file1, file2, file3)
+	r.CheckRemoteItems(t, file1)
+}

@@ -26,4 +26,6 @@ const (
 	DurationExceeded
 	// ErrorsExceeded is returned when the number of errors exceeded the quota.
 	ErrorsExceeded
+	// TransfersExceeded is returned when the number of transfers exceeded the quota.
+	TransfersExceeded
 )
