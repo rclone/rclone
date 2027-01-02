@@ -114,13 +114,27 @@ func (c *copy) checkPartial(ctx context.Context) (remoteForCopy string, inplace 
 	return remoteForCopy, false, nil
 }
 
-// Check to see if we have hit max transfer or max errors limits
+// checkMaxTransfers returns an error if the --max-transfers limit has been reached.
+func checkMaxTransfers(ctx context.Context, ci *fs.ConfigInfo) error {
+	if ci.MaxTransfers < 0 || accounting.Stats(ctx).GetTransfers() < int64(ci.MaxTransfers) {
+		return nil
+	}
+	if ci.CutoffMode == fs.CutoffModeHard {
+		return accounting.ErrorMaxTransfersReachedFatal
+	}
+	return accounting.ErrorMaxTransfersReachedGraceful
+}
+
+// Check to see if we have hit max transfer, max transfers or max errors limits
 func (c *copy) checkLimits(ctx context.Context) (err error) {
 	if c.ci.MaxErrors > 0 && accounting.Stats(ctx).GetTotalErrors() >= int64(c.ci.MaxErrors) {
 		if c.ci.CutoffMode == fs.CutoffModeHard {
 			return accounting.ErrorMaxErrorsReachedFatal
 		}
 		return accounting.ErrorMaxErrorsReachedGraceful
+	}
+	if err := checkMaxTransfers(ctx, c.ci); err != nil {
+		return err
 	}
 	if c.ci.MaxTransfer < 0 {
 		return nil

@@ -41,6 +41,17 @@ var ErrorMaxErrorsReachedFatal = fserrors.FatalError(ErrorMaxErrorsReached)
 // max errors limit is reached and a graceful stop is required.
 var ErrorMaxErrorsReachedGraceful = fserrors.NoRetryError(ErrorMaxErrorsReached)
 
+// ErrorMaxTransfersReached defines error when the --max-transfers limit is reached.
+var ErrorMaxTransfersReached = errors.New("max transfers limit reached as set by --max-transfers")
+
+// ErrorMaxTransfersReachedFatal is returned from operations when the
+// max transfers limit is reached with --cutoff-mode hard.
+var ErrorMaxTransfersReachedFatal = fserrors.FatalError(ErrorMaxTransfersReached)
+
+// ErrorMaxTransfersReachedGraceful is returned from operations when the
+// max transfers limit is reached and a graceful stop is required.
+var ErrorMaxTransfersReachedGraceful = fserrors.NoRetryError(ErrorMaxTransfersReached)
+
 // Start sets up the accounting, in particular the bandwidth limiting
 func Start(ctx context.Context) {
 	// Start the token bucket limiter

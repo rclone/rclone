@@ -2329,10 +2329,26 @@ Use `--cutoff-mode` to modify this behaviour.
 
 Rclone will exit with exit code 8 if the transfer limit is reached.
 
+### --max-transfers int
+
+Rclone will stop transferring when it has transferred this many files.
+Defaults to off (-1).
+
+When the limit is reached no new transfers will be started. Transfers
+already in progress are cancelled with the default `--cutoff-mode` of
+`HARD`; with `SOFT` or `CAUTIOUS` they are allowed to finish.
+
+Because transfers run concurrently, up to `--transfers` files may be in
+progress when the limit is reached and finish, so the total number of
+files transferred can exceed the limit. Use `--transfers 1` if an exact
+limit is required.
+
+Rclone will exit with exit code 12 if the transfer limit is reached.
+
 ### --cutoff-mode HARD|SOFT|CAUTIOUS
 
-Configure the behavior of `--max-transfer`, `--max-duration` and
-`--max-errors`.
+Configure the behavior of `--max-transfer`, `--max-duration`,
+`--max-errors` and `--max-transfers`.
 
 `HARD` will stop transferring immediately when rclone reaches the limit.
 This is the default.
@@ -2341,7 +2357,7 @@ This is the default.
 
 `CAUTIOUS` will try to prevent rclone from reaching the limit. Only applicable
 for `--max-transfer`.
-For `--max-errors` it acts like `SOFT`.
+For `--max-errors` and `--max-transfers` it acts like `SOFT`.
 
 ### -M, --metadata
 
@@ -3738,6 +3754,7 @@ it will log a high priority message if the retry was successful.
   [`--error-on-no-transfer`](#error-on-no-transfer))
 - `10` - Duration exceeded - limit set by --max-duration reached
 - `11` - Errors exceeded - limit set by --max-errors reached
+- `12` - Transfers exceeded - limit set by --max-transfers reached
 
 ## Environment variables
 

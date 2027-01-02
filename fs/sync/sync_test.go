@@ -2796,6 +2796,88 @@ func TestMaxErrors(t *testing.T) {
 	t.Run("Cautious", func(t *testing.T) { test(t, fs.CutoffModeCautious) })
 }
 
+// Test that aborting on --max-transfers works
+func TestMaxTransfers(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	ci.MaxTransfers = 2
+	ci.Transfers = 1
+	ci.Checkers = 1
+	ci.OrderBy = "name"
+
+	test := func(t *testing.T, cutoff fs.CutoffMode) {
+		r := fstest.NewRun(t)
+		ci.CutoffMode = cutoff
+
+		if r.Fremote.Name() != "local" {
+			t.Skip("This test only runs on local")
+		}
+
+		file1 := r.WriteFile("file1", "file1 contents", t1)
+		file2 := r.WriteFile("file2", "file2 contents", t1)
+		file3 := r.WriteFile("file3", "file3 contents", t1)
+		r.CheckLocalItems(t, file1, file2, file3)
+		r.CheckRemoteItems(t)
+
+		accounting.GlobalStats().ResetCounters()
+		defer accounting.GlobalStats().ResetCounters()
+
+		err := Sync(ctx, r.Fremote, r.Flocal, false)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, accounting.ErrorMaxTransfersReached), "unexpected error: %v", err)
+		assert.Equal(t, cutoff == fs.CutoffModeHard, fserrors.IsFatalError(err))
+		r.CheckRemoteItems(t, file1, file2)
+		assert.Equal(t, int64(2), accounting.GlobalStats().GetTransfers())
+	}
+
+	t.Run("Hard", func(t *testing.T) { test(t, fs.CutoffModeHard) })
+	t.Run("Soft", func(t *testing.T) { test(t, fs.CutoffModeSoft) })
+	t.Run("Cautious", func(t *testing.T) { test(t, fs.CutoffModeCautious) })
+}
+
+// Test that --max-transfers works for server-side moves
+func TestMaxTransfersServerSideMove(t *testing.T) {
+	ctx := context.Background()
+	ctx, ci := fs.AddConfig(ctx)
+	ci.MaxTransfers = 2
+	ci.Transfers = 1
+	ci.Checkers = 1
+	ci.OrderBy = "name"
+
+	test := func(t *testing.T, cutoff fs.CutoffMode) {
+		r := fstest.NewRun(t)
+		ci.CutoffMode = cutoff
+
+		if r.Fremote.Name() != "local" {
+			t.Skip("This test only runs on local")
+		}
+		// Force per-file moves instead of a server-side directory move.
+		r.Fremote.Features().Disable("DirMove")
+		r.Flocal.Features().Disable("DirMove")
+
+		file1 := r.WriteFile("file1", "file1 contents", t1)
+		file2 := r.WriteFile("file2", "file2 contents", t1)
+		file3 := r.WriteFile("file3", "file3 contents", t1)
+		r.CheckLocalItems(t, file1, file2, file3)
+		r.CheckRemoteItems(t)
+
+		accounting.GlobalStats().ResetCounters()
+		defer accounting.GlobalStats().ResetCounters()
+
+		err := MoveDir(ctx, r.Fremote, r.Flocal, false, false)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, accounting.ErrorMaxTransfersReached), "unexpected error: %v", err)
+		assert.Equal(t, cutoff == fs.CutoffModeHard, fserrors.IsFatalError(err))
+		r.CheckRemoteItems(t, file1, file2)
+		r.CheckLocalItems(t, file3)
+		assert.Equal(t, int64(2), accounting.GlobalStats().GetTransfers())
+	}
+
+	t.Run("Hard", func(t *testing.T) { test(t, fs.CutoffModeHard) })
+	t.Run("Soft", func(t *testing.T) { test(t, fs.CutoffModeSoft) })
+	t.Run("Cautious", func(t *testing.T) { test(t, fs.CutoffModeCautious) })
+}
+
 func testSyncConcurrent(t *testing.T, subtest string) {
 	const (
 		NFILES     = 20

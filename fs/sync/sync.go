@@ -296,7 +296,7 @@ func (s *syncCopyMove) processError(err error) {
 	}
 	if err == context.DeadlineExceeded {
 		err = fserrors.NoRetryError(err)
-	} else if err == accounting.ErrorMaxTransferLimitReachedGraceful || err == accounting.ErrorMaxErrorsReachedGraceful {
+	} else if err == accounting.ErrorMaxTransferLimitReachedGraceful || err == accounting.ErrorMaxErrorsReachedGraceful || err == accounting.ErrorMaxTransfersReachedGraceful {
 		if s.inCtx.Err() == nil {
 			fs.LogfCtx(s.ctx, nil, "%v - stopping transfers", err)
 			// Cancel the march and stop the pipes
